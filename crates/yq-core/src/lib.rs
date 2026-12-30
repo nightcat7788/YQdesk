@@ -25,6 +25,8 @@ pub mod skill;
 pub mod stats;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
+#[cfg(windows)]
+mod thread_priority;
 pub mod ticket;
 pub mod transport;
 pub mod wol;

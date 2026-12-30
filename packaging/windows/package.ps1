@@ -24,9 +24,16 @@ $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPat
 if (Test-Path -LiteralPath $output) { throw "Output already exists, choose a new directory: $output" }
 
 $pubspec = Get-Content -Raw -LiteralPath (Join-Path $root 'app_flutter/pubspec.yaml')
-if ($pubspec -notmatch '(?m)^version:\s*((\d+\.\d+\.\d+)\+\d+)\s*$') { throw 'Invalid Flutter build version' }
+if ($pubspec -notmatch '(?m)^version:\s*(([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+))\s*$') { throw 'Invalid Flutter build version' }
 $build = $Matches[1]
 $expected = $Matches[2]
+$buildNumber = $Matches[3]
+$windowsVersion = "$expected.$buildNumber"
+foreach ($component in $windowsVersion.Split('.')) {
+    if ($component -notmatch '^(0|[1-9][0-9]{0,4})$' -or [int]$component -gt 65535) {
+        throw "Invalid Windows version component in Flutter $build"
+    }
+}
 if ($PSBoundParameters.ContainsKey('Version') -and $Version -cnotin @($expected, "v$expected")) {
     throw "Requested version '$Version' does not match Flutter $build"
 }
@@ -215,7 +222,8 @@ try {
     )
     foreach ($name in $flutterFiles) { Copy-ReleaseFile $FlutterReleaseDir $name $payload }
     $runner = (Get-Item -LiteralPath (Join-Path $payload 'yqdesk_flutter.exe')).VersionInfo
-    if ($runner.ProductVersion -ne $build -or $runner.ProductName -ne 'YQdesk') {
+    if ($runner.ProductVersion -ne $build -or $runner.ProductName -ne 'YQdesk' -or
+        $runner.FileVersionRaw.ToString() -ne $windowsVersion -or $runner.ProductVersionRaw.ToString() -ne $windowsVersion) {
         throw "Rebuild the Flutter runner for YQdesk $build"
     }
     foreach ($name in 'yq_ffi.dll', 'yq-service.exe', 'yq-cli.exe') {
@@ -267,9 +275,14 @@ try {
         }
         $name
     }
-    & $IsccPath '/Q' "/DAppVersion=$Version" "/DPackageDir=$payload" "/DPayloadManifest=$manifest" "/DPayloadNames=$($names -join '|')" "/O$artifacts" (Join-Path $PSScriptRoot 'yqdesk.iss')
+    & $IsccPath '/Q' "/DAppVersion=$Version" "/DAppBuild=$buildNumber" "/DPackageDir=$payload" "/DPayloadManifest=$manifest" "/DPayloadNames=$($names -join '|')" "/O$artifacts" (Join-Path $PSScriptRoot 'yqdesk.iss')
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $setup -PathType Leaf) -or !(Get-Item -LiteralPath $setup).Length) {
         throw "Installer compilation failed (ISCC exit $LASTEXITCODE)"
+    }
+    $info = (Get-Item -LiteralPath $setup).VersionInfo
+    if ($info.ProductVersion.Trim() -ne $build -or $info.FileVersion.Trim() -ne $build -or
+        $info.FileVersionRaw.ToString() -ne $windowsVersion -or $info.ProductVersionRaw.ToString() -ne $windowsVersion) {
+        throw "Incorrect installer build, expected $build"
     }
     $probeLog = Join-Path $stage 'extraction.log'
     $probe = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList @(

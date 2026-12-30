@@ -22,12 +22,19 @@ class GnbNetwork {
       }
     }
     final groups = <String, _Observations>{};
+    final nodeAddresses = <int, Set<String>>{};
     _Observations bucket(String ip) =>
         groups.putIfAbsent(ip, _Observations.new);
     for (final peer in _gnb.peers) {
       final ip = peer.virtualIp.trim();
+      if (peer.nodeId > 0) (nodeAddresses[peer.nodeId] ??= {}).add(ip);
       if (!local.contains(ip)) bucket(ip).peers.add(peer);
     }
+    final trusted = {
+      for (final d in state.devices)
+        if (d.accountBound)
+          connectionTargetKey(d.id): connectionTargetKey(d.effectiveTarget),
+    };
     final addresses = <String, Set<String>>{};
     void add(YqDeviceItem d) {
       final ip = d.gnbIp.trim();
@@ -41,7 +48,17 @@ class GnbNetwork {
       }
       if (d.gnbDirect == false) group.negative = true;
       final lan = d.isLan && _lanTarget.hasMatch(key);
-      if (d.isLan ? !lan : !_shortId.hasMatch(key)) return;
+      // Older snapshots may carry a physical address but no LAN key. Their
+      // directory ID is still resolvable, never use the address as a target.
+      if (!lan && (d.lanTarget.isNotEmpty || !_shortId.hasMatch(key))) return;
+      // A peer claiming another machine's short ID cannot take over an
+      // account binding, even when it reuses the assigned virtual address.
+      if (lan &&
+          !d.accountBound &&
+          trusted.containsKey(id) &&
+          trusted[id] != key) {
+        group.conflict = true;
+      }
       if (lan && _shortId.hasMatch(id)) group.hasLanBinding = true;
       group.devices.add(d);
       for (final alias in {key, if (_shortId.hasMatch(id)) id}) {
@@ -62,7 +79,9 @@ class GnbNetwork {
       final ip = entry.key;
       final peer = group.peers.singleOrNull;
       final conflict =
+          group.conflict ||
           group.peers.length > 1 ||
+          (nodeAddresses[peer?.nodeId]?.length ?? 0) > 1 ||
           group.keys.any((k) => addresses[k]!.length > 1) ||
           group.keys.where(_shortId.hasMatch).length > 1 ||
           group.keys.where(_lanTarget.hasMatch).length > 1 ||
@@ -103,14 +122,18 @@ class GnbNetwork {
         now.canConnect &&
         now.peer?.nodeId == original.peer?.nodeId &&
         now.device?.effectiveTarget == original.device?.effectiveTarget &&
-        _gnb.generation == previous.generation &&
-        _gnb.localNodeId == previous.localNodeId &&
-        _gnb.virtualIp == previous.virtualIp &&
-        _gnb.mode == previous.mode &&
-        _gnb.roomId == previous.roomId &&
-        _gnb.customConfDir == previous.customConfDir &&
-        _gnb.indexAddr == previous.indexAddr;
+        now.device?.id == original.device?.id &&
+        sameNetwork(_gnb, previous);
   }
+
+  static bool sameNetwork(YqGnbState now, YqGnbState previous) =>
+      now.generation == previous.generation &&
+      now.localNodeId == previous.localNodeId &&
+      now.virtualIp == previous.virtualIp &&
+      now.mode == previous.mode &&
+      now.roomId == previous.roomId &&
+      now.customConfDir == previous.customConfDir &&
+      now.indexAddr == previous.indexAddr;
 }
 
 class _Observations {
@@ -118,6 +141,7 @@ class _Observations {
   final devices = <YqDeviceItem>[];
   final keys = <String>{};
   bool negative = false;
+  bool conflict = false;
   bool local = false;
   bool hasLanBinding = false;
 
@@ -151,7 +175,11 @@ class GnbNode {
 
   String get name {
     if (conflict) return '地址映射冲突';
-    for (final label in [device?.alias, device?.name, peer?.label]) {
+    for (final label in [
+      device?.alias,
+      device?.remoteDisplayName,
+      peer?.label,
+    ]) {
       if (label != null && label.trim().isNotEmpty) return label.trim();
     }
     return '内网节点';
@@ -166,7 +194,6 @@ class GnbNode {
           ip,
           name,
           peer?.label,
-          device?.name,
           device?.id,
           device?.platform,
         ].any((v) => v?.toLowerCase().contains(q) == true);

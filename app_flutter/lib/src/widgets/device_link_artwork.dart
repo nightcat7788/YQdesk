@@ -10,8 +10,9 @@ class YqDeviceLinkArtwork extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final ink = dark ? const Color(0xFFFBB879) : const Color(0xFFC55212);
-    final accent = dark ? const Color(0xFFFF862E) : YqTheme.primary;
+    final palette = dark ? YqPalette.dark : YqPalette.light;
+    final ink = palette.navActiveFg;
+    final accent = dark ? YqTheme.primaryHover : YqTheme.primary;
     final dot = Paint()..color = ink.withAlpha(44);
     for (var y = 0.0; y < size.height; y += 13) {
       for (var x = 10.0; x < size.width; x += 13) {
@@ -25,8 +26,7 @@ class YqDeviceLinkArtwork extends CustomPainter {
       ..strokeWidth = 1.6
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
-    final body = Paint()
-      ..color = dark ? const Color(0xFF31251F) : const Color(0xFFFFF6ED);
+    final body = Paint()..color = palette.cardBg;
     void frame(Rect rect, double r) {
       final panel = RRect.fromRectAndRadius(rect, Radius.circular(r));
       canvas.drawRRect(panel, body);

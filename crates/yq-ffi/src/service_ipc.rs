@@ -132,10 +132,24 @@ pub struct OwnerControlFile {
     pub logout_seq: u64,
     #[serde(default)]
     pub gnb: Option<OwnerGnbSpec>,
+    // The agent needs the public endpoint-to-IP bindings for inbound path
+    // verification. Keep them in the owner-only channel, never in status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gnb_bindings: Option<OwnerGnbBindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_route_mode: Option<String>,
     #[serde(default, alias = "account_sync")]
     pub account_sync: Option<OwnerAccountSync>,
     #[serde(default, alias = "updated_unix_ms")]
     pub updated_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnerGnbBindings {
+    pub configuration_id: u64,
+    pub expires_unix_ms: u64,
+    pub peers: Vec<yq_core::gnb::GnbMeshPeer>,
 }
 
 pub fn owner_control_path(root: &Path) -> PathBuf {
@@ -273,6 +287,9 @@ pub fn record_owner_logout(root: &Path) -> Result<OwnerControlFile, String> {
     update_owner_control(root, |c| {
         c.logout_seq = c.logout_seq.saturating_add(1);
         c.account_sync = None;
+        if c.gnb.as_ref().is_some_and(|spec| spec.mode == "account") {
+            c.gnb_bindings = None;
+        }
     })
 }
 
@@ -282,7 +299,28 @@ pub fn record_owner_gnb_spec(
 ) -> Result<OwnerControlFile, String> {
     update_owner_control(root, |c| {
         c.gnb = spec;
+        c.gnb_bindings = None;
     })
+}
+
+pub(crate) fn invalidate_owner_gnb_bindings(root: &Path) {
+    if read_owner_control(root).is_some_and(|c| c.gnb_bindings.is_some()) {
+        let _ = update_owner_control(root, |c| c.gnb_bindings = None);
+    }
+}
+
+/// Publish the launch request and the corresponding lease as one ACL-
+/// preserving write. A peer-only refresh must not restart gnb.exe.
+pub(crate) fn record_owner_gnb_lease(
+    root: &Path,
+    spec: &OwnerGnbSpec,
+    bindings: Option<OwnerGnbBindings>,
+) -> Result<(), String> {
+    update_owner_control(root, |c| {
+        c.gnb = Some(spec.clone());
+        c.gnb_bindings = bindings;
+    })?;
+    Ok(())
 }
 
 /// Syncs the desktop owner's logged-in account session, same-account bound peer
@@ -359,15 +397,30 @@ pub fn sync_owner_account_from_user_dir(user_data_dir: &Path, status_root: &Path
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let mut current = read_owner_control(status_root).unwrap_or_default();
-    if let Some(ref existing) = current.account_sync
-        && existing.same_payload(&candidate)
-    {
-        return;
-    }
-    let prev_seq = current.account_sync.as_ref().map_or(0, |a| a.seq);
+    let mode = yq_core::settings::normalize_network_route_mode(&settings.network_route_mode);
     let now_ms = unix_ms_now();
-    candidate.seq = now_ms.max(prev_seq.saturating_add(1)).max(1);
-    current.account_sync = Some(candidate);
+    let previous = current.account_sync.as_ref();
+    if previous.is_some_and(|existing| existing.same_payload(&candidate)) {
+        if current.network_route_mode.as_deref() == Some(mode) {
+            return;
+        }
+    } else {
+        if previous.is_none_or(|old| {
+            old.server_url != candidate.server_url
+                || (current
+                    .gnb
+                    .as_ref()
+                    .is_some_and(|spec| spec.mode == "account")
+                    && (old.username != candidate.username
+                        || old.session_token != candidate.session_token))
+        }) {
+            current.gnb_bindings = None;
+        }
+        let prev_seq = previous.map_or(0, |a| a.seq);
+        candidate.seq = now_ms.max(prev_seq.saturating_add(1)).max(1);
+        current.account_sync = Some(candidate);
+    }
+    current.network_route_mode = Some(mode.to_owned());
     current.updated_unix_ms = now_ms;
     let _ = write_owner_control(status_root, &current);
 }

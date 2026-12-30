@@ -1,8 +1,8 @@
-//! Zero-copy quad-buffered (4-slot) D3D11 BGRA8 DXGI shared-handle presenter for
+//! Zero-copy adaptive (2–4 slot) D3D11 BGRA8 DXGI shared-handle presenter for
 //! Flutter Windows (`FlutterDesktopTextureRegistrar` GPU surface descriptor).
 //!
 //! Architecture:
-//! - Four `DXGI_FORMAT_B8G8R8A8_UNORM` textures created with
+//! - Two (up to four on demand) `DXGI_FORMAT_B8G8R8A8_UNORM` textures created with
 //!   `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE` and
 //!   `D3D11_RESOURCE_MISC_SHARED`, each exposing its legacy DXGI shared handle
 //!   via `IDXGIResource::GetSharedHandle`.
@@ -12,7 +12,7 @@
 //!   1. Pass 1: pick a slot that is neither `latest_ready` nor in
 //!      `acquired_keeps` (with 4 slots, even when 2 slots are concurrently held
 //!      by Flutter's dual-buffered raster thread and 1 slot is `latest_ready`,
-//!      the 4th slot remains idle and hits Pass 1 with zero jitter).
+//!      the 4th slot remains available).
 //!   2. Pass 2: if 3 slots are in `acquired_keeps` and the 4th is an
 //!      unacquired `latest_ready`, reclaim that 4th slot and clear
 //!      `latest_ready = None` under the lock before conversion starts.
@@ -60,7 +60,7 @@ pub struct AcquiredDxgiSurface {
     pub submitted_ns: u64,
 }
 
-/// Number of BGRA8 DXGI shared texture slots in the ring pool.
+/// Maximum number of BGRA8 DXGI shared texture slots in the ring pool.
 pub const SURFACE_SLOT_COUNT: usize = 4;
 
 /// Cap on the render-confirmation queue so orphaned releases cannot grow
@@ -80,7 +80,7 @@ struct PoolState {
     next_slot_id: u32,
     width: u32,
     height: u32,
-    slots: Option<[TextureSlot; SURFACE_SLOT_COUNT]>,
+    slots: [Option<TextureSlot>; SURFACE_SLOT_COUNT],
     latest_ready: Option<usize>,
     /// Keeps every slot texture currently checked out by Flutter alive (with
     /// refcount) even across out-of-order releases, resolution changes, or
@@ -94,7 +94,7 @@ impl Default for PoolState {
             next_slot_id: 1,
             width: 0,
             height: 0,
-            slots: None,
+            slots: std::array::from_fn(|_| None),
             latest_ready: None,
             acquired_keeps: HashMap::new(),
         }
@@ -231,8 +231,7 @@ impl FlutterSurfacePool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let idx = state.latest_ready?;
         let (slot_id, shared_handle, width, height, submitted_ns, tex_clone) = {
-            let slots = state.slots.as_ref()?;
-            let slot = &slots[idx];
+            let slot = state.slots[idx].as_ref()?;
             (
                 slot.slot_id,
                 slot.shared_handle,
@@ -285,7 +284,7 @@ impl FlutterSurfacePool {
     pub fn clear_active(&self) {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.slots = None;
+            state.slots = std::array::from_fn(|_| None);
             state.latest_ready = None;
             state.width = 0;
             state.height = 0;
@@ -320,99 +319,88 @@ impl FlutterSurfacePool {
         width: u32,
         height: u32,
     ) -> Result<(usize, u32, ID3D11Texture2D), PlatformError> {
-        let mut replace_idx: Option<usize> = None;
-
-        // Fast path: check under lock whether active slots already match.
-        {
+        // Keep two buffers warm. Grow only when Flutter is still reading
+        // an older frame and the next write needs a separate texture.
+        let pending = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.width == width && state.height == height && state.slots.is_some() {
-                let slot_ids = {
-                    let slots = state.slots.as_ref().expect("slots checked above");
-                    std::array::from_fn(|i| slots[i].slot_id)
-                };
-                match select_writable_slot(slot_ids, state.latest_ready, |id| {
-                    state.acquired_keeps.contains_key(&id)
-                }) {
-                    SlotPick::ReuseIdle(idx) => {
-                        let slots = state.slots.as_ref().expect("slots checked above");
-                        return Ok((idx, slots[idx].slot_id, slots[idx].texture.clone()));
+            if state.width == width && state.height == height && state.slots[0].is_some() {
+                // Zero is reserved by alloc_slot_id and never checked out.
+                let ids = state
+                    .slots
+                    .each_ref()
+                    .map(|s| s.as_ref().map_or(0, |s| s.slot_id));
+                let pick = select_writable_slot(ids, state.latest_ready, |id| {
+                    id != 0 && state.acquired_keeps.contains_key(&id)
+                });
+                match pick {
+                    SlotPick::ReuseIdle(idx) | SlotPick::ReclaimLatest(idx) => {
+                        if pick == SlotPick::ReclaimLatest(idx) {
+                            state.latest_ready = None;
+                        }
+                        if let Some(slot) = &state.slots[idx] {
+                            return Ok((idx, slot.slot_id, slot.texture.clone()));
+                        }
+                        Some(idx)
                     }
-                    SlotPick::ReclaimLatest(idx) => {
-                        // Clear `latest_ready` under the lock so `acquire_surface`
-                        // cannot hand out this slot while we overwrite it.
-                        state.latest_ready = None;
-                        let slots = state.slots.as_ref().expect("slots checked above");
-                        return Ok((idx, slots[idx].slot_id, slots[idx].texture.clone()));
-                    }
-                    SlotPick::ReplaceAcquired(idx) => {
-                        replace_idx = Some(idx);
-                    }
+                    SlotPick::ReplaceAcquired(idx) => Some(idx),
                 }
+            } else {
+                None
             }
-        }
+        };
 
-        // Pass 3: all 4 slots were simultaneously held by Flutter. Allocate a
-        // fresh shared texture outside the lock and swap it in so the old
-        // texture remains untouched in `acquired_keeps` until released.
-        if let Some(idx) = replace_idx {
-            let (texture, shared_handle) = allocate_shared_bgra(device, width, height)?;
+        // Allocate outside the lock. Even if all four slots were held,
+        // acquired_keeps retains every old texture until the raster callback.
+        let (texture, shared_handle) = allocate_shared_bgra(device, width, height)?;
+        let mut slot = TextureSlot {
+            slot_id: 0,
+            texture,
+            shared_handle,
+            width,
+            height,
+            submitted_ns: 0,
+        };
+        if let Some(idx) = pending {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.width == width && state.height == height && state.slots.is_some() {
-                let new_id = state.alloc_slot_id();
-                let tex_clone = texture.clone();
+            if state.width == width && state.height == height && state.slots[0].is_some() {
+                slot.slot_id = state.alloc_slot_id();
+                let result = (idx, slot.slot_id, slot.texture.clone());
                 if state.latest_ready == Some(idx) {
                     state.latest_ready = None;
                 }
-                let slots = state.slots.as_mut().expect("slots checked above");
-                slots[idx] = TextureSlot {
-                    slot_id: new_id,
-                    texture,
-                    shared_handle,
-                    width,
-                    height,
-                    submitted_ns: 0,
-                };
-                return Ok((idx, new_id, tex_clone));
+                state.slots[idx] = Some(slot);
+                return Ok(result);
             }
         }
 
-        // Slow path: first frame or resolution changed — allocate 4 new BGRA8
-        // shared textures outside the lock.
-        let mut created_raw = Vec::with_capacity(SURFACE_SLOT_COUNT);
-        for _ in 0..SURFACE_SLOT_COUNT {
-            created_raw.push(allocate_shared_bgra(device, width, height)?);
-        }
-
+        // First frame or resize. Don't drop the old pool if allocation fails.
+        let (texture, shared_handle) = allocate_shared_bgra(device, width, height)?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut iter = created_raw.into_iter();
-        let quad: [TextureSlot; SURFACE_SLOT_COUNT] = std::array::from_fn(|_| {
-            let (texture, shared_handle) = iter.next().expect("4 textures allocated");
-            let slot_id = state.alloc_slot_id();
-            TextureSlot {
-                slot_id,
-                texture,
-                shared_handle,
-                width,
-                height,
-                submitted_ns: 0,
-            }
+        slot.slot_id = state.alloc_slot_id();
+        let result = (0, slot.slot_id, slot.texture.clone());
+        state.slots = std::array::from_fn(|_| None);
+        state.slots[0] = Some(slot);
+        state.slots[1] = Some(TextureSlot {
+            slot_id: state.alloc_slot_id(),
+            texture,
+            shared_handle,
+            width,
+            height,
+            submitted_ns: 0,
         });
-        let first_id = quad[0].slot_id;
-        let first_tex = quad[0].texture.clone();
         state.width = width;
         state.height = height;
-        state.slots = Some(quad);
         state.latest_ready = None;
-        Ok((0, first_id, first_tex))
+        Ok(result)
     }
 
     fn publish_slot(&self, idx: usize, slot_id: u32, submitted_ns: u64) {
         let published = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(slots) = state.slots.as_mut()
-                && slots[idx].slot_id == slot_id
+            if let Some(slot) = state.slots[idx].as_mut()
+                && slot.slot_id == slot_id
             {
-                slots[idx].submitted_ns = submitted_ns;
+                slot.submitted_ns = submitted_ns;
                 state.latest_ready = Some(idx);
                 true
             } else {
@@ -452,9 +440,8 @@ pub struct FlutterDxgiPresenter {
 
 impl FlutterDxgiPresenter {
     /// Creates a presenter bound to `gpu` and publishing frames into `pool`.
-    /// If `initial_width > 0 && initial_height > 0`, pre-allocates the 4
-    /// BGRA8 shared slots eagerly; subsequent frames with different dimensions
-    /// automatically recreate the 4 slots.
+    /// Pre-allocates two shared textures for known dimensions. The pool
+    /// automatically grows up to four slots and resets on resize.
     pub fn new(
         gpu: &Gpu,
         pool: Arc<FlutterSurfacePool>,
@@ -559,6 +546,40 @@ mod tests {
 
         let pick = select_writable_slot(slot_ids, Some(1), |id| acquired.contains(&id));
         assert_eq!(pick, SlotPick::ReplaceAcquired(0));
+    }
+
+    #[test]
+    fn dxgi_pool_grows_only_for_in_flight_frames_and_resets_on_resize() {
+        let Ok(gpu) = crate::gpu::pick_render_gpu() else {
+            eprintln!("DXGI hardware unavailable");
+            return;
+        };
+        let pool = FlutterSurfacePool::new();
+        let count = || pool.state.lock().unwrap().slots.iter().flatten().count();
+        let produce = |width| {
+            let (idx, id, _) = pool
+                .ensure_slots_and_pick_writable(&gpu.device, width, 128)
+                .unwrap();
+            pool.publish_slot(idx, id, 42);
+            id
+        };
+        let first = produce(128);
+        produce(128);
+        assert_eq!(produce(128), first);
+        assert_eq!(count(), 2);
+        let mut held = Vec::new();
+        for expected in [2, 3, 4, 4] {
+            held.push(pool.acquire_surface().unwrap().slot_id);
+            assert!(!held.contains(&produce(128)));
+            assert_eq!(count(), expected);
+        }
+        assert!(!held.contains(&produce(256)));
+        assert_eq!(count(), 2);
+        assert_eq!(pool.state.lock().unwrap().acquired_keeps.len(), 4);
+        for id in held.into_iter().rev() {
+            pool.release_surface(id, 42);
+        }
+        assert!(pool.state.lock().unwrap().acquired_keeps.is_empty());
     }
 
     #[test]

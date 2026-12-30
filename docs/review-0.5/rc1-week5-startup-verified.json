@@ -1,0 +1,180 @@
+{
+  "week4": {
+    "sha256": "91506293ca34138463ada4145dec07338e66b070791ebe8ed9601c799260a66d",
+    "samples": [
+      {
+        "first_snapshot_ms": 671.55,
+        "load_ms": 549.55,
+        "bind_ms": 0.08,
+        "init_ms": 121.81,
+        "read_ms": 0.11,
+        "private_delta_mib": 1.94,
+        "rss_delta_mib": 6.89,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 999.1
+      },
+      {
+        "first_snapshot_ms": 540.43,
+        "load_ms": 4.69,
+        "bind_ms": 0.11,
+        "init_ms": 535.5,
+        "read_ms": 0.13,
+        "private_delta_mib": 1.95,
+        "rss_delta_mib": 6.86,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 942.2
+      },
+      {
+        "first_snapshot_ms": 513.72,
+        "load_ms": 4.98,
+        "bind_ms": 0.09,
+        "init_ms": 508.53,
+        "read_ms": 0.12,
+        "private_delta_mib": 2.03,
+        "rss_delta_mib": 6.94,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 861.2
+      },
+      {
+        "first_snapshot_ms": 525.9,
+        "load_ms": 4.99,
+        "bind_ms": 0.1,
+        "init_ms": 520.7,
+        "read_ms": 0.11,
+        "private_delta_mib": 1.91,
+        "rss_delta_mib": 7.0,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 1061.5
+      },
+      {
+        "first_snapshot_ms": 529.14,
+        "load_ms": 5.12,
+        "bind_ms": 0.1,
+        "init_ms": 523.77,
+        "read_ms": 0.15,
+        "private_delta_mib": 1.95,
+        "rss_delta_mib": 6.89,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 981.0
+      }
+    ],
+    "median": {
+      "first_snapshot_ms": 529.14,
+      "load_ms": 4.99,
+      "bind_ms": 0.1,
+      "init_ms": 520.7,
+      "read_ms": 0.12,
+      "private_delta_mib": 1.95,
+      "rss_delta_mib": 6.89,
+      "threads_delta": 6,
+      "returned_snapshots": 1,
+      "changed_snapshots": 1,
+      "bytes_after_first": 6715,
+      "poll_total_us": 981.0
+    }
+  },
+  "week5": {
+    "sha256": "d98948eaa584eab832e41671111903e398c6f390fd078fb0a3f64ab7c5aed923",
+    "samples": [
+      {
+        "first_snapshot_ms": 680.01,
+        "load_ms": 547.79,
+        "bind_ms": 0.1,
+        "init_ms": 131.99,
+        "read_ms": 0.13,
+        "private_delta_mib": 2.06,
+        "rss_delta_mib": 6.95,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 876.6
+      },
+      {
+        "first_snapshot_ms": 525.51,
+        "load_ms": 4.5,
+        "bind_ms": 0.1,
+        "init_ms": 520.8,
+        "read_ms": 0.11,
+        "private_delta_mib": 2.02,
+        "rss_delta_mib": 6.91,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 1022.0
+      },
+      {
+        "first_snapshot_ms": 213.32,
+        "load_ms": 4.93,
+        "bind_ms": 0.08,
+        "init_ms": 208.21,
+        "read_ms": 0.1,
+        "private_delta_mib": 2.03,
+        "rss_delta_mib": 7.05,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 948.9
+      },
+      {
+        "first_snapshot_ms": 272.3,
+        "load_ms": 4.94,
+        "bind_ms": 0.09,
+        "init_ms": 267.16,
+        "read_ms": 0.11,
+        "private_delta_mib": 2.02,
+        "rss_delta_mib": 6.88,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 1006.9
+      },
+      {
+        "first_snapshot_ms": 319.87,
+        "load_ms": 4.84,
+        "bind_ms": 0.08,
+        "init_ms": 314.82,
+        "read_ms": 0.12,
+        "private_delta_mib": 1.99,
+        "rss_delta_mib": 6.88,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 910.0
+      }
+    ],
+    "median": {
+      "first_snapshot_ms": 319.87,
+      "load_ms": 4.93,
+      "bind_ms": 0.09,
+      "init_ms": 267.16,
+      "read_ms": 0.11,
+      "private_delta_mib": 2.02,
+      "rss_delta_mib": 6.91,
+      "threads_delta": 6,
+      "returned_snapshots": 1,
+      "changed_snapshots": 1,
+      "bytes_after_first": 6715,
+      "poll_total_us": 948.9
+    }
+  }
+}

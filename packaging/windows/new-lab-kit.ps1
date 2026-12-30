@@ -35,10 +35,6 @@ function Add-LabInput([string]$Entry, [string]$Source) {
 function Add-LabBuild([string]$Folder, [string]$Directory) {
     $package = Read-LocalPackage $Directory
     $installer = [IO.Path]::GetFileName($package.Installer)
-    if ($installer -cnotmatch '\AYQdesk-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe\z' -or
-        $installer -cne "YQdesk-Setup-$($package.Version)-x64.exe") {
-        throw "Unexpected installer identity in $Folder"
-    }
     foreach ($name in $package.Files.Keys) {
         if ($name -match '\.(key|pem|pfx|p12|private|env|db|sqlite|bak|log|map)$' -or
             ($name -like '*.json' -and $name -notin 'native_assets.json',
@@ -61,18 +57,20 @@ function Add-LabBuild([string]$Folder, [string]$Directory) {
         $expected = $inputs["$Folder/$leaf"].Hash + '  ' + $leaf
         if ($expected -notin $lines) { throw "Checksum mismatch for $Folder/$leaf" }
     }
-    return $package.Hash
+    return $package
 }
 
-$currentHash = Add-LabBuild 'current' $OutputDir
-$previousHash = Add-LabBuild 'previous' $PreviousDir
-if ($currentHash -eq $previousHash) { throw 'Current and previous installers must be distinct builds.' }
+$current = Add-LabBuild 'current' $OutputDir
+$previous = Add-LabBuild 'previous' $PreviousDir
+Assert-UpgradePair $previous $current
+Write-Host "Lab upgrade: $($previous.Build) to $($current.Build)"
 foreach ($name in @(
     'tools/test-gnb-pair.ps1',
     'tools/test-gnb-pair-macos.py',
     'tools/compare-gnb-pair.ps1',
     'packaging/windows/gnb-win64.json',
     'packaging/windows/test-package-common.ps1',
+    'packaging/windows/test-lifecycle.ps1',
     'packaging/windows/test-admin-lifecycle.ps1',
     'packaging/windows/test-wintun.ps1',
     'docs/review-0.5/gnb-pair.zh-CN.md'

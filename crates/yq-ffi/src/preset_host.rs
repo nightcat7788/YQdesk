@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use yq_core::settings::{KeymapBinding, KeymapPreset, MacroStep, SettingsStore, ShortcutMacro};
+use yq_core::settings::{
+    KeymapBinding, KeymapPreset, MacroStep, SettingsFile, SettingsStore, ShortcutMacro,
+};
 
 use crate::input_sink::LiveInputSink;
 use crate::state::{
@@ -258,15 +260,20 @@ fn merged_presets(custom: &[KeymapPreset]) -> Vec<KeymapPresetSnapshot> {
 
 /// Loads keymap presets, active preset id, and shortcut macros from disk into
 /// `AppState`.
-pub fn sync_presets_and_macros_from_disk(data_dir: &Path, state: &Arc<AppState>) {
+#[cfg(test)]
+fn sync_presets_and_macros_from_disk(data_dir: &Path, state: &Arc<AppState>) {
     let settings = SettingsStore::open(data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
+    sync_presets_and_macros(&settings, state);
+}
+
+pub(crate) fn sync_presets_and_macros(settings: &SettingsFile, state: &AppState) {
     let presets = merged_presets(&settings.keymap_presets);
     let active_id = if !settings.active_keymap_id.is_empty()
         && presets.iter().any(|p| p.id == settings.active_keymap_id)
     {
-        settings.active_keymap_id
+        settings.active_keymap_id.clone()
     } else {
         presets.first().map(|p| p.id.clone()).unwrap_or_default()
     };

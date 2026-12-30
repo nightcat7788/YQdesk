@@ -30,6 +30,29 @@ $state.boot = $boot
 $state.stage = 'AfterReboot'
 Assert-LabCheckpoint $state Uninstall $boot 'lab-1' 'new'
 Assert-Rejected { Assert-LabCheckpoint $state Uninstall ($boot+1) 'lab-1' 'new' } 'AfterReboot'
+& {
+    $previous = @{ Hash=('A' * 64); PortableHash=('B' * 64) }
+    $current = @{ Hash=('C' * 64); PortableHash=('D' * 64) }
+    $removeHash = 'E' * 64
+    $record = @{ setup=$current.Hash; previous=$previous.Hash; uninstaller=$removeHash
+        currentPortable=$current.PortableHash; previousPortable=$previous.PortableHash
+        identity=('F' * 64); access=('0' * 64) } | ConvertTo-Json | ConvertFrom-Json -AsHashtable
+    Assert-LabEvidence $record $previous $current $removeHash
+    foreach ($field in $record.Keys) {
+        foreach ($value in '', 'x', ('1' * 63), @(1,2)) {
+            $bad = $record.Clone()
+            $bad[$field] = $value
+            Assert-Rejected { Assert-LabEvidence $bad $previous $current $removeHash } 'Invalid checkpoint'
+        }
+        $bad = $record.Clone()
+        $bad.Remove($field)
+        Assert-Rejected { Assert-LabEvidence $bad $previous $current $removeHash } 'Invalid checkpoint'
+        if ($field -notin 'identity','access') {
+            $bad[$field] = '9' * 64
+            Assert-Rejected { Assert-LabEvidence $bad $previous $current $removeHash } 'Changed test build'
+        }
+    }
+}
 $exe = 'C:\Program Files\YQdesk\yq-service.exe'
 $service = @{ State='Running'; StartName='LocalSystem'; StartMode='Auto'; PathName="""$exe"" --service"; ProcessId=50 }
 Assert-LabService $service $exe Running
@@ -55,41 +78,105 @@ foreach ($field in 'running','beingControlled') {
     $bad[$field] = !$bad[$field]
     if (Test-LabAgent $bad 7001 $agent $service $exe) { throw "Accepted invalid status $field" }
 }
+$accessStatus = @{ allowRemote=$false; hasFixedPassword=$false; accountBound=$false }
+$accessHash = Get-LabAccessDigest $accessStatus 'directory' 'key'
+foreach ($field in 'allowRemote','hasFixedPassword','accountBound') {
+    $changed = $accessStatus.Clone()
+    $changed[$field] = $true
+    if ((Get-LabAccessDigest $changed 'directory' 'key') -ceq $accessHash) { throw "Missed access change $field" }
+    $changed[$field] = 'true'
+    Assert-Rejected { Get-LabAccessDigest $changed 'directory' 'key' } 'access settings'
+}
+if ((Get-LabAccessDigest $accessStatus 'changed' 'key') -ceq $accessHash -or
+    (Get-LabAccessDigest $accessStatus 'directory' 'changed') -ceq $accessHash) { throw 'Missed ACL change' }
+$week3 = @{ Hash='week3'; Build='0.5.0+6'; Version='0.5.0+6' }
+$week2 = @{ Hash='week2'; Build='0.5.0+5'; Version='0.5.0' }
+$week4 = @{ Hash='week4'; Build='0.5.0+7'; Version='0.5.0+7' }
+Assert-UpgradePair $week3 $week4
+if ((Test-DowngradeGuard $week2) -or !(Test-DowngradeGuard $week3)) { throw 'Wrong reverse test selection' }
+if (Test-DowngradeGuard @{ Build='0.5.0+5'; Version='0.5.0+5' }) { throw 'Legacy rollback test selected' }
+Assert-UpgradePair $week2 $week3
+Assert-UpgradePair @{ Hash='old'; Build='0.3.0+99' } $week3
+Assert-UpgradePair $week3 @{ Hash='future'; Build='0.5.0+10'; Version='0.5.0+10' }
+Assert-Rejected { Assert-UpgradePair $week3 $week2 } 'register its full build'
+foreach ($build in '0.5.0+6', '0.5.0+10', '0.6.0+1') {
+    Assert-Rejected { Assert-UpgradePair @{ Hash='different'; Build=$build } $week3 } 'strictly newer'
+}
+Assert-Rejected { Assert-UpgradePair @{ Hash='week3'; Build='0.5.0+5' } $week3 } 'strictly newer'
 
 & {
     $app = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('yq-lab-' + [guid]::NewGuid()))).FullName
     $keyFile = Join-Path $app 'identity.fixture'
     $cli = Join-Path $app 'yq-cli.exe'
-    $previous = @{ Installer='old'; Files=@{} }
+    $remove = Join-Path $app 'remove.fixture'
+    $previous = @{ Installer='old'; Files=@{}; Build=$week2.Build; Version=$week2.Version }
     $current = @{ Installer='new'; Files=@{} }
     $calls = [Collections.Generic.List[string]]::new()
-    function Invoke-LabProcess([string]$Path, [string[]]$Options, [string]$Label, [switch]$Busy) {
+    $mockService = @{ ProcessId=100 }
+    $interrupt = $false
+    function Get-LabService { $mockService }
+    function Invoke-LabProcess([string]$Path, [string[]]$Options, [string]$Label, [switch]$Busy, [switch]$Downgrade) {
         if ($Label -eq 'install' -and ($Path -ne 'old' -or '/TASKS="installservice,!desktopicon"' -notin $Options)) {
             throw 'Previous service installation not requested'
         }
         if ($Label -like '*upgrade' -and $Path -ne 'new') { throw 'Wrong upgrade build' }
         if ($Label -eq 'blocked-upgrade' -and !$Busy) { throw 'Lock not verified' }
+        if ($Label -eq 'blocked-downgrade') {
+            if (!$Downgrade -or $Path -ne 'old' -or '/TASKS="!installservice,!desktopicon"' -notin $Options) {
+                throw 'Wrong downgrade probe'
+            }
+            if ($interrupt) { $mockService.ProcessId++ }
+        }
         $calls.Add($Label)
     }
-    function Assert-LabInstall($Package, [string]$Expected, [string]$NodeHash) {
+    function Assert-LabInstall($Package, [string]$Expected, [string]$NodeHash, [string]$AccessHash) {
         if ($calls.Count -gt 1 -and (Get-FileHash -LiteralPath $keyFile).Hash -cne $NodeHash) { throw 'Identity missing' }
+        if ($calls.Count -gt 1 -and $Expected -eq 'Running' -and $AccessHash -cne 'original') { throw 'Access baseline missing' }
+        if ($calls.Count -eq 1) { Write-Output 'original' }
         $calls.Add("$($Package.Installer)-$Expected")
     }
     try {
         'fixture' | Set-Content -LiteralPath $keyFile
         'fixture' | Set-Content -LiteralPath $cli
+        'fixture' | Set-Content -LiteralPath $remove
         $current.Files['yq-cli.exe'] = (Get-FileHash -LiteralPath $cli).Hash
         Assert-InstalledPayload $current $app
         'changed' | Set-Content -LiteralPath $cli
         Assert-Rejected { Assert-InstalledPayload $current $app } 'mismatch'
         Assert-Rejected { Test-YqWintun $cli } 'pinned build'
-        $null = Invoke-LabInstall
+        'fixture YQdesk upgrade 0.5.0.5 to 0.5.0+6' | Set-Content -LiteralPath $cli
+        Assert-SetupAction $cli $week2 $week3
+        Assert-Rejected { Assert-SetupAction $cli $week3 $week3 -Repair } 'Missing installer decision'
+        'fixture YQdesk repair 0.5.0+60' | Set-Content -LiteralPath $cli
+        Assert-Rejected { Assert-SetupAction $cli $week3 $week3 -Repair } 'Missing installer decision'
+        'fixture YQdesk repair 0.5.0+6' | Set-Content -LiteralPath $cli
+        Assert-SetupAction $cli $week3 $week3 -Repair
+        Assert-Rejected { Assert-DowngradeBlocked 4 $cli $week3 $week4 } 'Missing downgrade rejection'
+        'fixture YQdesk version check blocked installation: A newer YQdesk build (0.5.0.7) is installed. Use that build or a later installer instead of 0.5.0+6.' | Set-Content -LiteralPath $cli
+        Assert-DowngradeBlocked 4 $cli $week3 $week4
+        Assert-Rejected { Assert-DowngradeBlocked 0 $cli $week3 $week4 } 'Missing downgrade rejection'
+        Assert-Rejected { Assert-DowngradeBlocked 4 $cli $week2 $week4 } 'Missing downgrade rejection'
+        Assert-Rejected { Assert-DowngradeBlocked 4 $cli $week3 $week3 } 'Missing downgrade rejection'
+        $baseline = Invoke-LabInstall
+        if ($baseline.access -cne 'original' -or $baseline.identity -cne (Get-FileHash -LiteralPath $keyFile).Hash) {
+            throw 'Missing access or identity checkpoint'
+        }
         if (($calls -join ',') -cne 'install,old-Running,blocked-upgrade,old-Running,upgrade,new-Running,stop,new-Stopped,repair,new-Stopped,start,new-Running') {
             throw 'Unexpected service sequence'
         }
+        $previous.Build = $week3.Build
+        $previous.Version = $week3.Version
+        $calls.Clear()
+        $null = Invoke-LabInstall
+        if (($calls -join ',') -cne 'install,old-Running,blocked-upgrade,old-Running,upgrade,new-Running,blocked-downgrade,new-Running,stop,new-Stopped,repair,new-Stopped,start,new-Running') {
+            throw 'Missing rollback guard or incorrect service sequence'
+        }
+        $calls.Clear()
+        $interrupt = $true
+        Assert-Rejected { Invoke-LabInstall } 'Downgrade interrupted service'
     } finally {
-        Remove-Item -LiteralPath $keyFile,$cli -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $keyFile,$cli,$remove -ErrorAction SilentlyContinue
         [IO.Directory]::Delete($app)
     }
 }
-Write-Host 'Admin guard, boot, SCM, agent freshness, payload and upgrade fixture tests passed.'
+Write-Host 'Admin guard, boot, SCM, agent freshness, permissions, payload, version and upgrade fixture tests passed.'

@@ -11,8 +11,10 @@ use tokio::sync::watch;
 use yq_core::audio::opus::OpusCodec;
 use yq_core::audio::recv::{AudioReceiverHandle, run_audio_receiver};
 use yq_core::clock::monotonic_ns;
-use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
-use yq_core::platform::{CodedFrame, Decoder, PlatformError, VideoTexture};
+use yq_core::media::recv::{
+    ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_playback_receiver,
+};
+use yq_core::platform::{CodedFrame, Decoder, PlatformError, Presenter, VideoTexture};
 use yq_core::protocol::{AudioFormat, Codec, ControlMessage, FEATURE_AUDIO};
 use yq_core::transport::controller::ControllerSession;
 use yq_platform_windows::audio_playback::WasapiSink;
@@ -20,6 +22,7 @@ use yq_platform_windows::flutter_present::FlutterDxgiPresenter;
 use yq_platform_windows::gpu::Gpu;
 use yq_platform_windows::media::controller_decoder_for;
 
+use crate::connection_trace::{FailureReason, MediaObserver, Stage};
 use crate::state::AppState;
 use crate::video_surface::VideoSurfaceBridge;
 
@@ -32,9 +35,11 @@ pub(crate) type StartedAudioReceiver = (
     watch::Sender<Option<u64>>,
 );
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn rebuild_windows_receiver(
     gpu: &Gpu,
     session: &Arc<ControllerSession>,
+    state: &Arc<AppState>,
     codec: Codec,
     width: u16,
     height: u16,
@@ -46,28 +51,50 @@ pub(crate) async fn rebuild_windows_receiver(
         let _ = tokio::time::timeout(TEARDOWN_BOUND, old.join()).await;
     }
     *snapshot_rx = None;
-    match build_windows_receiver(gpu, session, codec, width, height) {
+    match build_windows_receiver(gpu, session, state, codec, width, height) {
         Ok(new_recv) => {
             *snapshot_rx = Some(new_recv.snapshot.clone());
             *receiver = Some(new_recv);
         }
         Err(err) => {
+            state.trace_event(Stage::Unavailable, None, Some(FailureReason::DecodeFailed));
             tracing::warn!(error = %err, width, height, ?codec, "重建主控端视频解码管线失败");
         }
     }
 }
 
-struct BoxedDecoder(Box<dyn Decoder>);
+struct BoxedDecoder(Box<dyn Decoder>, Option<MediaObserver>);
+
+struct ObservedPresenter(FlutterDxgiPresenter, Option<MediaObserver>);
+
+impl Presenter for ObservedPresenter {
+    fn present(&mut self, texture: &VideoTexture) -> Result<u64, PlatformError> {
+        let submitted = self.0.present(texture)?;
+        if let Some(observer) = self.1.take() {
+            observer.record(Stage::FirstFrame, None);
+        }
+        Ok(submitted)
+    }
+
+    fn take_rendered(&mut self) -> Option<(u64, u64)> {
+        self.0.take_rendered()
+    }
+}
 
 impl Decoder for BoxedDecoder {
     fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
-        self.0.decode(frame)
+        self.0.decode(frame).inspect_err(|_| {
+            if let Some(observer) = self.1.take() {
+                observer.record(Stage::Unavailable, Some(FailureReason::DecodeFailed));
+            }
+        })
     }
 }
 
 pub(crate) fn build_windows_receiver(
     gpu: &Gpu,
     session: &Arc<ControllerSession>,
+    state: &Arc<AppState>,
     codec: Codec,
     width: u16,
     height: u16,
@@ -77,10 +104,10 @@ pub(crate) fn build_windows_receiver(
     let pool = VideoSurfaceBridge::global().pool();
     let presenter = FlutterDxgiPresenter::new(gpu, pool, u32::from(width), u32::from(height))
         .map_err(|e| e.to_string())?;
-    run_receiver(
+    run_playback_receiver(
         Arc::clone(session),
-        BoxedDecoder(decoder),
-        presenter,
+        BoxedDecoder(decoder, Some(MediaObserver::new(state))),
+        ObservedPresenter(presenter, Some(MediaObserver::new(state))),
         ReceiverConfig {
             expected_codec: Some(codec),
             ..ReceiverConfig::default()

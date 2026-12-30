@@ -30,12 +30,20 @@ void main() {
                 const YqWaterfallItem(
                   key: Key('wf_item_0'),
                   index: 0,
-                  child: SizedBox(width: 120, height: 40, child: Text('Card 0')),
+                  child: SizedBox(
+                    width: 120,
+                    height: 40,
+                    child: Text('Card 0'),
+                  ),
                 ),
                 const YqWaterfallItem(
                   key: Key('wf_item_4'),
                   index: 4,
-                  child: SizedBox(width: 120, height: 40, child: Text('Card 4')),
+                  child: SizedBox(
+                    width: 120,
+                    height: 40,
+                    child: Text('Card 4'),
+                  ),
                 ),
                 YqSpringPressable(
                   key: const Key('spring_btn'),
@@ -48,7 +56,7 @@ void main() {
                 ),
                 const YqRadarRipple(
                   key: Key('standalone_radar'),
-                  color: Color(0xFFF97316),
+                  color: Color(0xFF8EAFDA),
                   stagePulseToken: 1,
                   child: YqBrandMark(size: 36),
                 ),
@@ -164,7 +172,7 @@ void main() {
         );
         expect(find.text('正在确认线路'), findsOneWidget);
         expect(find.text(pending.notice), findsOneWidget);
-        expect(find.text('GNB 内网'), findsNothing);
+        expect(find.text('GNB 跨网'), findsNothing);
         expect(find.text('已完成'), findsNothing);
         expect(find.text('硬解管线就绪'), findsNothing);
 
@@ -174,14 +182,14 @@ void main() {
         expect(
           pendingRadar.color,
           theme.brightness == Brightness.dark
-              ? const Color(0xFFF97316)
-              : const Color(0xFFEA580C),
+              ? const Color(0xFF8EAFDA)
+              : const Color(0xFF476997),
         );
         if (theme.brightness == Brightness.dark) {
           final scrimBox = tester.widget<ColoredBox>(
             find.byKey(const Key('connect_transition_overlay')),
           );
-          expect(scrimBox.color, const Color(0xCC111214));
+          expect(scrimBox.color, const Color(0xCC15191F));
         }
 
         // Inspect all Container/ColoredBox colors in overlay to verify 0 purple/indigo residue.
@@ -198,7 +206,7 @@ void main() {
 
         await showOverlay(pending, hint: true);
         expect(find.text('正在尝试内网连接'), findsOneWidget);
-        expect(find.text('GNB 内网'), findsNothing);
+        expect(find.text('GNB 跨网'), findsNothing);
         await showOverlay(
           pending.copyWith(hudPathKind: 'public_relay'),
           hint: true,
@@ -207,7 +215,7 @@ void main() {
         expect(find.text('正在尝试内网连接'), findsNothing);
 
         await showOverlay(pending.copyWith(hudPathKind: 'gnb'));
-        expect(find.text('GNB 内网'), findsOneWidget);
+        expect(find.text('GNB 跨网'), findsOneWidget);
         final gnbRadar = tester.widget<YqRadarRipple>(
           find.byKey(const Key('connect_radar_ripple')),
         );
@@ -221,11 +229,13 @@ void main() {
           ),
         );
         expect(find.text('正在确认线路'), findsOneWidget);
-        expect(find.text('GNB 内网'), findsNothing);
+        expect(find.text('GNB 跨网'), findsNothing);
         expect(find.textContaining('正在重连'), findsOneWidget);
         expect(
           tester.widget<YqRadarRipple>(find.byType(YqRadarRipple)).color,
-          const Color(0xFFF59E0B),
+          theme.brightness == Brightness.dark
+              ? const Color(0xFFD1AB73)
+              : const Color(0xFF795922),
         );
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -290,7 +300,7 @@ void main() {
 
       // Verify the GNB link capsule and monospace FPS · RTT ms chip.
       expect(find.byKey(const Key('hud_top_link_capsule')), findsOneWidget);
-      expect(find.text('GNB 内网'), findsOneWidget);
+      expect(find.text('GNB 跨网'), findsOneWidget);
       final telemetryFinder = find.byKey(const Key('hud_top_telemetry_chip'));
       expect(telemetryFinder, findsOneWidget);
       expect(find.text('144 FPS · 7 ms'), findsOneWidget);
@@ -441,7 +451,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('LAN 直连'), findsOneWidget);
+        expect(find.text('局域网直连'), findsOneWidget);
 
         // Connected StreamHud expanded at 360x800.
         bridge.setMockState(
@@ -522,14 +532,8 @@ void main() {
       await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
       await tester.pump();
-      expect(
-        bridge.mockKeys.any((k) => k.scancode == 0x1E && k.down),
-        isTrue,
-      );
-      expect(
-        bridge.mockKeys.any((k) => k.scancode == 0x1E && !k.down),
-        isTrue,
-      );
+      expect(bridge.mockKeys.any((k) => k.scancode == 0x1E && k.down), isTrue);
+      expect(bridge.mockKeys.any((k) => k.scancode == 0x1E && !k.down), isTrue);
     },
   );
 }

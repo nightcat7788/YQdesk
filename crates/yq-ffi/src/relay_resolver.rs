@@ -1,19 +1,16 @@
-//! Self-hosted relay priority resolver (`GET /api/v1/relay` with `<= 2.5 s`
-//! timeout and `60 s` TTL cache), live standby `Endpoint` `RelayMap` hot-sync,
-//! and `CongestionControl::Bbr3` endpoint fallback ladder
-//! (`CustomWithFallback` -> `Default` / `Disabled`) for `yq-ffi`.
-
+//! Compatibility tests for the legacy relay protocol and resolver.
+//! Never linked into application or service session builds.
+use crate::intranet::effective_physical_bind_addr;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, RelayConfig, RelayUrl, SecretKey};
-use tokio::sync::watch;
 use yq_core::directory::DirectoryError;
-use yq_core::settings::{SettingsFile, SettingsStore};
+use yq_core::settings::SettingsFile;
 use yq_core::transport::endpoint::{
-    CongestionControl, EndpointConfig, NodeEndpoint, RelayOpt, TransportError, build_endpoint,
+    CongestionControl, EndpointConfig, RelayOpt, TransportError, build_endpoint,
 };
 
 use crate::auth_store::{DirectoryHandle, effective_registration_code};
@@ -155,17 +152,6 @@ impl RelayResolver {
     }
 }
 
-static GLOBAL_RELAY_RESOLVER: OnceLock<RelayResolver> = OnceLock::new();
-
-pub fn global_relay_resolver() -> &'static RelayResolver {
-    GLOBAL_RELAY_RESOLVER.get_or_init(RelayResolver::default)
-}
-
-/// Clears the process-wide `/api/v1/relay` TTL cache.
-pub fn invalidate_relay_cache() {
-    global_relay_resolver().invalidate();
-}
-
 /// Builds an [`EndpointConfig`] for `yq-ffi` with [`DEFAULT_FFI_CC`] (`Bbr3`).
 pub fn ffi_endpoint_config(relay: RelayOpt, accept: bool, secret_key: SecretKey) -> EndpointConfig {
     ffi_endpoint_config_with_bind(relay, accept, secret_key, None)
@@ -186,14 +172,6 @@ pub fn ffi_endpoint_config_with_bind(
         accept,
         secret_key: Some(secret_key),
         cc: DEFAULT_FFI_CC,
-    }
-}
-
-/// Extracts the parsed custom [`RelayUrl`] carried by `relay_opt`, if any.
-pub(crate) fn custom_relay_url_of(relay_opt: &RelayOpt) -> Option<RelayUrl> {
-    match relay_opt {
-        RelayOpt::Custom(raw) | RelayOpt::CustomWithFallback(raw) => RelayUrl::from_str(raw).ok(),
-        RelayOpt::Default | RelayOpt::Disabled => None,
     }
 }
 
@@ -266,184 +244,6 @@ pub(crate) async fn sync_endpoint_relay_opt(
                         .await;
                 }
             }
-        }
-    }
-}
-
-/// Resolves `/api/v1/relay` for `settings` and hot-updates `endpoint`'s live
-/// `RelayMap` so runtime `SaveNetwork` / `presence_reload` switches home relay
-/// without restarting the process.
-pub(crate) async fn refresh_standby_endpoint_relay(
-    endpoint: &Endpoint,
-    prev_custom: &mut Option<RelayUrl>,
-    data_dir: &Path,
-    settings: &SettingsFile,
-    secret_key: &SecretKey,
-) -> RelayOpt {
-    let opt = global_relay_resolver()
-        .resolve_from_settings(data_dir, settings, secret_key)
-        .await;
-    sync_endpoint_relay_opt(endpoint, prev_custom, &opt).await;
-    opt
-}
-
-/// Resolves the effective UDP bind address for QUIC sockets, preventing
-/// single-NIC physical binding from dropping `10.199.0.x` OpenGNB WinTun
-/// packets whenever GNB is enabled and route mode is not `"standard"`.
-pub(crate) fn effective_physical_bind_addr(
-    settings: &SettingsFile,
-    gnb_enabled: bool,
-) -> Option<std::net::SocketAddr> {
-    let mode = yq_core::settings::normalize_network_route_mode(&settings.network_route_mode);
-    if gnb_enabled && mode != yq_core::settings::ROUTE_MODE_STANDARD {
-        if settings.direct_physical_nic {
-            tracing::info!(
-                mode,
-                "OpenGNB 虚拟专网已启用：自动保持 0.0.0.0:0 全网卡监听以确保物理网卡与 10.199.0.x 虚拟网段同时可达"
-            );
-        }
-        return None;
-    }
-    yq_core::net_iface::resolve_physical_bind_addr(settings.direct_physical_nic)
-}
-
-/// Resolves the preferred relay from `data_dir` and binds the controlled standby
-/// endpoint with `Bbr3`, racing every network wait against `shutdown_rx`.
-/// Returns `None` if shutdown was signalled, or `Some(Ok((node, active_custom_relay)))`.
-pub(crate) async fn build_controlled_endpoint(
-    data_dir: &Path,
-    secret_key: &SecretKey,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<Result<(NodeEndpoint, Option<RelayUrl>), TransportError>> {
-    let settings = SettingsStore::open(data_dir)
-        .and_then(|s| s.load())
-        .unwrap_or_default();
-    let gnb_enabled = crate::gnb_host::load_gnb_settings(data_dir).enabled;
-
-    let mut current = tokio::select! {
-        _ = shutdown_rx.changed() => return None,
-        opt = global_relay_resolver().resolve_from_settings(data_dir, &settings, secret_key) => opt,
-    };
-
-    let mut preferred_bind = effective_physical_bind_addr(&settings, gnb_enabled);
-    if let Some(addr) = preferred_bind {
-        tracing::info!(%addr, "被控端启用物理网卡穿透直连绑定");
-    }
-
-    let mut step = 0usize;
-    loop {
-        let cfg = ffi_endpoint_config_with_bind(
-            current.clone(),
-            true,
-            secret_key.clone(),
-            preferred_bind,
-        );
-        let built = tokio::select! {
-            _ = shutdown_rx.changed() => return None,
-            res = build_endpoint(&cfg) => res,
-        };
-        match built {
-            Ok(node) => {
-                let active_custom = custom_relay_url_of(&current);
-                return Some(Ok((node, active_custom)));
-            }
-            Err(TransportError::Bind(ref msg)) if preferred_bind.is_some() => {
-                tracing::warn!(
-                    bind = ?preferred_bind,
-                    error = %msg,
-                    "物理网卡直连绑定失败，自动回退默认 0.0.0.0:0 路由"
-                );
-                preferred_bind = None;
-            }
-            Err(err) => match next_fallback_relay(&current, &err) {
-                Some(next) => {
-                    tracing::warn!(
-                        step,
-                        from = ?current,
-                        to = ?next,
-                        error = %err,
-                        "被控端中继端点不可用，降级尝试下一候选端点"
-                    );
-                    current = next;
-                    step += 1;
-                }
-                None => return Some(Err(err)),
-            },
-        }
-    }
-}
-
-/// Resolves the preferred relay (when `needs_relay` is `true`) and binds a
-/// controller session endpoint with `Bbr3`.
-pub(crate) async fn build_controller_endpoint(
-    data_dir: &Path,
-    settings: &SettingsFile,
-    secret_key: &SecretKey,
-    needs_relay: bool,
-) -> Result<NodeEndpoint, TransportError> {
-    let gnb_enabled = crate::gnb_host::load_gnb_settings(data_dir).enabled;
-    let mut preferred_bind = effective_physical_bind_addr(settings, gnb_enabled);
-    if let Some(addr) = preferred_bind {
-        tracing::info!(%addr, "主控端启用物理网卡穿透直连绑定");
-    }
-
-    if !needs_relay {
-        let cfg = ffi_endpoint_config_with_bind(
-            RelayOpt::Disabled,
-            false,
-            secret_key.clone(),
-            preferred_bind,
-        );
-        return match build_endpoint(&cfg).await {
-            Ok(node) => Ok(node),
-            Err(TransportError::Bind(_)) if preferred_bind.is_some() => {
-                build_endpoint(&ffi_endpoint_config(
-                    RelayOpt::Disabled,
-                    false,
-                    secret_key.clone(),
-                ))
-                .await
-            }
-            Err(err) => Err(err),
-        };
-    }
-
-    let mut current = global_relay_resolver()
-        .resolve_from_settings(data_dir, settings, secret_key)
-        .await;
-
-    let mut step = 0usize;
-    loop {
-        let cfg = ffi_endpoint_config_with_bind(
-            current.clone(),
-            false,
-            secret_key.clone(),
-            preferred_bind,
-        );
-        match build_endpoint(&cfg).await {
-            Ok(node) => return Ok(node),
-            Err(TransportError::Bind(ref msg)) if preferred_bind.is_some() => {
-                tracing::warn!(
-                    bind = ?preferred_bind,
-                    error = %msg,
-                    "主控端物理网卡直连绑定失败，回退默认路由"
-                );
-                preferred_bind = None;
-            }
-            Err(err) => match next_fallback_relay(&current, &err) {
-                Some(next) => {
-                    tracing::warn!(
-                        step,
-                        from = ?current,
-                        to = ?next,
-                        error = %err,
-                        "主控端中继端点不可用，降级尝试下一候选端点"
-                    );
-                    current = next;
-                    step += 1;
-                }
-                None => return Err(err),
-            },
         }
     }
 }

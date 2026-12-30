@@ -11,13 +11,16 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
-use crate::clock::monotonic_ns;
-use crate::media::fec::FecCodec;
-use crate::media::recv::{CompleteFrame, Pipeline, codec_matches};
-use crate::protocol::{Codec, FrameHeader, MAX_TOTAL_SHARDS, ShardHeader};
+use crate::clock::{monotonic_ns, monotonic_ns_at};
+use crate::media::fec::{FecCodec, LayoutSweep};
+use crate::media::recv::{CompleteFrame, MAX_REORDER_FRAMES, Pipeline, codec_matches};
+use crate::media::slot::DecoderSlot;
+use crate::platform::CodedFrame;
+use crate::protocol::{Codec, FrameHeader, MAX_TOTAL_SHARDS, SHARD_TARGET_BYTES, ShardHeader};
 use crate::transport::controller::{ControllerSession, MAX_PAYLOAD_LEN};
 
 /// Maximum number of concurrent in-flight frames retained in [`FrameSet`].
@@ -73,11 +76,64 @@ pub enum Deposit {
     Refused,
 }
 
+/// The first stripe fixes both the frame's deadline and its trace timestamp.
+/// All readers for the same frame observe the same cancellation signal.
+struct Registration {
+    first: bool,
+    gap_break: Option<u64>,
+    evicted_break: Option<u64>,
+    header_ns: u64,
+    closed: watch::Receiver<bool>,
+}
+
+#[derive(Debug)]
+enum HeaderError {
+    Finished,
+    Refused,
+}
+
+/// A later frame can finish before the first stripe of its predecessor even
+/// arrives. Keep one bit per sequence in the decoder's reorder window so a
+/// missing header can still heal, without keeping finished frames alive.
+#[derive(Default)]
+struct FinishedFrames {
+    highest: Option<u64>,
+    // Bit zero is `highest`. Bit i marks `highest - i` complete or abandoned.
+    bits: u64,
+}
+
+impl FinishedFrames {
+    fn rejects_new_header(&self, seq: u64) -> bool {
+        let Some(age) = self.highest.and_then(|high| high.checked_sub(seq)) else {
+            return false;
+        };
+        age > MAX_REORDER_FRAMES as u64 || self.bits & (1 << age) != 0
+    }
+
+    fn record(&mut self, seq: u64) {
+        const { assert!(MAX_REORDER_FRAMES < u64::BITS as usize) };
+        let high = self.highest.unwrap_or(seq);
+        if seq > high {
+            let step = seq - high;
+            self.bits = if step > MAX_REORDER_FRAMES as u64 {
+                0
+            } else {
+                self.bits << step
+            };
+        }
+        let high = high.max(seq);
+        self.highest = Some(high);
+        if high - seq <= MAX_REORDER_FRAMES as u64 {
+            self.bits |= 1 << (high - seq);
+        }
+    }
+}
+
 /// Per-sequence shard assembly ledger.
 pub struct FrameSet {
     frame_deadline: Duration,
     keyframe_deadline: Duration,
-    finished_up_to: Option<u64>,
+    finished: FinishedFrames,
     last_accepted_seq: Option<u64>,
     frames: HashMap<u64, FrameState>,
     pending_closed: HashMap<u64, (watch::Sender<bool>, watch::Receiver<bool>)>,
@@ -88,7 +144,7 @@ impl FrameSet {
         Self {
             frame_deadline,
             keyframe_deadline,
-            finished_up_to: None,
+            finished: FinishedFrames::default(),
             last_accepted_seq: None,
             frames: HashMap::new(),
             pending_closed: HashMap::new(),
@@ -105,42 +161,46 @@ impl FrameSet {
         self.deposit_at(frame, shard, index, bytes, Instant::now())
     }
 
-    pub fn deposit_at(
+    fn register_header(
         &mut self,
-        frame: FrameHeader,
-        shard: ShardHeader,
-        index: usize,
-        bytes: Vec<u8>,
+        frame: &FrameHeader,
+        shard: &ShardHeader,
         now: Instant,
-    ) -> Deposit {
+    ) -> Result<Registration, HeaderError> {
         if !shard.is_valid()
-            || !shard.matches_frame(&frame)
+            || !shard.matches_frame(frame)
             || frame.validate_video_bounds().is_err()
             || u64::from(frame.payload_len) > MAX_PAYLOAD_LEN as u64
             || shard.total_shards() > MAX_TOTAL_SHARDS
-            || index >= shard.total_shards()
-            || bytes.len() != shard.shard_len(index)
+            || usize::from(shard.stripe) >= shard.total_shards()
         {
-            return Deposit::Refused;
+            return Err(HeaderError::Refused);
         }
         let seq = frame.seq;
-        if self.finished_up_to.is_some_and(|done| seq <= done) {
-            return Deposit::Finished;
-        }
+        // A registered keyframe keeps its own deadline even after the
+        // reorder window moves past it.
         if let Some(existing) = self.frames.get(&seq) {
             if existing.state != FrameOutcome::InProgress {
-                return Deposit::Finished;
+                return Err(HeaderError::Finished);
             }
-            if existing.shard.k != shard.k
+            if existing.frame != *frame
+                || existing.shard.stripes != shard.stripes
+                || existing.shard.k != shard.k
                 || existing.shard.m != shard.m
                 || existing.shard.shard_bytes != shard.shard_bytes
                 || existing.shard.last_bytes != shard.last_bytes
-                || existing.frame.payload_len != frame.payload_len
             {
-                return Deposit::Refused;
+                return Err(HeaderError::Refused);
             }
+        } else if self.finished.rejects_new_header(seq) {
+            return Err(HeaderError::Finished);
         }
 
+        let budget = if frame.is_keyframe() {
+            self.keyframe_deadline
+        } else {
+            self.frame_deadline
+        };
         let mut first = false;
         let mut gap_break = None;
         let pre_closed = self.pending_closed.remove(&seq);
@@ -156,16 +216,13 @@ impl FrameSet {
                 _ => {}
             }
             self.last_accepted_seq = Some(self.last_accepted_seq.map_or(seq, |p| p.max(seq)));
-            let budget = if frame.is_keyframe() {
-                self.keyframe_deadline
-            } else {
-                self.frame_deadline
-            };
             let (closed_tx, closed) = pre_closed.unwrap_or_else(|| watch::channel(false));
             FrameState {
                 frame: frame.clone(),
                 shard: shard.clone(),
-                slots: vec![None; shard.total_shards()],
+                // A peer can open stripes without ever sending a payload.
+                // Allocate the table only after the first whole shard arrives.
+                slots: Vec::new(),
                 present: 0,
                 parity_bytes: 0,
                 deadline: now + budget,
@@ -174,7 +231,72 @@ impl FrameSet {
                 state: FrameOutcome::InProgress,
             }
         });
+        let closed = entry.closed.clone();
+        // The budget is fixed per frame. Recover the original header instant
+        // even when a different stripe eventually completes the frame.
+        let header_ns = monotonic_ns_at(entry.deadline - budget);
+        let evicted_break = self.evict_overflow();
+        Ok(Registration {
+            first,
+            gap_break,
+            evicted_break,
+            header_ns,
+            closed,
+        })
+    }
 
+    pub fn deposit_at(
+        &mut self,
+        frame: FrameHeader,
+        shard: ShardHeader,
+        index: usize,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) -> Deposit {
+        if index >= shard.total_shards() || bytes.len() != shard.shard_len(index) {
+            return Deposit::Refused;
+        }
+        let registration = match self.register_header(&frame, &shard, now) {
+            Ok(registration) => registration,
+            Err(HeaderError::Finished) => return Deposit::Finished,
+            Err(HeaderError::Refused) => return Deposit::Refused,
+        };
+        self.deposit_registered(frame.seq, index, bytes, Some(registration))
+    }
+
+    fn deposit_registered(
+        &mut self,
+        seq: u64,
+        index: usize,
+        bytes: Vec<u8>,
+        registration: Option<Registration>,
+    ) -> Deposit {
+        let Some(entry) = self.frames.get_mut(&seq) else {
+            // Direct deposit can evict its own late header at the size cap.
+            if let Some(r) = registration {
+                return Deposit::Pending {
+                    first: r.first,
+                    gap_break: r.gap_break,
+                    evicted_break: r.evicted_break,
+                    closed: r.closed,
+                };
+            }
+            return Deposit::Finished;
+        };
+        if entry.state != FrameOutcome::InProgress {
+            return Deposit::Finished;
+        }
+        if index >= entry.shard.total_shards() || bytes.len() != entry.shard.shard_len(index) {
+            return Deposit::Refused;
+        }
+        // Stream readers already reported these events at header acceptance.
+        let (first, gap_break, evicted_break) =
+            registration.as_ref().map_or((false, None, None), |r| {
+                (r.first, r.gap_break, r.evicted_break)
+            });
+        if entry.slots.is_empty() {
+            entry.slots.resize_with(entry.shard.total_shards(), || None);
+        }
         let k = entry.shard.k as usize;
         let shard_bytes = entry.shard.shard_bytes as usize;
         if entry.slots[index].is_none() {
@@ -189,7 +311,7 @@ impl FrameSet {
             entry.present += 1;
         }
 
-        let mut result = if entry.present >= k {
+        if entry.present >= k {
             entry.state = FrameOutcome::Completed;
             let _ = entry.closed_tx.send(true);
             let data_present = entry.slots[..k].iter().filter(|s| s.is_some()).count();
@@ -205,7 +327,7 @@ impl FrameSet {
                 seq,
                 first,
                 gap_break,
-                evicted_break: None,
+                evicted_break,
                 shards,
                 header,
                 frame: frame_out,
@@ -216,18 +338,10 @@ impl FrameSet {
             Deposit::Pending {
                 first,
                 gap_break,
-                evicted_break: None,
-                closed: entry.closed.clone(),
+                evicted_break,
+                closed: registration.map_or_else(|| entry.closed.clone(), |r| r.closed),
             }
-        };
-        let evicted = self.evict_overflow();
-        match &mut result {
-            Deposit::Ready { evicted_break, .. } | Deposit::Pending { evicted_break, .. } => {
-                *evicted_break = evicted;
-            }
-            Deposit::Finished | Deposit::Refused => {}
         }
-        result
     }
 
     /// Marks the earliest overdue in-progress frame as abandoned and returns
@@ -264,14 +378,14 @@ impl FrameSet {
     /// completes or is abandoned, so even the first stripe waiting on its
     /// initial shard is stopped as soon as other stripes finish the frame.
     pub fn closed_signal(&mut self, seq: u64) -> Option<watch::Receiver<bool>> {
-        if self.finished_up_to.is_some_and(|done| seq <= done) {
-            return None;
-        }
         if let Some(state) = self.frames.get(&seq) {
             if state.state != FrameOutcome::InProgress {
                 return None;
             }
             return Some(state.closed.clone());
+        }
+        if self.finished.rejects_new_header(seq) {
+            return None;
         }
         while self.pending_closed.len() >= MAX_TRACKED_FRAMES {
             let Some(&oldest) = self.pending_closed.keys().min() else {
@@ -289,27 +403,16 @@ impl FrameSet {
     }
 
     fn advance_finished(&mut self, seq: u64) {
-        // Never jump `finished_up_to` past an older still-in-progress frame
-        // (e.g. a small P-frame finishing ahead of a large keyframe).
-        let has_older_in_progress = self
-            .frames
-            .iter()
-            .any(|(&k, s)| k < seq && s.state == FrameOutcome::InProgress);
-        if has_older_in_progress {
-            return;
-        }
-        self.finished_up_to = Some(self.finished_up_to.map_or(seq, |prev| prev.max(seq)));
-        let stale: Vec<u64> = self
-            .pending_closed
-            .keys()
-            .copied()
-            .filter(|&pending| pending <= seq)
-            .collect();
-        for pending in stale {
-            if let Some((tx, _)) = self.pending_closed.remove(&pending) {
+        // Only live assemblies count towards the in-flight cap. A stalled
+        // keyframe must not pin later watches or get evicted by their count.
+        self.frames.remove(&seq);
+        self.finished.record(seq);
+        self.pending_closed.retain(|&pending, (tx, _)| {
+            if pending <= seq {
                 let _ = tx.send(true);
             }
-        }
+            pending > seq
+        });
     }
 
     fn evict_overflow(&mut self) -> Option<u64> {
@@ -345,7 +448,7 @@ pub fn assemble_payload(
     let shard_bytes = header.shard_bytes as usize;
     let last_bytes = header.last_bytes as usize;
     let expected = (k - 1).checked_mul(shard_bytes)?.checked_add(last_bytes)?;
-    if expected != frame.payload_len as usize {
+    if expected != frame.payload_len as usize || shards.len() < k {
         return None;
     }
     let mut out = Vec::with_capacity(expected);
@@ -358,6 +461,78 @@ pub fn assemble_payload(
         out.extend_from_slice(&data[..take]);
     }
     Some(out)
+}
+
+/// Once a frame has all its data shards, let it pass immediately even if
+/// earlier repairs are occupying every blocking worker. Only a frame with
+/// actual holes needs the Reed-Solomon worker and a second scheduling turn.
+async fn finish_payload(
+    codec: &Arc<FecCodec>,
+    header: ShardHeader,
+    frame: &FrameHeader,
+    mut shards: Vec<Option<Vec<u8>>>,
+    used_parity: bool,
+) -> Result<Vec<u8>, &'static str> {
+    const INVALID: &str = "fec payload failed length verification";
+    if !used_parity {
+        // Small screen updates often fit in one shard. Its allocation is
+        // already the entire payload, apart from possible codec padding.
+        if header.k == 1 && header.is_valid() && header.matches_frame(frame) {
+            let mut data = shards.first_mut().and_then(Option::take).ok_or(INVALID)?;
+            let len = frame.payload_len as usize;
+            if data.len() < len {
+                return Err(INVALID);
+            }
+            data.truncate(len);
+            return Ok(data);
+        }
+        return assemble_payload(&header, frame, &shards).ok_or(INVALID);
+    }
+    let codec = Arc::clone(codec);
+    let frame = frame.clone();
+    tokio::task::spawn_blocking(move || {
+        codec
+            .reconstruct_data(header.k as usize, header.m as usize, &mut shards)
+            .map_err(|_| "fec reconstruction failed")?;
+        assemble_payload(&header, &frame, &shards).ok_or(INVALID)
+    })
+    .await
+    .map_err(|_| "fec worker stopped")?
+}
+
+/// Limit a silent stripe to the ordinary shard size. After bytes arrive,
+/// reserve space for any tail padding before taking the frame-set lock.
+async fn read_shard(
+    recv: &mut (impl AsyncRead + Unpin),
+    header: &ShardHeader,
+    index: usize,
+) -> std::io::Result<Vec<u8>> {
+    let len = header.shard_len(index);
+    let prefix = len.min(SHARD_TARGET_BYTES);
+    let mut buf = vec![0; prefix];
+    recv.read_exact(&mut buf).await?;
+    buf.reserve_exact(usize::from(header.shard_bytes) - prefix);
+    if prefix < len {
+        buf.resize(len, 0);
+        recv.read_exact(&mut buf[prefix..]).await?;
+    }
+    Ok(buf)
+}
+
+/// Completion order can differ from reference order. Report the exact frame
+/// that lost its slot, even when it is newer than the completed repair.
+fn queue_payload(
+    slot: &DecoderSlot<CompleteFrame>,
+    header: FrameHeader,
+    data: Vec<u8>,
+    header_ns: u64,
+) -> Option<u64> {
+    slot.put(CompleteFrame {
+        coded: CodedFrame { header, data },
+        header_ns,
+        recv_done_ns: monotonic_ns(),
+    })
+    .map(|evicted| evicted.coded.header.seq)
 }
 
 /// Receiver unit 6: drains shard streams, reads shards in parallel, wakes
@@ -373,12 +548,14 @@ pub(crate) async fn assembly_task(
     expected_codec: Option<Codec>,
 ) {
     let set = Arc::new(Mutex::new(FrameSet::new(frame_deadline, keyframe_deadline)));
+    let mut layouts = LayoutSweep::new(Instant::now());
     let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         let item = tokio::select! {
             res = session.next_shard_stream() => res,
             _ = ticker.tick() => {
                 sweep_overdue(&set, &pipeline);
+                layouts.tick(&codec, Instant::now());
                 continue;
             }
             changed = stop_rx.changed() => {
@@ -392,10 +569,6 @@ pub(crate) async fn assembly_task(
             Ok(Some(stream)) => stream,
             Ok(None) | Err(_) => return,
         };
-        if stream.frame.validate_video_bounds().is_err() {
-            let _ = stream.recv.stop(0u32.into());
-            continue;
-        }
         if !codec_matches(expected_codec, stream.frame.codec) {
             debug!(
                 seq = stream.frame.seq,
@@ -407,37 +580,40 @@ pub(crate) async fn assembly_task(
             continue;
         }
         let seq = stream.frame.seq;
-        // Register the frame state synchronously on the first stripe so a
-        // wholly-lost earlier frame triggers a gap break promptly and late
-        // stripes for finished frames stop immediately.
-        let closed_opt = {
+        // Log a valid header before awaiting any payload. A later plain frame
+        // can otherwise overtake this one in the shared sequence tracker.
+        let now = Instant::now();
+        let registration = {
             let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.closed_signal(seq)
+            guard.register_header(&stream.frame, &stream.shard, now)
         };
-        let Some(existing_closed) = closed_opt else {
+        let Ok(registration) = registration else {
             let _ = stream.recv.stop(0u32.into());
             continue;
         };
+        if registration.first {
+            pipeline.received.fetch_add(1, Ordering::Relaxed);
+            pipeline.record_accepted_seq(seq, stream.frame.is_keyframe());
+        }
+        if let Some(evicted_seq) = registration.evicted_break {
+            pipeline.break_sync(evicted_seq);
+        }
+        let header_ns = registration.header_ns;
+        let mut closed_rx = registration.closed;
         let set_cloned = Arc::clone(&set);
         let pipeline_cloned = Arc::clone(&pipeline);
         let codec_cloned = Arc::clone(&codec);
         let mut stop_cloned = stop_rx.clone();
         tokio::spawn(async move {
-            let indices = crate::protocol::shards_on_stripe(
-                stream.shard.total_shards(),
-                stream.shard.stripes,
-                stream.shard.stripe,
-            );
-            let mut closed_rx = existing_closed;
+            let indices = (usize::from(stream.shard.stripe)..stream.shard.total_shards())
+                .step_by(usize::from(stream.shard.stripes));
             for index in indices {
                 if *closed_rx.borrow() || *stop_cloned.borrow() {
                     let _ = stream.recv.stop(0u32.into());
                     return;
                 }
-                let len = stream.shard.shard_len(index);
-                let mut buf = vec![0u8; len];
                 let read = tokio::select! {
-                    r = stream.recv.read_exact(&mut buf) => r,
+                    r = read_shard(&mut stream.recv, &stream.shard, index) => r,
                     _ = closed_rx.changed() => {
                         let _ = stream.recv.stop(0u32.into());
                         return;
@@ -447,80 +623,47 @@ pub(crate) async fn assembly_task(
                         return;
                     }
                 };
-                if read.is_err() {
+                let Ok(buf) = read else {
                     let _ = stream.recv.stop(0u32.into());
                     return;
-                }
+                };
                 let deposit = {
                     let mut guard = set_cloned
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.deposit(stream.frame.clone(), stream.shard.clone(), index, buf)
+                    guard.deposit_registered(seq, index, buf, None)
                 };
                 match deposit {
-                    Deposit::Pending {
-                        first,
-                        gap_break: _,
-                        evicted_break,
-                        closed,
-                    } => {
-                        if first {
-                            note_first_shard(&pipeline_cloned, seq, stream.frame.is_keyframe());
-                        }
-                        if let Some(evicted_seq) = evicted_break {
-                            pipeline_cloned.break_sync(evicted_seq);
-                        }
-                        closed_rx = closed;
-                    }
+                    Deposit::Pending { .. } => {}
                     Deposit::Ready {
                         seq,
-                        first,
-                        gap_break: _,
-                        evicted_break,
-                        mut shards,
+                        shards,
                         header,
                         frame,
                         parity_bytes,
                         used_parity,
+                        ..
                     } => {
-                        if first {
-                            note_first_shard(&pipeline_cloned, seq, frame.is_keyframe());
-                        }
-                        if let Some(evicted_seq) = evicted_break {
-                            pipeline_cloned.break_sync(evicted_seq);
-                        }
                         let _ = stream.recv.stop(0u32.into());
-                        let k = header.k as usize;
-                        let m = header.m as usize;
-                        let codec_job = Arc::clone(&codec_cloned);
-                        let reconstructed = tokio::task::spawn_blocking(move || {
-                            if used_parity {
-                                codec_job.reconstruct_data(k, m, &mut shards)?;
+                        let payload = match finish_payload(
+                            &codec_cloned,
+                            header,
+                            &frame,
+                            shards,
+                            used_parity,
+                        )
+                        .await
+                        {
+                            Ok(payload) => payload,
+                            Err(reason) => {
+                                warn!(seq, "{reason}");
+                                pipeline_cloned.late.fetch_add(1, Ordering::Relaxed);
+                                pipeline_cloned.late_holed.fetch_add(1, Ordering::Relaxed);
+                                pipeline_cloned.break_sync(seq.saturating_sub(1));
+                                return;
                             }
-                            Ok::<_, crate::media::fec::FecError>(shards)
-                        })
-                        .await;
-                        let Ok(Ok(shards)) = reconstructed else {
-                            warn!(seq, "fec reconstruction failed");
-                            pipeline_cloned.late.fetch_add(1, Ordering::Relaxed);
-                            pipeline_cloned.late_holed.fetch_add(1, Ordering::Relaxed);
-                            pipeline_cloned.break_sync(seq.saturating_sub(1));
-                            return;
-                        };
-                        let Some(payload) = assemble_payload(&header, &frame, &shards) else {
-                            warn!(seq, "fec payload failed length verification");
-                            pipeline_cloned.late.fetch_add(1, Ordering::Relaxed);
-                            pipeline_cloned.late_holed.fetch_add(1, Ordering::Relaxed);
-                            pipeline_cloned.break_sync(seq.saturating_sub(1));
-                            return;
                         };
                         let payload_len = payload.len() as u64;
-                        {
-                            let mut guard = set_cloned
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.complete(seq, used_parity);
-                        }
                         pipeline_cloned
                             .completed_bytes
                             .fetch_add(payload_len, Ordering::Relaxed);
@@ -533,17 +676,13 @@ pub(crate) async fn assembly_task(
                                 .fec_recovered
                                 .fetch_add(1, Ordering::Relaxed);
                         }
-                        let recv_done_ns = monotonic_ns();
-                        let evicted = pipeline_cloned.complete.put(CompleteFrame {
-                            coded: crate::platform::CodedFrame {
-                                header: frame,
-                                data: payload,
-                            },
-                            header_ns: recv_done_ns,
-                            recv_done_ns,
-                        });
-                        if evicted.is_some() {
-                            pipeline_cloned.break_sync(seq.saturating_sub(1));
+                        if pipeline_cloned.discard_presented(seq) {
+                            return;
+                        }
+                        if let Some(evicted_seq) =
+                            queue_payload(&pipeline_cloned.complete, frame, payload, header_ns)
+                        {
+                            pipeline_cloned.break_sync(evicted_seq);
                         }
                         return;
                     }
@@ -561,11 +700,6 @@ pub(crate) async fn assembly_task(
             let _ = stream.recv.stop(0u32.into());
         });
     }
-}
-
-fn note_first_shard(pipeline: &Pipeline, seq: u64, is_keyframe: bool) {
-    pipeline.received.fetch_add(1, Ordering::Relaxed);
-    pipeline.record_accepted_seq(seq, is_keyframe);
 }
 
 fn sweep_overdue(set: &Mutex<FrameSet>, pipeline: &Pipeline) {
@@ -618,6 +752,334 @@ mod tests {
         }
         FecCodec::new().encode(k, m, &mut shards).unwrap();
         (frame, plan, shards)
+    }
+
+    #[test]
+    fn intact_fec_frame_does_not_wait_behind_a_repair() {
+        use std::task::{Context, Poll, Waker};
+
+        // Occupy the only blocking worker. No wall-clock assertions: a
+        // complete frame must be ready on the first poll while recovery
+        // of a frame missing one data shard must still use that worker.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, occupied) = tokio::sync::oneshot::channel();
+            let (resume, gate) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = gate.recv();
+            });
+            occupied.await.unwrap();
+            let codec = Arc::new(FecCodec::new());
+            let payload: Vec<u8> = (0..3501).map(|i| (i % 251) as u8).collect();
+            let (frame, plan, bytes) = make_frame(1, &payload);
+            let h = plan.header(0, 1, frame.payload_len);
+            let mut intact: Vec<_> = bytes.into_iter().map(Some).collect();
+            let mut damaged = intact.clone();
+            damaged[0] = None;
+            intact[plan.k as usize] = None;
+            let mut repair =
+                std::pin::pin!(finish_payload(&codec, h.clone(), &frame, damaged, true));
+            let mut complete = std::pin::pin!(finish_payload(&codec, h, &frame, intact, false));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(repair.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                complete.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(payload.clone()))
+            );
+            resume.send(()).unwrap();
+            worker.await.unwrap();
+            assert_eq!(repair.await.unwrap(), payload);
+        });
+    }
+
+    #[tokio::test]
+    async fn single_data_shard_moves_to_decode_without_copy_or_padding() {
+        let codec = Arc::new(FecCodec::new());
+        let (frame, plan, mut bytes) = make_frame(1, &[7; 500]);
+        let mut header = plan.header(0, 1, frame.payload_len);
+        header.shard_bytes = 512;
+        let mut data = bytes.remove(0);
+        data.resize(512, 0);
+        let original = data.as_ptr();
+        let payload = finish_payload(
+            &codec,
+            header.clone(),
+            &frame,
+            vec![Some(data), None],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(payload.as_ptr(), original);
+        assert_eq!(payload, [7; 500]);
+        assert!(
+            finish_payload(
+                &codec,
+                header,
+                &frame,
+                vec![Some(vec![7; 499]), None],
+                false
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_late_repair_reports_the_evicted_sequence_and_keeps_its_header_stamp() {
+        let slot = DecoderSlot::new();
+        let payload = vec![9; 2048];
+        let (mut frame, _, _) = make_frame(17, &payload);
+        assert_eq!(
+            queue_payload(&slot, frame.clone(), payload.clone(), 200),
+            None
+        );
+        frame.seq = 12;
+        assert_eq!(queue_payload(&slot, frame, payload, 100), Some(17));
+        let queued = slot.try_take().unwrap();
+        assert_eq!(queued.coded.header.seq, 12);
+        assert_eq!(queued.header_ns, 100);
+    }
+
+    #[tokio::test]
+    async fn large_shard_reads_respect_the_short_tail_and_next_shard_boundary() {
+        let header = ShardHeader {
+            stripe: 0,
+            stripes: 1,
+            k: 2,
+            m: 1,
+            shard_bytes: u16::MAX,
+            last_bytes: 3,
+        };
+        let len = usize::from(header.shard_bytes);
+        let mut data = vec![8; len];
+        data.extend_from_slice(&[1, 2, 3, 9]);
+        let mut source = data.as_slice();
+        let first = read_shard(&mut source, &header, 0).await.unwrap();
+        assert_eq!(first, data[..len]);
+        let tail = read_shard(&mut source, &header, 1).await.unwrap();
+        assert_eq!(tail, [1, 2, 3]);
+        assert!(tail.capacity() >= len);
+        assert_eq!(source, &[9]);
+        assert!(read_shard(&mut source, &header, 2).await.is_err());
+    }
+
+    #[test]
+    fn delayed_first_stripe_can_fill_a_real_gap_but_never_repeat_a_frame() {
+        let mut set = FrameSet::new(Duration::from_millis(60), Duration::from_secs(1));
+        let (mut frame, plan, shards) = make_frame(0, &[9; 1024]);
+        let header = plan.header(0, 1, frame.payload_len);
+        for seq in [8, 10, 9] {
+            frame.seq = seq;
+            frame.flags = if seq == 8 { FLAG_KEYFRAME } else { 0 };
+            assert!(matches!(
+                set.deposit(frame.clone(), header.clone(), 0, shards[0].clone()),
+                Deposit::Ready { seq: done, .. } if done == seq
+            ));
+            assert!(set.frames.is_empty());
+        }
+        for seq in [9, 10, 8] {
+            frame.seq = seq;
+            assert!(matches!(
+                set.deposit(frame.clone(), header.clone(), 1, shards[1].clone()),
+                Deposit::Finished
+            ));
+        }
+    }
+
+    #[test]
+    fn completion_history_is_bounded_even_across_large_sequence_jumps() {
+        let mut finished = FinishedFrames::default();
+        finished.record(0);
+        finished.record(u64::MAX);
+        let oldest = u64::MAX - MAX_REORDER_FRAMES as u64;
+        assert!(finished.rejects_new_header(u64::MAX));
+        assert!(!finished.rejects_new_header(oldest));
+        assert!(finished.rejects_new_header(oldest - 1));
+        finished.record(oldest);
+        finished.record(0);
+        assert!(finished.rejects_new_header(oldest));
+        assert!(!finished.rejects_new_header(oldest + 1));
+    }
+
+    #[test]
+    fn later_completions_do_not_pin_watches_or_evict_an_ongoing_keyframe() {
+        let mut set = FrameSet::new(Duration::from_millis(60), Duration::from_secs(1));
+        let (mut frame, plan, shards) = make_frame(0, &[3; 1024]);
+        let header = plan.header(0, 1, frame.payload_len);
+        let now = Instant::now();
+        let waiting = set.register_header(&frame, &header, now).unwrap();
+        frame.flags = 0;
+        for seq in 1..=2 * MAX_TRACKED_FRAMES as u64 {
+            frame.seq = seq;
+            assert!(matches!(
+                set.deposit_at(frame.clone(), header.clone(), 0, shards[0].clone(), now),
+                Deposit::Ready {
+                    evicted_break: None,
+                    ..
+                }
+            ));
+            assert_eq!(set.frames.len(), 1);
+        }
+        assert!(!*waiting.closed.borrow());
+        frame.seq = 0;
+        frame.flags = FLAG_KEYFRAME;
+        assert!(matches!(
+            set.deposit_at(frame, header, 0, shards[0].clone(), now),
+            Deposit::Ready { seq: 0, .. }
+        ));
+        assert!(*waiting.closed.borrow());
+        assert!(set.frames.is_empty());
+        assert!(set.closed_signal(0).is_none());
+    }
+
+    #[test]
+    fn a_registered_keyframe_can_finish_after_a_newer_frame_even_with_no_initial_data() {
+        let mut set = FrameSet::new(Duration::from_millis(60), Duration::from_secs(1));
+        let (key, plan, shards) = make_frame(1, &[7; 2048]);
+        let stripe = plan.header(0, 2, key.payload_len);
+        let now = Instant::now();
+        let first = set.register_header(&key, &stripe, now).unwrap();
+        assert!(first.first);
+        assert_eq!(set.frames[&1].slots.capacity(), 0);
+
+        let mut next = key.clone();
+        next.seq = 2;
+        next.flags = 0;
+        let h = plan.header(0, 1, next.payload_len);
+        let later = set
+            .register_header(&next, &h, now + Duration::from_millis(15))
+            .unwrap();
+        assert_eq!(later.gap_break, None);
+        assert!(matches!(
+            set.deposit_registered(2, 0, shards[0].clone(), None),
+            Deposit::Pending { first: false, .. }
+        ));
+        assert!(matches!(
+            set.deposit_registered(2, 1, shards[1].clone(), None),
+            Deposit::Ready { seq: 2, .. }
+        ));
+        assert!(*later.closed.borrow());
+        assert!(!*first.closed.borrow());
+
+        let other = plan.header(1, 2, key.payload_len);
+        let second = set
+            .register_header(&key, &other, now + Duration::from_millis(35))
+            .unwrap();
+        assert!(!second.first);
+        assert_eq!(first.header_ns, monotonic_ns_at(now));
+        assert_eq!(second.header_ns, first.header_ns);
+        assert_eq!(set.frames[&1].deadline, now + Duration::from_secs(1));
+        assert!(matches!(
+            set.deposit_registered(1, 0, shards[0].clone(), None),
+            Deposit::Pending { .. }
+        ));
+        assert!(matches!(
+            set.deposit_registered(1, 1, shards[1].clone(), None),
+            Deposit::Ready { seq: 1, .. }
+        ));
+        assert!(*first.closed.borrow() && *second.closed.borrow());
+    }
+
+    #[test]
+    fn a_frame_without_payload_expires_once_at_its_first_header_deadline() {
+        let normal = Duration::from_millis(60);
+        let key = Duration::from_secs(1);
+        let (mut frame, plan, bytes) = make_frame(7, &[7; 2048]);
+        let h = plan.header(0, 1, frame.payload_len);
+        let now = Instant::now();
+        for (flags, deadline) in [(0, normal), (FLAG_KEYFRAME, key)] {
+            let mut set = FrameSet::new(normal, key);
+            frame.flags = flags;
+            let first = set.register_header(&frame, &h, now).unwrap();
+            let before = now + deadline - Duration::from_nanos(1);
+            let duplicate = set.register_header(&frame, &h, before).unwrap();
+            assert!(!duplicate.first);
+            assert_eq!(set.abandon_if_due(before), None);
+            assert_eq!(set.abandon_if_due(now + deadline), Some((7, false)));
+            assert_eq!(set.abandon_if_due(now + deadline), None);
+            assert!(*first.closed.borrow() && *duplicate.closed.borrow());
+            assert!(matches!(
+                set.deposit_registered(7, 0, bytes[0].clone(), None),
+                Deposit::Finished
+            ));
+            assert!(matches!(
+                set.register_header(&frame, &h, now + deadline),
+                Err(HeaderError::Finished)
+            ));
+        }
+    }
+
+    #[test]
+    fn header_only_frames_share_the_frame_cap_and_refuse_conflicting_headers() {
+        let mut set = FrameSet::new(Duration::from_millis(60), Duration::from_secs(1));
+        let (mut frame, plan, _) = make_frame(4, &[2; 2048]);
+        let h = plan.header(0, 1, frame.payload_len);
+        let now = Instant::now();
+        let mut invalid = h.clone();
+        invalid.last_bytes = 0;
+        assert!(matches!(
+            set.register_header(&frame, &invalid, now),
+            Err(HeaderError::Refused)
+        ));
+        assert!(set.frames.is_empty());
+        assert_eq!(set.last_accepted_seq, None);
+        let oldest = set.register_header(&frame, &h, now).unwrap();
+        frame.flags = 0;
+        assert!(matches!(
+            set.register_header(&frame, &h, now),
+            Err(HeaderError::Refused)
+        ));
+        for i in 1..=MAX_TRACKED_FRAMES {
+            frame.seq = 4 + i as u64 * 2;
+            let r = set.register_header(&frame, &h, now).unwrap();
+            assert_eq!(r.evicted_break, (i == MAX_TRACKED_FRAMES).then_some(4));
+        }
+        assert!(*oldest.closed.borrow());
+        assert_eq!(set.frames.len(), MAX_TRACKED_FRAMES);
+        assert!(set.frames.values().all(|s| s.slots.capacity() == 0));
+    }
+
+    #[test]
+    fn finished_frames_release_slots_and_watchers_without_skipping_older_repairs() {
+        let mut set = FrameSet::new(Duration::from_millis(60), Duration::from_secs(1));
+        let (mut frame, plan, shards) = make_frame(1, &[7; 2048]);
+        let header = plan.header(0, 1, frame.payload_len);
+        let watch = set.closed_signal(1).unwrap();
+        let pending = set.closed_signal(0).unwrap();
+        set.deposit(frame.clone(), header.clone(), 0, shards[0].clone());
+        frame.seq = 2;
+        for (index, shard) in shards.iter().take(2).enumerate() {
+            set.deposit(frame.clone(), header.clone(), index, shard.clone());
+        }
+        assert!(!*watch.borrow());
+        assert!(set.closed_signal(2).is_none());
+        frame.seq = 1;
+        assert!(matches!(
+            set.deposit(frame.clone(), header.clone(), 1, shards[1].clone()),
+            Deposit::Ready { .. }
+        ));
+        assert!(*watch.borrow() && *pending.borrow());
+        for seq in 3..=260 {
+            frame.seq = seq;
+            for (index, shard) in shards.iter().take(2).enumerate() {
+                set.deposit(frame.clone(), header.clone(), index, shard.clone());
+            }
+            assert!(set.frames.is_empty());
+            assert!(set.pending_closed.is_empty());
+            assert!(set.closed_signal(seq).is_none());
+        }
+    }
+
+    #[test]
+    fn truncated_data_slots_cannot_assemble_a_partial_payload() {
+        let (frame, plan, data) = make_frame(1, &[3; 2048]);
+        let h = plan.header(0, 1, frame.payload_len);
+        assert!(assemble_payload(&h, &frame, &[Some(data[0].clone())]).is_none());
     }
 
     #[test]

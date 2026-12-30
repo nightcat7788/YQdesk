@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
+import '../theme/yq_theme.dart';
 
 /// Interactive UU-style virtual Xbox / XInput controller overlay with backend
 /// status badge (`ViGEmBus` / `虚拟兼容模式`), dual analog sticks, D-Pad,
@@ -144,7 +145,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
               final compact = maxW < 420.0;
               return Material(
                 key: const Key('gamepad_overlay'),
-                color: const Color(0xEE17181B),
+                color: const Color(0xEE1B2027),
                 borderRadius: BorderRadius.circular(18),
                 elevation: 16,
                 child: Container(
@@ -154,8 +155,8 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                     borderRadius: BorderRadius.circular(18),
                     border: Border.all(
                       color: session.gamepadEnabled
-                          ? const Color(0xFFEA580C)
-                          : const Color(0xFF2A2C32),
+                          ? YqTheme.primary
+                          : YqPalette.dark.border,
                       width: 1.3,
                     ),
                   ),
@@ -174,7 +175,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                               const Icon(
                                 Icons.sports_esports_rounded,
                                 size: 17,
-                                color: Color(0xFFF97316),
+                                color: YqTheme.primaryHover,
                               ),
                               const SizedBox(width: 6),
                               const Text(
@@ -194,21 +195,21 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 ),
                                 decoration: BoxDecoration(
                                   color: isVigem
-                                      ? const Color(0x2822C55E)
-                                      : const Color(0x28F59E0B),
+                                      ? const Color(0x2865A795)
+                                      : const Color(0x28D1AB73),
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
                                     color: isVigem
-                                        ? const Color(0xFF22C55E)
-                                        : const Color(0xFFF59E0B),
+                                        ? YqTheme.emerald
+                                        : const Color(0xFFD1AB73),
                                   ),
                                 ),
                                 child: Text(
                                   _backendLabel(session),
                                   style: TextStyle(
                                     color: isVigem
-                                        ? const Color(0xFF4ADE80)
-                                        : const Color(0xFFFBBF24),
+                                        ? YqTheme.emeraldBright
+                                        : YqPalette.dark.warnFg,
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -223,8 +224,8 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 session.gamepadEnabled ? '已开启' : '未启用',
                                 style: TextStyle(
                                   color: session.gamepadEnabled
-                                      ? const Color(0xFF4ADE80)
-                                      : const Color(0xFFA1A1AA),
+                                      ? YqTheme.emeraldBright
+                                      : YqPalette.dark.textSecondary,
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w600,
                                 ),
@@ -234,7 +235,8 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 key: const Key('gamepad_enable_switch'),
                                 value: session.gamepadEnabled,
                                 onChanged:
-                                    session.readOnly || !session.gamepadSupported
+                                    session.readOnly ||
+                                        !session.gamepadSupported
                                     ? null
                                     : widget.onToggleEnabled,
                               ),
@@ -253,7 +255,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 icon: const Icon(
                                   Icons.close_rounded,
                                   size: 16,
-                                  color: Color(0xFFA1A1AA),
+                                  color: Color(0xFFB1BDCC),
                                 ),
                               ),
                             ],
@@ -286,10 +288,8 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                     (_buttons & YqXInputButtons.leftShoulder) !=
                                     0,
                                 enabled: _canControl,
-                                onChanged: (d) => _setButton(
-                                  YqXInputButtons.leftShoulder,
-                                  d,
-                                ),
+                                onChanged: (d) =>
+                                    _setButton(YqXInputButtons.leftShoulder, d),
                               ),
                             ],
                           ),
@@ -299,8 +299,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                               _PadButton(
                                 key: const Key('gamepad_btn_back'),
                                 label: 'Back',
-                                active:
-                                    (_buttons & YqXInputButtons.back) != 0,
+                                active: (_buttons & YqXInputButtons.back) != 0,
                                 enabled: _canControl,
                                 onChanged: (d) =>
                                     _setButton(YqXInputButtons.back, d),
@@ -309,8 +308,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                               _PadButton(
                                 key: const Key('gamepad_btn_start'),
                                 label: 'Start',
-                                active:
-                                    (_buttons & YqXInputButtons.start) != 0,
+                                active: (_buttons & YqXInputButtons.start) != 0,
                                 enabled: _canControl,
                                 onChanged: (d) =>
                                     _setButton(YqXInputButtons.start, d),
@@ -425,19 +423,19 @@ class _PadButton extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
           color: !enabled
-              ? const Color(0xFF141518)
-              : (active ? const Color(0xFFEA580C) : const Color(0xFF1B1C20)),
+              ? YqPalette.dark.cardSubtleBg
+              : (active ? YqTheme.actionFill : YqPalette.dark.cardBg),
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
             color: !enabled
-                ? const Color(0xFF23252B)
-                : (active ? const Color(0xFFFDBA74) : const Color(0xFF2A2C32)),
+                ? YqPalette.dark.cardHoverBg
+                : (active ? YqPalette.dark.navActiveFg : YqPalette.dark.border),
           ),
         ),
         child: Text(
           label,
           style: TextStyle(
-            color: enabled ? Colors.white : const Color(0xFF52525B),
+            color: enabled ? Colors.white : const Color(0xFF737E8F),
             fontSize: 11,
             fontWeight: FontWeight.w700,
           ),
@@ -532,16 +530,16 @@ class _DpadBtn extends StatelessWidget {
         width: 26,
         height: 26,
         decoration: BoxDecoration(
-          color: active ? const Color(0xFFEA580C) : const Color(0xFF1B1C20),
+          color: active ? YqTheme.actionFill : YqPalette.dark.cardBg,
           borderRadius: BorderRadius.circular(6),
           border: Border.all(
-            color: active ? const Color(0xFFFDBA74) : const Color(0xFF2A2C32),
+            color: active ? YqPalette.dark.navActiveFg : YqPalette.dark.border,
           ),
         ),
         child: Icon(
           icon,
           size: 18,
-          color: enabled ? Colors.white : const Color(0xFF52525B),
+          color: enabled ? Colors.white : const Color(0xFF737E8F),
         ),
       ),
     );
@@ -570,7 +568,7 @@ class _AbxyCluster extends StatelessWidget {
           _FaceButton(
             key: const Key('gamepad_btn_y'),
             label: 'Y',
-            accent: const Color(0xFFFBBF24),
+            accent: YqPalette.dark.warnFg,
             active: (buttons & YqXInputButtons.y) != 0,
             enabled: enabled,
             onChanged: (d) => onButtonChanged(YqXInputButtons.y, d),
@@ -581,7 +579,7 @@ class _AbxyCluster extends StatelessWidget {
               _FaceButton(
                 key: const Key('gamepad_btn_x'),
                 label: 'X',
-                accent: const Color(0xFFF97316),
+                accent: YqTheme.primaryHover,
                 active: (buttons & YqXInputButtons.x) != 0,
                 enabled: enabled,
                 onChanged: (d) => onButtonChanged(YqXInputButtons.x, d),
@@ -590,7 +588,7 @@ class _AbxyCluster extends StatelessWidget {
               _FaceButton(
                 key: const Key('gamepad_btn_b'),
                 label: 'B',
-                accent: const Color(0xFFF87171),
+                accent: YqPalette.dark.errorFg,
                 active: (buttons & YqXInputButtons.b) != 0,
                 enabled: enabled,
                 onChanged: (d) => onButtonChanged(YqXInputButtons.b, d),
@@ -600,7 +598,7 @@ class _AbxyCluster extends StatelessWidget {
           _FaceButton(
             key: const Key('gamepad_btn_a'),
             label: 'A',
-            accent: const Color(0xFF4ADE80),
+            accent: YqTheme.emeraldBright,
             active: (buttons & YqXInputButtons.a) != 0,
             enabled: enabled,
             onChanged: (d) => onButtonChanged(YqXInputButtons.a, d),
@@ -639,17 +637,17 @@ class _FaceButton extends StatelessWidget {
         alignment: Alignment.center,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: active ? accent : const Color(0xFF1B1C20),
+          color: active ? accent : YqPalette.dark.cardBg,
           border: Border.all(
-            color: enabled ? accent.withAlpha(180) : const Color(0xFF2A2C32),
+            color: enabled ? accent.withAlpha(180) : YqPalette.dark.border,
           ),
         ),
         child: Text(
           label,
           style: TextStyle(
             color: active
-                ? const Color(0xFF111214)
-                : (enabled ? accent : const Color(0xFF52525B)),
+                ? YqTheme.uuDeepSurface
+                : (enabled ? accent : const Color(0xFF737E8F)),
             fontSize: 12,
             fontWeight: FontWeight.w800,
           ),
@@ -702,9 +700,11 @@ class _AnalogStickPad extends StatelessWidget {
         height: size,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: const Color(0xFF141518),
+          color: YqPalette.dark.cardSubtleBg,
           border: Border.all(
-            color: enabled ? const Color(0xFF3F424B) : const Color(0xFF23252B),
+            color: enabled
+                ? YqPalette.dark.borderStrong
+                : YqPalette.dark.cardHoverBg,
             width: 1.5,
           ),
         ),
@@ -718,12 +718,12 @@ class _AnalogStickPad extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: enabled
-                    ? const Color(0xFFEA580C)
-                    : const Color(0xFF23252B),
+                    ? YqTheme.actionFill
+                    : YqPalette.dark.cardHoverBg,
                 border: Border.all(
                   color: enabled
-                      ? const Color(0xFFFDBA74)
-                      : const Color(0xFF2A2C32),
+                      ? YqPalette.dark.navActiveFg
+                      : YqPalette.dark.border,
                 ),
               ),
               child: Text(

@@ -289,10 +289,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
       gradient: LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
-        colors: [
-          p.cardSubtleBg,
-          dark ? const Color(0xFF35241A) : const Color(0xFFFFEAD2),
-        ],
+        colors: [p.cardSubtleBg, p.navActiveBg],
       ),
     ),
     child: Padding(

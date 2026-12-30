@@ -1,0 +1,78 @@
+{
+  "test": "a_rate_cap_makes_late_frames_that_are_abandoned",
+  "test_sha256": "dec2e802c30ea9443578a226f601fcb75232e29f801746cedfe46c2af8221520",
+  "simulator_sha256": "dd8d6c9700bb2c1af9854166de5d76b6c944843b7ac68f7aab8580f6ce647f62",
+  "sha256_week4": "b6047154a0cfb69a62f6c8b0a32161cd8542d7a107074b83ad0889734d82f5c8",
+  "samples": [
+    {
+      "pair": 1,
+      "week": 4,
+      "captured": 300,
+      "sent": 160,
+      "decoded": 64,
+      "late": 18,
+      "dropped_stale": 56,
+      "keyframe_requests": 8,
+      "p50_ms": 34.6,
+      "p99_ms": 634.4,
+      "max_ms": 638.2,
+      "bound_ms": 10000
+    },
+    {
+      "pair": 2,
+      "week": 4,
+      "captured": 300,
+      "sent": 156,
+      "decoded": 63,
+      "late": 19,
+      "dropped_stale": 64,
+      "keyframe_requests": 8,
+      "p50_ms": 34.5,
+      "p99_ms": 491.4,
+      "max_ms": 544.0,
+      "bound_ms": 10000
+    },
+    {
+      "pair": 3,
+      "week": 4,
+      "captured": 300,
+      "sent": 155,
+      "decoded": 56,
+      "late": 27,
+      "dropped_stale": 63,
+      "keyframe_requests": 8,
+      "p50_ms": 34.6,
+      "p99_ms": 526.4,
+      "max_ms": 528.5,
+      "bound_ms": 10000
+    },
+    {
+      "pair": 4,
+      "week": 4,
+      "captured": 300,
+      "sent": 155,
+      "decoded": 59,
+      "late": 21,
+      "dropped_stale": 66,
+      "keyframe_requests": 8,
+      "p50_ms": 34.5,
+      "p99_ms": 452.4,
+      "max_ms": 538.3,
+      "bound_ms": 10000
+    },
+    {
+      "pair": 5,
+      "week": 4,
+      "captured": 300,
+      "sent": 159,
+      "decoded": 60,
+      "late": 26,
+      "dropped_stale": 63,
+      "keyframe_requests": 8,
+      "p50_ms": 34.6,
+      "p99_ms": 474.7,
+      "max_ms": 508.8,
+      "bound_ms": 10000
+    }
+  ]
+}

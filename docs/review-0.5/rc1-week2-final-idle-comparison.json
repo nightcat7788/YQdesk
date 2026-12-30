@@ -1,0 +1,227 @@
+{
+  "method": "tools/bench-ffi-idle.py",
+  "seconds": 6,
+  "runs": 9,
+  "sources": {
+    "baseline": {
+      "build": "windows-0.5.0-rc1-week1-verified",
+      "portable_sha256": "b74a635af8a001cbd967326a925cb2bf6487774816786a47bcf104f672d03db3",
+      "dll_sha256": "22214afd1bab790ce0efad4cb061836a7019d21e040337651691a968b5b5fd7f"
+    },
+    "current": {
+      "build": "windows-0.5.0-rc1-week2-final",
+      "portable_sha256": "931b48f8f95f58f59feee41dd9ae4b2aa0f6b5f1116ef40f76dc512fef2c349b",
+      "dll_sha256": "d253b8928c0fd0daa84d366fafd0e891b697e1bbf8a9dc18d5e8ecc3acd485e7"
+    }
+  },
+  "results": {
+    "baseline": {
+      "samples": [
+        {
+          "first_snapshot_ms": 1260.54,
+          "private_delta_mib": 1.8,
+          "rss_delta_mib": 6.92,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 874.5
+        },
+        {
+          "first_snapshot_ms": 55.78,
+          "private_delta_mib": 1.77,
+          "rss_delta_mib": 6.96,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 887.0
+        },
+        {
+          "first_snapshot_ms": 59.91,
+          "private_delta_mib": 1.71,
+          "rss_delta_mib": 6.97,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 793.3
+        },
+        {
+          "first_snapshot_ms": 67.78,
+          "private_delta_mib": 1.74,
+          "rss_delta_mib": 6.87,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 828.3
+        },
+        {
+          "first_snapshot_ms": 55.6,
+          "private_delta_mib": 1.77,
+          "rss_delta_mib": 6.91,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 835.5
+        },
+        {
+          "first_snapshot_ms": 67.94,
+          "private_delta_mib": 1.87,
+          "rss_delta_mib": 6.98,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 904.5
+        },
+        {
+          "first_snapshot_ms": 51.7,
+          "private_delta_mib": 1.76,
+          "rss_delta_mib": 6.86,
+          "threads_delta": 6,
+          "returned_snapshots": 0,
+          "changed_snapshots": 0,
+          "bytes_after_first": 0,
+          "poll_total_us": 796.8
+        },
+        {
+          "first_snapshot_ms": 49.96,
+          "private_delta_mib": 1.73,
+          "rss_delta_mib": 6.94,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 1114.1
+        },
+        {
+          "first_snapshot_ms": 49.35,
+          "private_delta_mib": 1.73,
+          "rss_delta_mib": 6.92,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 839.0
+        }
+      ],
+      "median": {
+        "first_snapshot_ms": 55.78,
+        "private_delta_mib": 1.76,
+        "rss_delta_mib": 6.92,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 839.0
+      }
+    },
+    "current": {
+      "samples": [
+        {
+          "first_snapshot_ms": 837.95,
+          "private_delta_mib": 1.79,
+          "rss_delta_mib": 7.0,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 981.4
+        },
+        {
+          "first_snapshot_ms": 54.78,
+          "private_delta_mib": 1.82,
+          "rss_delta_mib": 6.88,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 1336.5
+        },
+        {
+          "first_snapshot_ms": 60.72,
+          "private_delta_mib": 1.75,
+          "rss_delta_mib": 6.93,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 921.9
+        },
+        {
+          "first_snapshot_ms": 79.32,
+          "private_delta_mib": 1.87,
+          "rss_delta_mib": 6.96,
+          "threads_delta": 7,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 850.0
+        },
+        {
+          "first_snapshot_ms": 56.99,
+          "private_delta_mib": 1.72,
+          "rss_delta_mib": 6.93,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 902.6
+        },
+        {
+          "first_snapshot_ms": 54.6,
+          "private_delta_mib": 1.68,
+          "rss_delta_mib": 6.91,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 855.2
+        },
+        {
+          "first_snapshot_ms": 57.91,
+          "private_delta_mib": 1.7,
+          "rss_delta_mib": 6.86,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 853.1
+        },
+        {
+          "first_snapshot_ms": 39.55,
+          "private_delta_mib": 1.71,
+          "rss_delta_mib": 6.91,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 3212.2
+        },
+        {
+          "first_snapshot_ms": 55.07,
+          "private_delta_mib": 1.84,
+          "rss_delta_mib": 6.96,
+          "threads_delta": 6,
+          "returned_snapshots": 1,
+          "changed_snapshots": 1,
+          "bytes_after_first": 6715,
+          "poll_total_us": 898.6
+        }
+      ],
+      "median": {
+        "first_snapshot_ms": 56.99,
+        "private_delta_mib": 1.75,
+        "rss_delta_mib": 6.93,
+        "threads_delta": 6,
+        "returned_snapshots": 1,
+        "changed_snapshots": 1,
+        "bytes_after_first": 6715,
+        "poll_total_us": 902.6
+      }
+    }
+  }
+}

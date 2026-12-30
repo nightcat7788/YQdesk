@@ -47,9 +47,10 @@ fn shift_at(k: i128, span: Duration, seed: u64) -> i128 {
 /// dropped, as a real receive queue would.
 const INBOX_CAPACITY: usize = 4096;
 
-/// How long the delivery thread sleeps between looks while a release is
-/// further off: an earlier packet may join the queue meanwhile.
-const SLICE: Duration = Duration::from_millis(1);
+/// Bound the wait before checking for a new earlier head. On Windows
+/// thread::sleep uses a high resolution timer, whereas timed parks can
+/// round even a sub-millisecond wait up to an entire system tick.
+const SLICE: Duration = Duration::from_micros(900);
 
 /// The last stretch before a release time is spun, not slept: a plain
 /// sleep lands a few tenths of a millisecond late, with spikes.
@@ -405,12 +406,36 @@ struct NetworkInner {
     /// Each endpoint's inbox until its transport binds.
     receivers: BTreeMap<EndpointId, mpsc::Receiver<Packet>>,
     link: Link,
+    worker: Option<std::thread::Thread>,
+    #[cfg(test)]
+    delivery_trace: Option<Vec<(Instant, Instant)>>,
+}
+
+impl NetworkInner {
+    fn enqueue(&mut self, pending: Pending) {
+        let idle = self.link.next_release().is_none();
+        self.link.hold(pending);
+        if idle && let Some(worker) = &self.worker {
+            // A park token survives the gap between observing an empty
+            // queue and actually parking. Only the empty->busy edge needs it.
+            worker.unpark();
+        }
+    }
 }
 
 /// The impaired link between the endpoints of this process that join it.
 #[derive(Debug)]
 pub struct ImpairNetwork {
     inner: Mutex<NetworkInner>,
+}
+
+impl Drop for ImpairNetwork {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
+        if let Some(worker) = &inner.worker {
+            worker.unpark();
+        }
+    }
 }
 
 impl ImpairNetwork {
@@ -420,6 +445,9 @@ impl ImpairNetwork {
                 senders: BTreeMap::new(),
                 receivers: BTreeMap::new(),
                 link: Link::new(profile),
+                worker: None,
+                #[cfg(test)]
+                delivery_trace: None,
             }),
         })
     }
@@ -449,27 +477,50 @@ impl ImpairNetwork {
     }
 
     /// Starts the thread that moves held packets to their inboxes when
-    /// their time comes.  Call once, before the endpoints bind.  A plain
-    /// thread and plain sleeps on purpose: tokio's timers fire one system
-    /// tick late on Windows, which made every delay longer and a rate cap
-    /// release in bursts.
+    /// their time comes. A clean or idle link parks indefinitely. Neither
+    /// parking nor waiting for a far-off deadline keeps the network alive.
     pub fn start(self: &Arc<Self>) {
+        drop(self.spawn_worker());
+    }
+
+    fn spawn_worker(self: &Arc<Self>) -> Option<std::thread::JoinHandle<()>> {
+        // Publish the wake handle under the same lock as the queue so the
+        // first enqueue cannot race the worker's initial check.
+        let mut inner = self.lock();
+        if inner.worker.is_some() {
+            return None;
+        }
         let network = Arc::downgrade(self);
-        std::thread::Builder::new()
+        // Don't start a trace with an unstarted worker. Under CPU pressure
+        // Windows can defer a new thread for an entire scheduling quantum.
+        let (started, ready) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::Builder::new()
             .name("yq-impair-link".into())
             .spawn(move || {
-                while let Some(network) = network.upgrade() {
-                    // The guard ends with the statement.
-                    let next = network.lock().link.next_release();
+                #[cfg(windows)]
+                let _priority = crate::thread_priority::PriorityGuard::link_clock();
+                if started.send(()).is_err() {
+                    return;
+                }
+                let next_release = || loop {
+                    let link = network.upgrade()?;
+                    let next = link.lock().link.next_release();
                     if next.is_some() {
-                        wait_until(|| network.lock().link.next_release());
-                    } else {
-                        std::thread::sleep(SLICE);
+                        return next;
                     }
-                    network.deliver_due();
+                    drop(link);
+                    std::thread::park();
+                };
+                while wait_until(next_release) {
+                    let Some(link) = network.upgrade() else { break };
+                    link.deliver_due();
                 }
             })
             .expect("the link's thread starts");
+        inner.worker = Some(worker.thread().clone());
+        drop(inner);
+        ready.recv().expect("the link worker is ready");
+        Some(worker)
     }
 
     fn deliver_due(&self) {
@@ -483,8 +534,8 @@ impl ImpairNetwork {
     }
 
     /// Hands one packet to the link.  A packet that is due at once on an
-    /// empty queue goes straight to its inbox, so a clean link has no thread
-    /// in its path; anything else is queued for the delivery thread.
+    /// empty queue or ahead of a later release goes straight to its inbox.
+    /// Never bypass a queued packet with an equal or earlier release.
     fn send(&self, from: EndpointId, to: EndpointId, slice: &[u8]) {
         let now = Instant::now();
         let mut inner = self.lock();
@@ -498,10 +549,15 @@ impl ImpairNetwork {
             from,
             to,
         };
-        if release_at <= now && inner.link.next_release().is_none() {
+        if release_at <= now
+            && inner
+                .link
+                .next_release()
+                .is_none_or(|head| head > release_at)
+        {
             deliver(&mut inner, pending);
         } else {
-            inner.link.hold(pending);
+            inner.enqueue(pending);
         }
     }
 
@@ -517,18 +573,23 @@ impl ImpairNetwork {
 
 /// Puts one released packet in its endpoint's inbox, or counts why not.
 fn deliver(inner: &mut NetworkInner, pending: Pending) {
+    let bytes = pending.data.len();
     let delivered = match inner.senders.get(&pending.to) {
         Some(inbox) => inbox
             .try_send(Packet {
-                data: pending.data.clone(),
+                data: pending.data,
                 from: pending.from,
             })
             .is_ok(),
         None => false,
     };
     if delivered {
+        #[cfg(test)]
+        if let Some(trace) = &mut inner.delivery_trace {
+            trace.push((pending.release_at, Instant::now()));
+        }
         inner.link.stats.delivered += 1;
-        inner.link.stats.delivered_bytes += pending.data.len() as u64;
+        inner.link.stats.delivered_bytes += bytes as u64;
     } else {
         inner.link.stats.dropped_inbox += 1;
     }
@@ -538,21 +599,20 @@ fn deliver(inner: &mut NetworkInner, pending: Pending) {
 /// slices, with the earliest release re-read on every slice, because a
 /// packet may join the queue with an earlier release time meanwhile and
 /// must not wait for the target the wait started with.
-fn wait_until(mut next_release: impl FnMut() -> Option<Instant>) {
-    loop {
-        let Some(at) = next_release() else {
-            std::thread::sleep(SLICE);
-            continue;
-        };
+fn wait_until(mut next_release: impl FnMut() -> Option<Instant>) -> bool {
+    while let Some(at) = next_release() {
         let left = at.saturating_duration_since(Instant::now());
         if left <= SPIN_AHEAD {
             while Instant::now() < at {
                 std::hint::spin_loop();
             }
-            return;
+            return true;
         }
-        std::thread::sleep(left.min(SLICE));
+        // Wake before the target. Sleeping for the whole remainder used
+        // to put every timer overshoot on the delivery critical path.
+        std::thread::sleep((left - SPIN_AHEAD).min(SLICE));
     }
+    false
 }
 
 /// The address a ticket carries for an endpoint that sits on a link: its
@@ -861,13 +921,88 @@ mod tests {
     }
 
     #[test]
+    fn worker_wakes_for_arrivals_and_stops_on_drop_even_with_a_distant_deadline() {
+        for distant in [false, true] {
+            let network = ImpairNetwork::new(Profile {
+                delay: Duration::from_millis(2),
+                ..Profile::CLEAN
+            });
+            let (from, to) = (id(1), id(2));
+            let receiver = network.create_transport(to).unwrap();
+            let worker = network.spawn_worker().unwrap();
+            assert!(network.spawn_worker().is_none());
+            let mut inbox = network.lock().receivers.remove(&to).unwrap();
+            // The first send can precede the initial park. The others
+            // follow a drain and exercise the transition back to idle.
+            for packet in 0..3u8 {
+                network.send(from, to, &[packet]);
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    if let Ok(arrived) = inbox.try_recv() {
+                        assert_eq!(arrived.data.as_ref(), &[packet]);
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "missed wake for {packet}");
+                    std::thread::sleep(SLICE);
+                }
+            }
+            if distant {
+                network.lock().enqueue(Pending {
+                    release_at: Instant::now() + Duration::from_secs(60),
+                    seq: 0,
+                    data: Bytes::new(),
+                    from,
+                    to,
+                });
+            }
+            drop(receiver);
+            drop(network);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !worker.is_finished() {
+                assert!(Instant::now() < deadline, "worker outlived network");
+                std::thread::sleep(SLICE);
+            }
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn instant_packets_bypass_only_future_releases() {
+        let network = ImpairNetwork::new(Profile::CLEAN);
+        let (from, to) = (id(1), id(2));
+        let _transport = network.create_transport(to).unwrap();
+        let mut inbox = network.lock().receivers.remove(&to).unwrap();
+        let queue = |release_at, byte| {
+            network.lock().enqueue(Pending {
+                release_at,
+                seq: 0,
+                data: Bytes::from(vec![byte]),
+                from,
+                to,
+            });
+        };
+        // No worker. The immediately eligible packet should arrive
+        // synchronously, but never jump an already due packet.
+        queue(Instant::now() + Duration::from_secs(60), 4u8);
+        network.send(from, to, &[1]);
+        assert_eq!(inbox.try_recv().unwrap().data.as_ref(), &[1]);
+        queue(Instant::now(), 2);
+        network.send(from, to, &[3]);
+        assert!(inbox.try_recv().is_err());
+        network.deliver_due();
+        assert_eq!(inbox.try_recv().unwrap().data.as_ref(), &[2]);
+        assert_eq!(inbox.try_recv().unwrap().data.as_ref(), &[3]);
+        assert_eq!(network.stats().delivered_bytes, 3);
+    }
+
+    #[test]
     fn the_wait_re_targets_when_an_earlier_release_joins() {
         // The queue's head sits 600 ms out; 100 ms in, a packet joins with a
         // 200 ms release.  The wait must come back at the earlier time, not
         // hold the packet to the target it started with.  The times are the
         // original 60/20/10 ms scaled tenfold: the mechanism under test is
         // identical, and the loaded machine's scheduling noise (thread
-        // wake-ups, the 1 ms slices, the send landing late) stays an order
+        // wake-ups, the timer slices, the send landing late) stays an order
         // of magnitude under the margins, where at the original scale it
         // could exceed the 45 ms ceiling by itself.
         let (tx, rx) = std::sync::mpsc::channel::<Instant>();
@@ -876,12 +1011,12 @@ mod tests {
         let early = started + Duration::from_millis(200);
         let waiter = std::thread::spawn(move || {
             let mut head = late;
-            wait_until(|| {
+            assert!(wait_until(|| {
                 if let Ok(joined) = rx.try_recv() {
                     head = head.min(joined);
                 }
                 Some(head)
-            });
+            }));
             started.elapsed()
         });
         std::thread::sleep(Duration::from_millis(100));
@@ -919,28 +1054,11 @@ mod tests {
             .expect("the receiver joins the link");
         let packets = 60usize;
 
-        // A thread of its own follows `stats` while the packets are still on
-        // their way: a sampler that started after the sends would stamp
-        // every delivery with the same "now", and measure itself, not the
-        // link.
-        let sampler_network = Arc::clone(&network);
-        let sampler = std::thread::spawn(move || {
-            let mut out_times: Vec<Instant> = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut seen = 0u64;
-            while out_times.len() < packets {
-                let stats = sampler_network.stats();
-                while seen < stats.delivered {
-                    out_times.push(Instant::now());
-                    seen += 1;
-                }
-                if Instant::now() >= deadline {
-                    panic!("only {seen} of {packets} packets delivered in 5s: {stats:?}");
-                }
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            out_times
-        });
+        // Timestamp each successful inbox insertion on the delivery thread.
+        // A sampler polling stats can wake late and attribute its entire
+        // scheduling delay to a burst of packets that arrived on time.
+        network.lock().delivery_trace = Some(Vec::with_capacity(packets));
+        let deadline = Instant::now() + Duration::from_secs(5);
 
         // Send back to back and record each packet's own release time as the
         // link decides it.  The delivery thread is under test here, so the
@@ -956,7 +1074,7 @@ mod tests {
                 let Admission::At(release) = inner.link.admit(now, 200) else {
                     panic!("a loss-free link drops nothing");
                 };
-                inner.link.hold(Pending {
+                inner.enqueue(Pending {
                     release_at: release,
                     seq: 0,
                     data: Bytes::from(vec![i as u8]),
@@ -979,33 +1097,42 @@ mod tests {
             releases.len() - 1
         );
 
-        // The sampler joined: every packet is in its inbox.  The counts hold
-        // in every build; the per-packet bound is a release-build assertion,
-        // because a debug build's thread scheduling measures the machine,
-        // not the link.
-        let out_times = sampler.join().expect("the sampler did not panic");
-        let stats = network.stats();
+        let stats = loop {
+            let stats = network.stats();
+            let seen = stats.delivered;
+            assert!(
+                Instant::now() < deadline,
+                "only {seen} of {packets} packets delivered in 5s: {stats:?}"
+            );
+            if seen == packets as u64 {
+                break stats;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        };
         assert_eq!(stats.delivered, packets as u64, "{stats:?}");
         assert_eq!(stats.dropped_inbox, 0, "{stats:?}");
-        #[cfg(not(debug_assertions))]
-        {
-            // Deliveries leave the queue in release order, so the k-th
-            // packet out is the k-th smallest release.
-            let mut sorted = releases;
-            sorted.sort();
-            for (out, release) in out_times.iter().zip(sorted.iter()) {
-                let late = out.saturating_duration_since(*release);
-                // 5 ms: one 1 ms slice, the 0.5 ms spin window, a scheduler
-                // overshoot and the 0.2 ms sampling step together - an
-                // order of magnitude under what a wait stuck on the head
-                // held these packets back by.
-                assert!(
-                    late <= Duration::from_millis(5),
-                    "a packet landed {late:?} after its own release"
-                );
-            }
+        let trace = network.lock().delivery_trace.take().unwrap();
+        assert_eq!(trace.len(), packets);
+        releases.sort_unstable();
+        let mut lateness = Vec::with_capacity(packets);
+        for ((scheduled, out), release) in trace.into_iter().zip(releases) {
+            assert_eq!(scheduled, release, "release order changed");
+            assert!(out >= release, "packet arrived before its deadline");
+            let late = out.duration_since(release);
+            lateness.push(late);
         }
-        #[cfg(debug_assertions)]
-        let _ = out_times;
+        lateness.sort_unstable();
+        println!(
+            "impair inbox: {packets} delivered, {joiners} early joiners, lateness us p95 {} max {}",
+            lateness[(packets * 95).div_ceil(100) - 1].as_micros(),
+            lateness[packets - 1].as_micros()
+        );
+        #[cfg(not(debug_assertions))]
+        for late in lateness.into_iter().rev() {
+            assert!(
+                late <= Duration::from_millis(5),
+                "a packet landed {late:?} after its own release"
+            );
+        }
     }
 }

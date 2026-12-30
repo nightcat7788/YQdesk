@@ -1,0 +1,63 @@
+{
+  "binary_sha256": "45a86e4383c1bb5d30a36ae23ff441fa05542f99fd30ba5c2132c7fad0f0a952",
+  "test_source_sha256": "fb3f61fb3298493446fe0a9ea76774ea3b30750f8ee530a4214a69a2f99cdce6",
+  "adapter": "Intel(R) Arc(TM) Graphics",
+  "samples": [
+    {
+      "stage": "initial",
+      "run": 1,
+      "rich": "synth 3840x2160@60 rich: 120 frames in 2.13s = 56.4 fps, 77.0 Mbit/s; generate µs/frame p50 2126 max 4017; encode ms/frame p50 13.38 p99 23.29; keyframes 1",
+      "plain": "synth 3840x2160@60 plain: warm-up 402.23ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+      "rich_passed": false,
+      "plain_passed": true
+    },
+    {
+      "stage": "repeat",
+      "run": 1,
+      "rich": "synth 3840x2160@60 rich: 120 frames in 2.00s = 60.1 fps, 82.0 Mbit/s; generate µs/frame p50 1371 max 6945; encode ms/frame p50 13.50 p99 16.79; keyframes 1",
+      "plain": "synth 3840x2160@60 plain: warm-up 399.37ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+      "rich_passed": true,
+      "plain_passed": true
+    },
+    {
+      "stage": "repeat",
+      "run": 2,
+      "rich": "synth 3840x2160@60 rich: 120 frames in 2.00s = 60.0 fps, 82.0 Mbit/s; generate µs/frame p50 2129 max 3235; encode ms/frame p50 13.26 p99 14.29; keyframes 1",
+      "plain": "synth 3840x2160@60 plain: warm-up 397.25ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+      "rich_passed": true,
+      "plain_passed": true
+    },
+    {
+      "stage": "repeat",
+      "run": 3,
+      "rich": "synth 3840x2160@60 rich: 120 frames in 2.00s = 59.9 fps, 81.8 Mbit/s; generate µs/frame p50 2164 max 7423; encode ms/frame p50 13.33 p99 14.13; keyframes 1",
+      "plain": "synth 3840x2160@60 plain: warm-up 397.49ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+      "rich_passed": true,
+      "plain_passed": true
+    },
+    {
+      "stage": "repeat",
+      "run": 4,
+      "rich": "synth 3840x2160@60 rich: 120 frames in 2.00s = 60.0 fps, 81.9 Mbit/s; generate µs/frame p50 1989 max 5984; encode ms/frame p50 13.08 p99 15.73; keyframes 1",
+      "plain": "synth 3840x2160@60 plain: warm-up 398.18ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+      "rich_passed": true,
+      "plain_passed": true
+    },
+    {
+      "stage": "repeat",
+      "run": 5,
+      "rich": "synth 3840x2160@60 rich: 120 frames in 2.00s = 60.0 fps, 81.9 Mbit/s; generate µs/frame p50 2008 max 2967; encode ms/frame p50 13.26 p99 14.01; keyframes 1",
+      "plain": "synth 3840x2160@60 plain: warm-up 396.83ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+      "rich_passed": true,
+      "plain_passed": true
+    },
+    {
+      "stage": "verify",
+      "run": 1,
+      "rich": "synth 3840x2160@60 rich: 120 frames in 2.00s = 60.1 fps, 82.0 Mbit/s; generate µs/frame p50 2352 max 5886; encode ms/frame p50 13.09 p99 16.46; keyframes 1",
+      "plain": "synth 3840x2160@60 plain: warm-up 397.70ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+      "rich_passed": true,
+      "plain_passed": true
+    }
+  ]
+}

@@ -134,7 +134,7 @@ void main() {
   );
 
   testWidgets(
-    'SettingsScreen > 网络 renders Network Doctor 4 states (idle, running guard, good/fair/poor summary banner, and 5 items with latency badges)',
+    'SettingsScreen > 网络 renders 4 doctor states, 6 LAN/GNB checks and legacy latency badges',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock();
       addTearDown(bridge.dispose);
@@ -159,7 +159,23 @@ void main() {
         find.byKey(const Key('network_doctor_empty_state')),
         findsOneWidget,
       );
-      expect(find.textContaining('1380B'), findsWidgets);
+      for (final chip in [
+        '物理网卡 IPv4',
+        '局域网发现',
+        '目录服务',
+        'GNB 运行状态',
+        'GNB 节点',
+        '代理 / TUN',
+      ]) {
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('network_doctor_empty_state')),
+            matching: find.text(chip),
+          ),
+          findsOneWidget,
+        );
+      }
+      expect(find.textContaining('1380B'), findsNothing);
       expect(
         find.byKey(const Key('network_doctor_summary_banner')),
         findsNothing,
@@ -190,7 +206,7 @@ void main() {
       expect(bridge.mockDispatchedCommands, isEmpty);
 
       // Return to idle, then tap "开始网络诊断" -> dispatches {'op': 'network_doctor_run'}
-      // and transitions to State 3 (good summary banner) + State 4 (5 items).
+      // and transitions to State 3 (good summary banner) + State 4 (6 items).
       bridge.setMockState(
         bridge.state.copyWith(doctor: const YqNetworkDoctorState()),
       );
@@ -220,7 +236,42 @@ void main() {
       expect(find.text(bridge.state.doctor.summary), findsOneWidget);
       expect(find.text(bridge.state.doctor.advice), findsOneWidget);
 
-      // State 4: All 5 items rendered; latency badge shown only when latencyMs > 0.
+      // State 4: Only the new LAN / GNB checks. No probe times for local state.
+      expect(bridge.state.doctor.items.map((e) => e.id), [
+        'lan_interface',
+        'lan_beacon',
+        'directory',
+        'gnb_runtime',
+        'gnb_peer',
+        'proxy_tun',
+      ]);
+      for (final item in bridge.state.doctor.items) {
+        final id = item.id;
+        expect(find.byKey(Key('network_doctor_item_$id')), findsOneWidget);
+        expect(
+          find.byKey(Key('network_doctor_latency_$id')),
+          id == 'directory' ? findsOneWidget : findsNothing,
+        );
+      }
+      expect(find.text('18 ms'), findsOneWidget);
+      expect(find.textContaining('中继'), findsNothing);
+
+      // Older libraries may still return the original five checks. Preserve
+      // the same latency and rendering expectations for those snapshots.
+      bridge.setMockState(
+        bridge.state.copyWith(
+          doctor: bridge.state.doctor.copyWith(
+            items: const [
+              YqDoctorItem(id: 'dual_stack', label: '双栈网卡'),
+              YqDoctorItem(id: 'directory', latencyMs: 18),
+              YqDoctorItem(id: 'relay_tcp', label: '自建中继 TCP', latencyMs: 15),
+              YqDoctorItem(id: 'relay_udp', label: '自建中继 UDP', latencyMs: 12),
+              YqDoctorItem(id: 'lan_beacon'),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
       for (final id in [
         'dual_stack',
         'directory',

@@ -60,6 +60,7 @@
 //! encoder objects it owns. This is what makes a panic unwinding through a
 //! dropped handle safe.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -72,7 +73,7 @@ use tracing::{debug, warn};
 use crate::clock::monotonic_ns;
 use crate::media::adapt::{AdaptConfig, AdaptController, AdaptView, Report as AdaptReport};
 use crate::media::control::{ControlConfig, ControlView, Controller, Report};
-use crate::media::fec::{FecCodec, FecConfig, FecMode, FecReport, RatioController};
+use crate::media::fec::{FecCodec, FecConfig, FecMode, FecReport, LayoutSweep, RatioController};
 use crate::media::pacer::FramePacer;
 use crate::media::recovery::Recovery;
 use crate::media::refine::{StaticRefineConfig, StaticRefiner};
@@ -80,7 +81,7 @@ use crate::media::slot::LatestSlot;
 use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError, ScaleTier};
 use crate::protocol::{
     Codec, ControlMessage, FEATURE_FEC, FLAG_KEYFRAME, FrameHeader, FramePlan, SenderStats,
-    shards_on_stripe,
+    stripe_of_shard,
 };
 use crate::stats::Samples;
 use crate::transport::controlled::{ControlledSession, SessionError};
@@ -146,6 +147,35 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 30;
 
 /// The trailing one-second window the per-second statistics are computed over.
 const WINDOW_NS: u64 = 1_000_000_000;
+
+/// A peer can stop reporting without closing its session. Expire timestamps
+/// on the capture side too, so minutes of silence cost one second of samples.
+/// The hard cap also bounds a misbehaving non-blocking capture source.
+#[derive(Default)]
+struct CaptureWindow(VecDeque<u64>);
+
+impl CaptureWindow {
+    const MAX: usize = 1024;
+
+    fn record(&mut self, now: u64) {
+        self.count(now);
+        if self.0.len() == Self::MAX {
+            self.0.pop_front();
+        }
+        self.0.push_back(now);
+    }
+
+    fn count(&mut self, now: u64) -> u32 {
+        while self
+            .0
+            .front()
+            .is_some_and(|&at| now.saturating_sub(at) > WINDOW_NS)
+        {
+            self.0.pop_front();
+        }
+        self.0.len() as u32
+    }
+}
 
 /// Gradual intra-refresh period enabled during a recovery episode when opted in.
 pub const INTRA_REFRESH_PERIOD: u32 = 60;
@@ -328,13 +358,15 @@ impl Default for SenderSnapshot {
 #[error("the pipeline must be started inside a Tokio runtime")]
 pub struct NoRuntime;
 
+type WriterSlot = LatestSlot<(CodedFrame, Option<RecoveryWrite>)>;
+
 /// State shared by the six execution units.
 struct Pipeline {
     stop_tx: watch::Sender<bool>,
     snapshot_tx: watch::Sender<SenderSnapshot>,
     /// Encoded frames waiting for the writer; capacity 1, newest wins. Its
     /// eviction counter IS the `dropped_unsent` statistic.
-    encoded: Arc<LatestSlot<CodedFrame>>,
+    encoded: Arc<WriterSlot>,
     /// First sequence number that must be encoded as a keyframe because the
     /// controller asked for it; `u64::MAX` while no request is pending.
     force_key_from: AtomicU64,
@@ -354,13 +386,13 @@ struct Pipeline {
     /// [`Pipeline::set_fps_cap`] — by the handle on request, by the adapt
     /// task on every report — and read by the capture loop every turn.
     fps_cap_ns: AtomicU64,
+    pressure_until_ns: AtomicU64,
     /// Frames the writer handed to the transport, and their payload bytes:
     /// what the adaptation controller reads against the receiver's count.
     written_frames: AtomicU64,
     written_bytes: AtomicU64,
-    /// `monotonic_ns` of the frames the capture delivered, pruned by the
-    /// adapt task over the trailing second.
-    captured_times: Mutex<Vec<u64>>,
+    /// Source cadence, independent of how often the peer reports.
+    captured_times: Mutex<CaptureWindow>,
     /// The adaptation controller; `None` while `SenderConfig::adapt` is
     /// off. The adapt task steps it, the stats task reads its view.
     controller: Mutex<Option<Controllers>>,
@@ -376,14 +408,11 @@ struct Pipeline {
     /// Capability flags read once from the encoder before spawning its thread.
     caps_intra_refresh: AtomicBool,
     /// Recovery P-frame holding state (plan 3A Task 7).
-    hold_ps: AtomicU64,
-    hold_deadline_ns: AtomicU64,
-    hold_episode_held: AtomicU64,
+    hold: Arc<Mutex<RecoveryHold>>,
     stream_report_seen: AtomicBool,
     held_frames: AtomicU64,
     recovery_episodes: AtomicU32,
     recovery_active: AtomicBool,
-    hold_used_in_episode: AtomicBool,
     /// FEC state and codec (plan 3B Task 3).
     fec_ratio_num: AtomicU8,
     fec_frames: AtomicU64,
@@ -531,23 +560,21 @@ pub fn run_sender_with_refine<C: Capture + 'static, E: Encoder + 'static>(
         write_bound_drops: AtomicU64::new(0),
         stopped_writes: AtomicU64::new(0),
         fps_cap_ns: AtomicU64::new(fps_cap_interval_ns(cfg.max_fps)),
+        pressure_until_ns: AtomicU64::new(0),
         written_frames: AtomicU64::new(0),
         written_bytes: AtomicU64::new(0),
-        captured_times: Mutex::new(Vec::new()),
+        captured_times: Mutex::new(CaptureWindow::default()),
         controller: Mutex::new(controller),
         bitrate_request: Mutex::new(None),
         rebuild_request: Mutex::new(None),
         rebuild_answer: Mutex::new(None),
         intra_refresh_request: Mutex::new(None),
         caps_intra_refresh: AtomicBool::new(enc_caps.intra_refresh),
-        hold_ps: AtomicU64::new(u64::MAX),
-        hold_deadline_ns: AtomicU64::new(0),
-        hold_episode_held: AtomicU64::new(0),
+        hold: Arc::default(),
         stream_report_seen: AtomicBool::new(false),
         held_frames: AtomicU64::new(0),
         recovery_episodes: AtomicU32::new(0),
         recovery_active: AtomicBool::new(false),
-        hold_used_in_episode: AtomicBool::new(false),
         fec_ratio_num: AtomicU8::new(initial_fec_ratio),
         fec_frames: AtomicU64::new(0),
         fec_parity_bytes: AtomicU64::new(0),
@@ -784,9 +811,26 @@ fn capture_loop<C: Capture>(
             return;
         }
         // The cap can change mid-run: pick it up every turn.
-        pacer.set_interval(Duration::from_nanos(
-            pipeline.fps_cap_ns.load(Ordering::Relaxed),
-        ));
+        let cap_ns = pipeline.fps_cap_ns.load(Ordering::Relaxed);
+        let mut interval = cap_ns;
+        let until = pipeline.pressure_until_ns.load(Ordering::Relaxed);
+        if until != 0 {
+            let remaining = until.saturating_sub(monotonic_ns());
+            // Only hold raw captures. Dropping an encoded delta would break
+            // the reference chain. Expire even if feedback stops entirely.
+            if remaining != 0 {
+                interval = interval.max(fps_cap_interval_ns(if remaining > 500_000_000 {
+                    20
+                } else {
+                    30
+                }));
+            }
+        }
+        pacer.set_interval(Duration::from_nanos(interval));
+        let pressured = interval > cap_ns;
+        if pressured && pipeline.force_key_from.load(Ordering::Relaxed) != u64::MAX {
+            pacer.expedite_refresh(monotonic_ns(), cap_ns);
+        }
         // A held frame only waits for its next slot, and never longer than
         // POLL: the stop flag and a cap change stay one poll away.
         let timeout = match held.as_ref() {
@@ -804,7 +848,7 @@ fn capture_loop<C: Capture>(
                 // so the default path keeps the old pipeline's per-frame cost
                 // and an unbounded list never builds up behind it.
                 if adapt {
-                    lock_shared(&pipeline.captured_times).push(monotonic_ns());
+                    lock_shared(&pipeline.captured_times).record(monotonic_ns());
                 }
             }
             Ok(None) => {}
@@ -814,6 +858,14 @@ fn capture_loop<C: Capture>(
                 return;
             }
             Err(err) => warn!(error = %err, "capture failed; skipping this cycle"),
+        }
+        // A request can also arrive while the platform waits for a capture.
+        // Bypass only the temporary pressure slot, never the user/adaptive cap.
+        if pressured
+            && held.is_some()
+            && pipeline.force_key_from.load(Ordering::Relaxed) != u64::MAX
+        {
+            pacer.expedite_refresh(monotonic_ns(), cap_ns);
         }
         // Hand the held frame over only on a due slot; asking the pacer
         // with nothing held would move the grid for nothing.
@@ -828,7 +880,7 @@ fn capture_loop<C: Capture>(
 fn encode_loop<E: Encoder>(
     mut encoder: E,
     captured: Arc<LatestSlot<CapturedFrame>>,
-    encoded: Arc<LatestSlot<CodedFrame>>,
+    encoded: Arc<WriterSlot>,
     pipeline: Arc<Pipeline>,
     cfg: SenderConfig,
     refine_cfg: StaticRefineConfig,
@@ -842,12 +894,40 @@ fn encode_loop<E: Encoder>(
             return;
         }
         let poll_wait = refiner.next_poll_timeout(monotonic_ns(), POLL);
-        let (frame, is_refine) = match captured.take(poll_wait) {
+        let (mut frame, mut is_refine) = match captured.take(poll_wait) {
             Some(frame) => (frame, false),
             None => match refiner.poll_refine(monotonic_ns()) {
                 Some(refine_frame) => (refine_frame, true),
                 None => continue,
             },
+        };
+        // Keep the newest raw image while waiting for a recovery ACK.
+        // Encoding and then discarding it would advance the reference chain
+        // and strand the final screen update if capture goes idle. Only a
+        // pending hold needs a short poll; normal encoding never sleeps here.
+        let mut counted = false;
+        let refresh = loop {
+            let wait = {
+                let mut hold = lock_shared(&pipeline.hold);
+                let forced = next_seq >= pipeline.force_key_from.load(Ordering::Relaxed);
+                let wait = hold.wait_before_encode(forced);
+                if wait.is_zero() {
+                    break hold.needs_refresh;
+                }
+                wait
+            };
+            if !counted {
+                pipeline.held_frames.fetch_add(1, Ordering::Relaxed);
+                counted = true;
+            }
+            if let Some(newer) = captured.take(wait) {
+                frame = newer;
+                is_refine = false;
+                counted = false;
+            }
+            if *stop_rx.borrow() {
+                return;
+            }
         };
         let refine_copy = (!is_refine && refiner.is_enabled()).then(|| frame.clone());
         let seq = next_seq;
@@ -862,6 +942,7 @@ fn encode_loop<E: Encoder>(
         // 静止残差补画质帧不主动触发周期关键帧，避免静止画面关键帧脉冲闪烁。
         let forced_from = pipeline.force_key_from.load(Ordering::Relaxed);
         let keyframe = seq == 0
+            || refresh
             || seq >= forced_from
             || (!is_refine && seq.is_multiple_of(cfg.keyframe_interval));
         let started_ns = monotonic_ns();
@@ -923,10 +1004,23 @@ fn encode_loop<E: Encoder>(
                     payload_len: bytes.data.len() as u32,
                 };
                 // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_unsent
-                let _ = encoded.put(CodedFrame {
-                    header,
-                    data: bytes.data,
-                });
+                // Reserve before publishing the key. The writer taking it
+                // does not mean its bytes have reached the transport yet.
+                let recovery = if header.is_keyframe()
+                    && pipeline.stream_report_seen.load(Ordering::Relaxed)
+                    && pipeline.recovery_active.load(Ordering::Relaxed)
+                {
+                    RecoveryWrite::reserve(&pipeline.hold, seq)
+                } else {
+                    None
+                };
+                let _ = encoded.put((
+                    CodedFrame {
+                        header,
+                        data: bytes.data,
+                    },
+                    recovery,
+                ));
                 // Let the writer take this reference before numbering another
                 // frame. During a short scheduling stall the capture slot can
                 // coalesce raw frames without breaking the coded chain. Wait
@@ -989,6 +1083,58 @@ fn apply_encoder_requests<E: Encoder>(encoder: &mut E, pipeline: &Pipeline, seq:
     }
 }
 
+/// Accumulate fractional parity in units of 1/FEC_RATIO_DEN of a byte.
+/// Rounding every small frame up to a whole parity shard can turn a 1/32
+/// setting into 25% overhead. Keep at most one plan's worth of credit or
+/// debt, and let a keyframe borrow once. Fixed-mode probes keep their exact
+/// stripe layout and never go through the budget.
+#[derive(Default)]
+struct ParityBudget {
+    ratio: u8,
+    balance: i64,
+}
+
+impl ParityBudget {
+    fn allows(&mut self, plan: FramePlan, bytes: u32, ratio: u8, keyframe: bool) -> bool {
+        if ratio != self.ratio {
+            self.ratio = ratio;
+            self.balance = 0;
+        }
+        let price = plan.parity_bytes() as i64 * i64::from(crate::protocol::FEC_RATIO_DEN);
+        self.balance = self.balance.clamp(-price, price) + i64::from(bytes) * i64::from(ratio);
+        if self.balance >= price || (keyframe && self.balance >= 0) {
+            self.balance -= price;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A temporary limit before encoding when loss coincides with a growing
+/// playout queue. A sequence gap alone can be ordinary frames in flight.
+/// Use the newest decode acknowledgement, not cumulative delivery debt.
+#[derive(Default)]
+struct PlayoutPressure {
+    previous_lag: u64,
+    previous_losses: u64,
+    over_budget: bool,
+}
+
+impl PlayoutPressure {
+    fn update(&mut self, sent: u64, decoded: u64, losses: u64, budget: u64) -> bool {
+        let lag = sent.saturating_sub(decoded);
+        let behind = lag > budget;
+        let congested = behind
+            && self.over_budget
+            && (losses > self.previous_losses || lag > self.previous_lag);
+        self.previous_lag = lag;
+        self.previous_losses = losses;
+        self.over_budget = behind;
+        congested
+    }
+}
+
 /// Unit 3: writes one frame per unidirectional stream (or interleaved FEC
 /// shard streams when the peer announced `FEATURE_FEC` and the ratio > 0).
 async fn writer_task(
@@ -999,35 +1145,32 @@ async fn writer_task(
 ) {
     let mut consecutive: u32 = 0;
     let mut last_error: Option<String> = None;
+    let mut parity_buffer = Vec::new();
+    let mut budget = ParityBudget::default();
     loop {
         if *stop_rx.borrow() {
             return;
         }
-        let frame = tokio::select! {
+        let (frame, mut recovery) = tokio::select! {
             frame = pipeline.encoded.take_async() => frame,
             _ = stop_rx.changed() => return,
         };
 
-        // Recovery P-frame holding (plan 3A Task 7): after a requested
-        // keyframe leaves, hold P-frames until confirmed or two deadlines pass.
-        let hold_ps = pipeline.hold_ps.load(Ordering::Relaxed);
-        if hold_ps != u64::MAX {
-            let now_ns = monotonic_ns();
-            let deadline = pipeline.hold_deadline_ns.load(Ordering::Relaxed);
-            if !frame.header.is_keyframe() && now_ns < deadline {
+        // An encoder may decline a forced keyframe. Never transmit
+        // a delta referencing a skipped frame in that case.
+        {
+            let mut hold = lock_shared(&pipeline.hold);
+            if frame.header.is_keyframe() {
+                hold.needs_refresh = false;
+            } else if !hold.remaining(monotonic_ns()).is_zero() {
                 pipeline.held_frames.fetch_add(1, Ordering::Relaxed);
-                pipeline.hold_episode_held.fetch_add(1, Ordering::Relaxed);
+                hold.needs_refresh = true;
                 continue;
-            }
-            if now_ns >= deadline {
-                pipeline.hold_ps.store(u64::MAX, Ordering::Relaxed);
-                if pipeline.hold_episode_held.swap(0, Ordering::Relaxed) > 0
-                    && !frame.header.is_keyframe()
-                {
-                    pipeline
-                        .force_key_from
-                        .fetch_min(frame.header.seq.saturating_add(1), Ordering::Relaxed);
-                }
+            } else if hold.needs_refresh {
+                pipeline
+                    .force_key_from
+                    .fetch_min(frame.header.seq.saturating_add(1), Ordering::Relaxed);
+                continue;
             }
         }
 
@@ -1038,14 +1181,35 @@ async fn writer_task(
             FecMode::Fixed(ratio) => ratio.0,
             FecMode::Auto => pipeline.fec_ratio_num.load(Ordering::Relaxed),
         };
+        if ratio_num == 0 {
+            budget = ParityBudget::default();
+        }
         if ratio_num > 0
             && session.peer_features().has(FEATURE_FEC)
             && let Some(plan) =
                 FramePlan::for_payload(frame.header.payload_len, ratio_num, fec_cfg.stripes)
+            && (fec_cfg.mode != FecMode::Auto
+                || budget.allows(
+                    plan,
+                    frame.header.payload_len,
+                    ratio_num,
+                    frame.header.is_keyframe(),
+                ))
         {
-            match write_sharded_frame(&session, &pipeline, &frame, plan).await {
+            match write_sharded_frame(
+                &session,
+                &pipeline,
+                &frame.header,
+                frame.data,
+                plan,
+                &mut parity_buffer,
+            )
+            .await
+            {
                 ShardWrite::Sent => {
-                    arm_hold_if_requested(&pipeline, &frame.header);
+                    if let Some(write) = recovery.as_mut() {
+                        write.sent = true;
+                    }
                     consecutive = 0;
                     continue;
                 }
@@ -1133,7 +1297,9 @@ async fn writer_task(
                             .written_bytes
                             .fetch_add(u64::from(frame.header.payload_len), Ordering::Relaxed);
                         lock_shared(&pipeline.write_times).push(monotonic_ns());
-                        arm_hold_if_requested(&pipeline, &frame.header);
+                        if let Some(write) = recovery.as_mut() {
+                            write.sent = true;
+                        }
                         consecutive = 0;
                     }
                     Err(err @ SessionError::Stopped(_)) => {
@@ -1180,59 +1346,109 @@ enum ShardWrite {
     Failed(String),
 }
 
-fn arm_hold_if_requested(pipeline: &Pipeline, header: &FrameHeader) {
-    if !header.is_keyframe() {
-        return;
+/// The first recovery key in an episode reserves the raw frame gate
+/// before publication. On any writer error, stop or eviction the guard
+/// releases the encoder and requires a clean reference. The ACK timeout
+/// starts only on successful handoff, as before.
+struct RecoveryWrite {
+    hold: Arc<Mutex<RecoveryHold>>,
+    seq: u64,
+    sent: bool,
+}
+
+impl RecoveryWrite {
+    fn reserve(hold: &Arc<Mutex<RecoveryHold>>, seq: u64) -> Option<Self> {
+        let mut state = lock_shared(hold);
+        if state.used || state.writing.is_some() {
+            return None;
+        }
+        state.writing = Some(seq);
+        state.early_ack = false;
+        Some(Self {
+            hold: Arc::clone(hold),
+            seq,
+            sent: false,
+        })
     }
-    if !pipeline.stream_report_seen.load(Ordering::Relaxed) {
-        return;
+}
+
+impl Drop for RecoveryWrite {
+    fn drop(&mut self) {
+        let mut hold = lock_shared(&self.hold);
+        hold.writing = None;
+        hold.needs_refresh = !self.sent;
+        if self.sent {
+            hold.used = true;
+            if !hold.early_ack {
+                hold.pending = Some((self.seq, monotonic_ns().saturating_add(HOLD_BOUND_NS)));
+            }
+        }
     }
-    // Hold P-frames only during an active keyframe-storm recovery episode,
-    // and at most once per episode (a single late frame or sustained storm
-    // must never stall P-frames repeatedly). Any keyframe leaving during the
-    // episode arms it (a rebuild keyframe clears `force_key_from` below the
-    // original `requested_key_seq`).
-    if !pipeline.recovery_active.load(Ordering::Relaxed) {
-        return;
+}
+
+#[derive(Default)]
+struct RecoveryHold {
+    writing: Option<u64>,
+    early_ack: bool,
+    pending: Option<(u64, u64)>,
+    needs_refresh: bool,
+    used: bool,
+}
+
+impl RecoveryHold {
+    fn confirm(&mut self, seq: u64) {
+        // Match only this in-flight key. Zero is also the wire default,
+        // and old high sequence numbers can survive an encoder restart.
+        self.early_ack |= seq != 0 && self.writing == Some(seq);
+        if self.pending.is_some_and(|(key, _)| seq >= key) {
+            self.pending = None;
+        }
     }
-    if pipeline.hold_used_in_episode.swap(true, Ordering::Relaxed) {
-        return;
+
+    fn wait_before_encode(&mut self, forced: bool) -> Duration {
+        const CHECK: Duration = Duration::from_millis(5);
+        if self.writing.is_some() {
+            return CHECK;
+        }
+        if forced || self.pending.is_none() {
+            return Duration::ZERO;
+        }
+        self.remaining(monotonic_ns()).min(CHECK)
     }
-    pipeline
-        .hold_ps
-        .store(header.seq.saturating_add(1), Ordering::Relaxed);
-    pipeline.hold_deadline_ns.store(
-        monotonic_ns().saturating_add(HOLD_BOUND_NS),
-        Ordering::Relaxed,
-    );
-    pipeline.hold_episode_held.store(0, Ordering::Relaxed);
+
+    fn remaining(&mut self, now: u64) -> Duration {
+        let Some((_, deadline)) = self.pending else {
+            return Duration::ZERO;
+        };
+        if now >= deadline {
+            self.pending = None;
+            self.needs_refresh = true;
+        }
+        Duration::from_nanos(deadline.saturating_sub(now))
+    }
 }
 
 async fn write_sharded_frame(
     session: &Arc<ControlledSession>,
     pipeline: &Arc<Pipeline>,
-    frame: &CodedFrame,
+    header: &FrameHeader,
+    payload: Vec<u8>,
     plan: FramePlan,
+    parity_buffer: &mut Vec<u8>,
 ) -> ShardWrite {
-    let k = plan.k as usize;
-    let m = plan.m as usize;
     let sb = plan.shard_bytes as usize;
-    let payload_len = frame.header.payload_len;
-    let mut shards = vec![vec![0u8; sb]; k + m];
-    for (i, slot) in shards.iter_mut().take(k).enumerate() {
-        let start = i * sb;
-        let end = (start + sb).min(frame.data.len());
-        if start < end {
-            slot[..(end - start)].copy_from_slice(&frame.data[start..end]);
-        }
+    let payload_len = header.payload_len;
+    if payload.len() != payload_len as usize {
+        return ShardWrite::Failed("fec payload length mismatch".into());
     }
     let codec = Arc::clone(&pipeline.fec_codec);
+    let mut parity = std::mem::take(parity_buffer);
     let encoded = tokio::task::spawn_blocking(move || {
-        codec.encode(k, m, &mut shards)?;
-        Ok::<_, crate::media::fec::FecError>(shards)
+        codec.encode_parity(plan, &payload, &mut parity)?;
+        Ok::<_, crate::media::fec::FecError>((payload, parity))
     })
     .await;
-    let Ok(Ok(shards)) = encoded else {
+    let Ok(Ok((payload, parity))) = encoded else {
         return ShardWrite::Failed("fec shard encoding failed".into());
     };
 
@@ -1241,7 +1457,7 @@ async fn write_sharded_frame(
     let mut opens = JoinSet::new();
     for _ in 0..want {
         let s = Arc::clone(session);
-        let h = frame.header.clone();
+        let h = header.clone();
         opens.spawn(async move { s.open_shard_prefix(&h).await });
     }
     let mut streams = Vec::with_capacity(want);
@@ -1269,51 +1485,56 @@ async fn write_sharded_frame(
     }
 
     let opened = streams.len() as u8;
-    let write_bound = if frame.header.is_keyframe() {
+    let write_bound = if header.is_keyframe() {
         KEYFRAME_STREAM_WRITE_BOUND
     } else {
         STREAM_WRITE_BOUND
     };
     let write_result = tokio::time::timeout(write_bound, async {
-        let mut stripe_indices = Vec::with_capacity(streams.len());
         for (i, stream) in streams.iter_mut().enumerate() {
             let shard_header = plan.header(i as u8, opened, payload_len);
             ControlledSession::write_shard_header(stream, &shard_header).await?;
-            stripe_indices.push(shards_on_stripe(plan.total_shards(), opened, i as u8));
         }
-        let max_rounds = stripe_indices.iter().map(Vec::len).max().unwrap_or(0);
-        for round in 0..max_rounds {
-            for (i, stream) in streams.iter_mut().enumerate() {
-                let Some(&shard_idx) = stripe_indices[i].get(round) else {
-                    continue;
-                };
-                let slice_len = if shard_idx + 1 == k {
-                    plan.header(i as u8, opened, payload_len).last_bytes as usize
+        // Preserve the stripe rotation and short final data chunk. Ordinary
+        // frames can share their encoder buffer with QUIC. Avoid pinning a
+        // multi-MiB IDR until the final outstanding stripe is acknowledged.
+        let share = payload.capacity() <= 64 * 1024;
+        let payload = bytes::Bytes::from(payload);
+        for index in 0..plan.total_shards() {
+            let stream = &mut streams[usize::from(stripe_of_shard(index, opened))];
+            let k = usize::from(plan.k);
+            let written = if index < k {
+                let range = index * sb..((index + 1) * sb).min(payload.len());
+                if share {
+                    stream.write_chunk(payload.slice(range)).await
                 } else {
-                    sb
-                };
-                stream
-                    .write_all(&shards[shard_idx][..slice_len])
-                    .await
-                    .map_err(|e| match e {
-                        iroh::endpoint::WriteError::Stopped(code) => SessionError::Stopped(code),
-                        other => SessionError::Write(other.to_string()),
-                    })?;
-            }
+                    stream.write_all(&payload[range]).await
+                }
+            } else {
+                let at = (index - k) * sb;
+                stream.write_all(&parity[at..at + sb]).await
+            };
+            written.map_err(|e| match e {
+                iroh::endpoint::WriteError::Stopped(code) => SessionError::Stopped(code),
+                other => SessionError::Write(other.to_string()),
+            })?;
         }
         Ok::<(), SessionError>(())
     })
     .await;
 
+    // Cache ordinary frames only. A large keyframe must not pin a large
+    // allocation through a long static interval or a return to zero FEC.
+    if parity.capacity() <= 64 * 1024 {
+        *parity_buffer = parity;
+    }
     match write_result {
         Ok(Ok(())) => {
             for mut stream in streams {
                 let _ = stream.finish();
             }
             let parity = plan.parity_bytes();
-            pipeline
-                .last_seq_sent
-                .store(frame.header.seq, Ordering::Relaxed);
+            pipeline.last_seq_sent.store(header.seq, Ordering::Relaxed);
             pipeline.written_frames.fetch_add(1, Ordering::Relaxed);
             pipeline
                 .written_bytes
@@ -1336,7 +1557,7 @@ async fn write_sharded_frame(
             for mut stream in streams {
                 let _ = stream.reset(0u32.into());
             }
-            warn!(error = %err, seq = frame.header.seq, "writing a sharded frame failed");
+            warn!(error = %err, seq = header.seq, "writing a sharded frame failed");
             ShardWrite::Failed(err.to_string())
         }
         Err(_) => {
@@ -1360,7 +1581,11 @@ async fn stats_task(
     let mut ticker = tokio::time::interval(STATS_INTERVAL);
     let mut control = session.subscribe_control();
     let mut control_open = true;
+    let mut layouts = LayoutSweep::new(Instant::now());
     let mut recovery = Recovery::new();
+    let mut delivery = DeliveryWatch::default();
+    let mut deficit = DeliveryDeficit::default();
+    let mut loss = VideoLoss::default();
     let mut closed = false;
     let mut stopping = false;
     while !closed && !stopping {
@@ -1368,19 +1593,55 @@ async fn stats_task(
             _ = ticker.tick() => {}
             msg = control.recv(), if control_open => {
                 match msg {
+                    Ok(ControlMessage::ReceiverReport(rr)) => {
+                        // Progress is reported even by peers without FEC. Keep
+                        // fixed parity probes and explicit bitrate controllers
+                        // independent of the plain-stream pacing fallback.
+                        let auto_fec = cfg.fec.mode == FecMode::Auto && session.peer_features().has(FEATURE_FEC);
+                        if auto_fec || (cfg.adapt == AdaptMode::Off && !matches!(cfg.fec.mode, FecMode::Fixed(_))) {
+                            let now = monotonic_ns();
+                            let newly_late = rr.late > delivery.late;
+                            let (pressure, refresh) = delivery.observe(
+                                now,
+                                rr.received,
+                                rr.decoded,
+                                rr.late,
+                                pipeline.keyframes.load(Ordering::Relaxed),
+                            );
+                            let written = pipeline.written_frames.load(Ordering::Relaxed);
+                            let limited = deficit.observe(written, rr.received);
+                            // Auto starts without parity. A hole can therefore
+                            // leave its first recovery frame queued behind a
+                            // full burst before the FEC ladder has even moved.
+                            // Count recent writes instead of extrapolating a
+                            // frame rate from an incomplete first second.
+                            let slow = (auto_fec && (pressure || refresh || deficit.loss_with_backlog(newly_late)))
+                                || (limited || newly_late || refresh) && outside_flight_window(
+                                    &lock_shared(&pipeline.write_times),
+                                    written.saturating_sub(rr.received),
+                                    now,
+                                    session.rtt(),
+                                );
+                            if slow {
+                                pipeline
+                                    .pressure_until_ns
+                                    .store(now.saturating_add(WINDOW_NS), Ordering::Relaxed);
+                            }
+                            if refresh {
+                                let next = pipeline
+                                    .last_seq_sent
+                                    .load(Ordering::Relaxed)
+                                    .saturating_add(1);
+                                pipeline.force_key_from.fetch_min(next, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     Ok(ControlMessage::StreamReport(sr)) => {
                         pipeline.stream_report_seen.store(true, Ordering::Relaxed);
                         pipeline.stream_completed_bytes.store(sr.completed_bytes, Ordering::Relaxed);
                         pipeline.stream_late_starved.store(sr.late_starved, Ordering::Relaxed);
                         pipeline.stream_parity_bytes.store(sr.parity_bytes, Ordering::Relaxed);
-                        let hold_ps = pipeline.hold_ps.load(Ordering::Relaxed);
-                        if hold_ps != u64::MAX && sr.last_keyframe_seq >= hold_ps.saturating_sub(1) {
-                            pipeline.hold_ps.store(u64::MAX, Ordering::Relaxed);
-                            if pipeline.hold_episode_held.swap(0, Ordering::Relaxed) > 0 {
-                                let last = pipeline.last_seq_sent.load(Ordering::Relaxed);
-                                pipeline.force_key_from.fetch_min(last.saturating_add(1), Ordering::Relaxed);
-                            }
-                        }
+                        lock_shared(&pipeline.hold).confirm(sr.last_keyframe_seq);
                     }
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => control_open = false,
@@ -1398,13 +1659,26 @@ async fn stats_task(
         }
 
         let now_ns = monotonic_ns();
+        layouts.tick(&pipeline.fec_codec, Instant::now());
+        // A new burst can hit QUIC before the receiver has expired a
+        // payload and returned its next report. Slow the *raw* capture
+        // cadence briefly; never shorten an existing playout guard.
+        if cfg.fec.mode == FecMode::Auto
+            && session.peer_features().has(FEATURE_FEC)
+            && loss.observe(
+                session.connection().stats().lost_packets,
+                pipeline.written_frames.load(Ordering::Relaxed),
+            )
+        {
+            pipeline
+                .pressure_until_ns
+                .fetch_max(now_ns.saturating_add(WINDOW_NS / 2), Ordering::Relaxed);
+        }
         let was_active = recovery.is_active();
         let is_active = recovery.step(now_ns, pipeline.keyframe_requests.load(Ordering::Relaxed));
         if !was_active && is_active {
             pipeline.recovery_episodes.fetch_add(1, Ordering::Relaxed);
-            pipeline
-                .hold_used_in_episode
-                .store(false, Ordering::Relaxed);
+            lock_shared(&pipeline.hold).used = false;
             pipeline.recovery_active.store(true, Ordering::Relaxed);
             if cfg.intra_refresh && pipeline.caps_intra_refresh.load(Ordering::Relaxed) {
                 *lock_shared(&pipeline.intra_refresh_request) = Some(Some(INTRA_REFRESH_PERIOD));
@@ -1567,11 +1841,7 @@ async fn adapt_task(
             Err(_) => return,
         };
         let now_ns = monotonic_ns();
-        let source_fps = {
-            let mut times = lock_shared(&pipeline.captured_times);
-            times.retain(|at| now_ns.saturating_sub(*at) <= WINDOW_NS);
-            times.len() as u32
-        };
+        let source_fps = lock_shared(&pipeline.captured_times).count(now_ns);
         pipeline.source_fps.store(source_fps, Ordering::Relaxed);
         let written = pipeline.written_frames.load(Ordering::Relaxed);
         let written_bytes = pipeline.written_bytes.load(Ordering::Relaxed);
@@ -1672,6 +1942,119 @@ async fn adapt_task(
     }
 }
 
+/// Feedback is sampled every 100 ms. Leave at least two report
+/// intervals in flight, or one RTT plus one interval on longer paths.
+fn outside_flight_window(times: &[u64], outstanding: u64, now: u64, rtt: Option<Duration>) -> bool {
+    let allowance = rtt
+        .unwrap_or_default()
+        .max(Duration::from_millis(100))
+        .saturating_add(Duration::from_millis(100));
+    outstanding > writes_in_flight(times, now, allowance)
+}
+
+// The first few reports and changes of pace make a one-second average a
+// poor estimate. Count exactly the recent writes in this path's RTT window.
+fn writes_in_flight(times: &[u64], now: u64, allowance: Duration) -> u64 {
+    times
+        .iter()
+        .rev()
+        .take_while(|&&t| Duration::from_nanos(now.saturating_sub(t)) <= allowance)
+        .count() as u64
+}
+
+/// Ignore connection setup, idle periods, isolated losses and traffic
+/// from a concurrent file transfer when video is not actually flowing.
+#[derive(Default)]
+struct VideoLoss {
+    previous: Option<(u64, u64)>,
+}
+
+impl VideoLoss {
+    fn observe(&mut self, lost_packets: u64, written: u64) -> bool {
+        let Some((lost, frames)) = self.previous.replace((lost_packets, written)) else {
+            return false;
+        };
+        written.saturating_sub(frames) >= 3 && lost_packets.saturating_sub(lost) >= 2
+    }
+}
+
+/// Single-stream senders without a bitrate controller can outpace a
+/// bandwidth cap before the first late payload. Consider only *new* frames
+/// per report. Two consecutive delivery deficits reject startup transit,
+/// one delayed report and permanent debt left by a previous loss.
+#[derive(Default)]
+struct DeliveryDeficit {
+    previous: Option<(u64, u64)>,
+    limited: bool,
+}
+
+impl DeliveryDeficit {
+    // On Auto, a newly expired frame corroborates a sudden delivery drop.
+    // No change to the flight allowance for report jitter or a lone loss.
+    fn loss_with_backlog(&self, newly_late: bool) -> bool {
+        newly_late && self.limited
+    }
+
+    fn observe(&mut self, written: u64, received: u64) -> bool {
+        let Some((sent, arrived)) = self.previous.replace((written, received)) else {
+            return false;
+        };
+        let offered = written.saturating_sub(sent);
+        let delivered = received.saturating_sub(arrived);
+        let falling_behind =
+            offered >= 3 && delivered.saturating_mul(4) < offered.saturating_mul(3);
+        let overloaded = self.limited && falling_behind;
+        self.limited = falling_behind;
+        overloaded
+    }
+}
+
+/// Track *recent* receiver progress, independently of the bitrate ladder.
+/// A burst of expired frames, or a loss while fresh headers arrive with
+/// no new decode, is actionable before the sender's backlog becomes large.
+#[derive(Default)]
+struct DeliveryWatch {
+    received: u64,
+    decoded: u64,
+    late: u64,
+    keyframes: u64,
+    last_progress: u64,
+    refreshed: bool,
+}
+
+impl DeliveryWatch {
+    fn observe(
+        &mut self,
+        now: u64,
+        received: u64,
+        decoded: u64,
+        late: u64,
+        keys: u64,
+    ) -> (bool, bool) {
+        let fresh = received > self.received;
+        let stalled = fresh && decoded == self.decoded;
+        let expired = late.saturating_sub(self.late);
+        let pressure = expired > 1 || (expired > 0 && stalled);
+        if self.received == 0 || decoded != self.decoded || !fresh {
+            self.last_progress = now;
+            self.refreshed = false;
+        }
+        if keys != self.keyframes {
+            self.last_progress = now;
+        }
+        // One independent refresh per continuous stall. A requested or
+        // periodic IDR already in flight gets the same time to arrive.
+        let refresh =
+            stalled && !self.refreshed && now.saturating_sub(self.last_progress) >= 250_000_000;
+        self.refreshed |= refresh;
+        self.received = received;
+        self.decoded = decoded;
+        self.late = late;
+        self.keyframes = keys;
+        (pressure, refresh)
+    }
+}
+
 /// Unit 7 (plan 3B, only when `FecMode::Auto`): steps the FEC ratio controller
 /// from `StreamReport` holes/recoveries and current backlog.
 async fn fec_task(
@@ -1690,6 +2073,8 @@ async fn fec_task(
     let mut last_dropped_unsent = 0u64;
     let mut congested_until_ns = 0u64;
     let mut last_received = 0u64;
+    let mut pressure = PlayoutPressure::default();
+    let mut progress = None;
     loop {
         let message = tokio::select! {
             received = control.recv() => received,
@@ -1698,6 +2083,10 @@ async fn fec_task(
         match message {
             Ok(ControlMessage::ReceiverReport(rr)) => {
                 last_received = rr.received;
+                progress = Some((
+                    rr.last_decoded_seq,
+                    rr.late.saturating_add(rr.dropped_stale),
+                ));
             }
             Ok(ControlMessage::StreamReport(sr)) => {
                 let now_ns = monotonic_ns();
@@ -1728,22 +2117,30 @@ async fn fec_task(
                             let outstanding = pipeline
                                 .written_frames
                                 .load(Ordering::Relaxed)
-                                .saturating_sub(last_received)
-                                as f32;
-                            let rtt_s = session
+                                .saturating_sub(last_received);
+                            let allowance = session
                                 .rtt()
-                                .map_or(0.05, |rtt| rtt.as_secs_f32().max(0.05));
-                            let fps = {
+                                .unwrap_or_default()
+                                .max(Duration::from_millis(50))
+                                .saturating_add(STATS_INTERVAL);
+                            let in_flight_budget = {
                                 let times = lock_shared(&pipeline.write_times);
-                                times
-                                    .iter()
-                                    .filter(|&&at| now_ns.saturating_sub(at) <= WINDOW_NS)
-                                    .count() as f32
+                                writes_in_flight(&times, now_ns, allowance)
                             };
-                            // Account for one RTT plus one 100 ms report interval of
-                            // uncongested in-flight jitter before flagging link backlog.
-                            let in_flight_budget = fps * (rtt_s + 0.10);
-                            (outstanding - in_flight_budget).max(0.0) as u64
+                            if let Some((decoded, losses)) = progress.take()
+                                && session.peer_features().has(FEATURE_FEC)
+                                && pressure.update(
+                                    pipeline.last_seq_sent.load(Ordering::Relaxed),
+                                    decoded,
+                                    losses,
+                                    in_flight_budget + 2,
+                                )
+                            {
+                                pipeline
+                                    .pressure_until_ns
+                                    .store(now_ns.saturating_add(WINDOW_NS), Ordering::Relaxed);
+                            }
+                            outstanding.saturating_sub(in_flight_budget)
                         }
                     }
                 };
@@ -1774,6 +2171,197 @@ async fn fec_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_history_stays_bounded_for_a_silent_peer_and_resumes_at_current_fps() {
+        let mut window = CaptureWindow::default();
+        // Thirty minutes at 120 Hz without a single report.
+        let frames = 30 * 60 * 120;
+        for i in 0..frames {
+            window.record(i * WINDOW_NS / 120);
+        }
+        assert_eq!(window.0.len(), 121);
+        assert!(window.0.capacity() <= 256);
+        eprintln!(
+            "capture history: {frames} samples, retained {}, capacity {}, {} bytes",
+            window.0.len(),
+            window.0.capacity(),
+            window.0.capacity() * size_of::<u64>()
+        );
+        let next = 1802 * WINDOW_NS;
+        assert_eq!(window.count(next), 0);
+        for i in 0..60 {
+            window.record(next + i * WINDOW_NS / 60);
+        }
+        assert_eq!(window.count(next + WINDOW_NS), 60);
+        assert_eq!(window.count(next + WINDOW_NS + 1), 59);
+        for _ in 0..(2 * CaptureWindow::MAX) {
+            window.record(next + WINDOW_NS + 2);
+        }
+        assert_eq!(window.0.len(), CaptureWindow::MAX);
+    }
+
+    #[test]
+    fn recovery_ack_races_and_expiration_preserve_references() {
+        let gate: Arc<Mutex<RecoveryHold>> = Arc::default();
+        lock_shared(&gate).confirm(100);
+        let mut key = RecoveryWrite::reserve(&gate, 17).unwrap();
+        assert!(!lock_shared(&gate).wait_before_encode(false).is_zero());
+        lock_shared(&gate).confirm(17);
+        key.sent = true;
+        drop(key);
+        assert!(RecoveryWrite::reserve(&gate, 18).is_none());
+        let mut hold = lock_shared(&gate);
+        assert!(hold.wait_before_encode(false).is_zero());
+        assert!(!hold.needs_refresh);
+        hold.pending = Some((18, 9 + HOLD_BOUND_NS));
+        hold.confirm(16);
+        assert_eq!(hold.remaining(8 + HOLD_BOUND_NS), Duration::from_nanos(1));
+        assert!(hold.remaining(9 + HOLD_BOUND_NS).is_zero());
+        assert!(hold.needs_refresh);
+    }
+
+    #[test]
+    fn slow_or_cancelled_recovery_write_cannot_orphan_the_last_update() {
+        let gate: Arc<Mutex<RecoveryHold>> = Arc::default();
+        let key = RecoveryWrite::reserve(&gate, 0).unwrap();
+        lock_shared(&gate).confirm(0);
+        assert!(!lock_shared(&gate).wait_before_encode(true).is_zero());
+        drop(key);
+        {
+            let mut hold = lock_shared(&gate);
+            assert!(hold.wait_before_encode(false).is_zero());
+            assert!(hold.needs_refresh);
+        }
+        let mut key = RecoveryWrite::reserve(&gate, 1).unwrap();
+        lock_shared(&gate).confirm(90);
+        key.sent = true;
+        drop(key);
+        let mut hold = lock_shared(&gate);
+        assert!(!hold.wait_before_encode(false).is_zero());
+        hold.confirm(1);
+        assert!(hold.wait_before_encode(false).is_zero());
+        assert!(!hold.needs_refresh);
+    }
+
+    #[test]
+    fn automatic_parity_charges_actual_bytes_and_limits_keyframe_debt() {
+        let mut budget = ParityBudget::default();
+        let plan = FramePlan::for_payload(4096, 1, 8).unwrap();
+        for ratio in [1, 2, 4, 8] {
+            let protected = (0..32)
+                .filter(|_| budget.allows(plan, 4096, ratio, false))
+                .count();
+            assert_eq!(
+                protected as u64 * plan.parity_bytes(),
+                4096 * u64::from(ratio)
+            );
+        }
+        assert!(budget.allows(plan, 4096, 1, true));
+        for _ in 0..6 {
+            assert!(!budget.allows(plan, 4096, 1, true));
+        }
+        assert!(budget.allows(plan, 4096, 1, true));
+        assert!(!budget.allows(plan, 4096, 2, false));
+        let aligned = FramePlan::for_payload(65536, 2, 8).unwrap();
+        assert!(budget.allows(aligned, 65536, 2, false));
+    }
+
+    #[test]
+    fn playout_guard_needs_consecutive_pressure_and_ignores_draining_queues() {
+        let mut guard = PlayoutPressure::default();
+        assert!(!guard.update(6, 4, 1, 9));
+        assert!(!guard.update(18, 7, 2, 9));
+        assert!(!guard.update(24, 14, 2, 9));
+        assert!(guard.update(30, 15, 2, 9));
+        assert!(guard.update(36, 21, 3, 9));
+        assert!(!guard.update(39, 37, 4, 9));
+        assert!(!guard.update(60, 38, 5, 9));
+        assert!(!guard.update(91, 95, 6, 9));
+    }
+
+    #[test]
+    fn recent_writes_follow_a_change_of_pace_and_include_boundary_writes() {
+        let ms = 1_000_000;
+        let sent = [1, 2, 3, 4, 850, 900, 950, 1000].map(|at| at * ms);
+        let rtt_plus_report = Duration::from_millis(150);
+        assert_eq!(writes_in_flight(&sent, 1000 * ms, rtt_plus_report), 4);
+        assert_eq!(writes_in_flight(&sent, 1000 * ms + 1, rtt_plus_report), 3);
+        assert_eq!(writes_in_flight(&sent, 1200 * ms, rtt_plus_report), 0);
+        assert_eq!(writes_in_flight(&sent[..4], 10 * ms, rtt_plus_report), 4);
+    }
+
+    #[test]
+    fn a_delayed_report_during_a_file_transfer_is_not_video_congestion() {
+        let ms = 1_000_000;
+        let sent = (0..20).map(|i| i * 16 * ms).collect::<Vec<_>>();
+        let now = 19 * 16 * ms;
+        assert!(!outside_flight_window(&sent, 10, now, None));
+        assert!(outside_flight_window(&sent, 14, now, None));
+        assert!(!outside_flight_window(
+            &sent,
+            14,
+            now,
+            Some(Duration::from_millis(150))
+        ));
+    }
+
+    #[test]
+    fn only_a_fresh_transport_burst_during_video_triggers_early_pacing() {
+        let mut loss = VideoLoss::default();
+        assert!(!loss.observe(20, 9));
+        assert!(!loss.observe(30, 9));
+        assert!(!loss.observe(31, 15));
+        assert!(loss.observe(33, 21));
+        assert!(!loss.observe(33, 27));
+        assert!(!loss.observe(0, 33));
+        assert!(!loss.observe(4, 34));
+    }
+
+    #[test]
+    fn auto_can_react_to_a_correlated_loss_before_the_second_deficit() {
+        let mut q = DeliveryDeficit::default();
+        assert!(!q.observe(0, 0));
+        assert!(!q.loss_with_backlog(true));
+        assert!(!q.observe(5, 2));
+        assert!(!q.loss_with_backlog(false));
+        assert!(q.loss_with_backlog(true));
+        assert!(q.observe(9, 3));
+        assert!(!q.observe(13, 6));
+        assert!(!q.loss_with_backlog(true));
+    }
+
+    #[test]
+    fn plain_delivery_requires_a_sustained_deficit_and_clears_on_drain() {
+        let mut q = DeliveryDeficit::default();
+        assert!(!q.observe(6, 2));
+        assert!(!q.observe(12, 5));
+        assert!(!q.observe(18, 13));
+        assert!(!q.observe(24, 16));
+        assert!(q.observe(30, 19));
+        assert!(!q.observe(32, 23));
+        assert!(!q.observe(38, 29));
+        assert!(!q.observe(44, 35));
+    }
+
+    #[test]
+    fn delivery_watch_distinguishes_loss_stall_and_idle() {
+        let mut watch = DeliveryWatch::default();
+        let ms = 1_000_000;
+        assert_eq!(watch.observe(0, 6, 5, 0, 1), (false, false));
+        assert_eq!(watch.observe(100 * ms, 12, 11, 0, 1), (false, false));
+        // New headers with a late frame but a stalled decoder: pace now.
+        assert_eq!(watch.observe(200 * ms, 16, 11, 1, 1), (true, false));
+        // Another request just produced a keyframe. Give it time to arrive.
+        assert_eq!(watch.observe(350 * ms, 18, 11, 1, 2), (false, false));
+        assert_eq!(watch.observe(599 * ms, 20, 11, 1, 2), (false, false));
+        assert_eq!(watch.observe(600 * ms, 21, 11, 1, 2), (false, true));
+        assert_eq!(watch.observe(950 * ms, 24, 11, 1, 3), (false, false));
+        assert_eq!(watch.observe(1500 * ms, 28, 11, 1, 3), (false, false));
+        assert_eq!(watch.observe(1600 * ms, 30, 13, 3, 3), (true, false));
+        assert_eq!(watch.observe(2000 * ms, 30, 13, 3, 3), (false, false));
+        assert_eq!(watch.observe(2100 * ms, 31, 14, 3, 3), (false, false));
+    }
 
     #[test]
     fn effective_fps_cap_enforces_max_fps_ceiling() {

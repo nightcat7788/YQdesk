@@ -1,14 +1,15 @@
 //! Shared application state snapshots and JSON payloads matching the frozen
 //! Phase 1 C-ABI contract (`.agents/specs/20261224-flutter-multiplatform-phase1.md`).
 
+use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use yq_core::discovery;
-use yq_core::protocol::DisplayEntry;
+use yq_core::protocol::{DisplayEntry, FileEntry};
 use yq_core::settings::CodeRefresh;
 use yq_core::transport::controller::ConnectError;
 
@@ -20,6 +21,7 @@ pub(crate) const LOCAL_EXIT_PRIVACY_REASON: &str = "被控端按 Ctrl+Alt+P 退�
 #[serde(rename_all = "camelCase")]
 pub struct AppStateSnapshot {
     pub device_name: String,
+    pub local_lan_ip: String,
     pub device_id: String,
     pub device_code: String,
     pub device_health: String,
@@ -68,6 +70,8 @@ pub struct AppStateSnapshot {
     pub active_keymap_id: String,
     pub shortcut_macros: Vec<ShortcutMacroSnapshot>,
     pub doctor: NetworkDoctorSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) connection_trace: Option<crate::connection_trace::ConnectionTrace>,
     pub ai_skill: AiSkillSnapshot,
     pub gnb: GnbSnapshot,
 }
@@ -653,7 +657,10 @@ pub struct TerminalSnapshot {
     pub phase: String,
     pub term_id: u32,
     pub shell: String,
-    pub output: String,
+    // A HUD tick or directory refresh can fork the snapshot while a reader
+    // serializes it. Copy the scrollback only when its text actually changes.
+    #[serde(serialize_with = "str::serialize")]
+    pub output: Arc<String>,
     pub output_seq: u64,
     pub exit_code: i32,
     pub error: String,
@@ -665,7 +672,7 @@ impl Default for TerminalSnapshot {
             phase: "closed".to_owned(),
             term_id: 0,
             shell: String::new(),
-            output: String::new(),
+            output: Arc::default(),
             output_seq: 0,
             exit_code: 0,
             error: String::new(),
@@ -680,26 +687,74 @@ pub struct FileTransferSnapshot {
     pub local_path: String,
     pub local_can_back: bool,
     pub local_error: String,
-    pub local_entries: Vec<FileEntrySnapshot>,
+    pub local_entries: DirectoryEntries,
     pub remote_path: String,
     pub remote_can_back: bool,
     pub remote_error: String,
     pub remote_loading: bool,
-    pub remote_entries: Vec<FileEntrySnapshot>,
+    pub remote_entries: DirectoryEntries,
     pub transfers: Vec<TransferItemSnapshot>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileEntrySnapshot {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub modified_ms: u64,
+/// An immutable listing can outlive many transfers and HUD updates. Keep
+/// each file name and the common path prefix once, even across revisions.
+#[derive(Clone, Debug, Default)]
+pub struct DirectoryEntries {
+    prefix: Arc<str>,
+    rows: Arc<[FileEntry]>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+impl DirectoryEntries {
+    pub fn new(base: &str, entries: Vec<FileEntry>) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        Self {
+            prefix: crate::file_host::join_peer_path(base, "").into(),
+            rows: entries.into(),
+        }
+    }
+}
+
+impl Deref for DirectoryEntries {
+    type Target = [FileEntry];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl Serialize for DirectoryEntries {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // serde_json streams the two parts into the escaped JSON string
+        // without allocating a concatenated path for each entry.
+        struct PathParts<'a>(&'a str, &'a str);
+        impl Serialize for PathParts<'_> {
+            fn serialize<T: serde::Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+                serializer.collect_str(&format_args!("{}{}", self.0, self.1))
+            }
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Row<'a> {
+            name: &'a str,
+            path: PathParts<'a>,
+            is_dir: bool,
+            size: u64,
+            modified_ms: u64,
+        }
+        serializer.collect_seq(self.rows.iter().map(|entry| Row {
+            name: &entry.name,
+            path: PathParts(&self.prefix, &entry.name),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified_ms: entry.modified_ms,
+        }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferItemSnapshot {
     pub id: String,
@@ -827,6 +882,7 @@ impl Default for AppStateSnapshot {
         );
         Self {
             device_name: host,
+            local_lan_ip: String::new(),
             device_id: String::new(),
             device_code: String::new(),
             device_health: crate::service_ipc::collect_local_health(),
@@ -870,8 +926,114 @@ impl Default for AppStateSnapshot {
             active_keymap_id: String::new(),
             shortcut_macros: Vec::new(),
             doctor: NetworkDoctorSnapshot::default(),
+            connection_trace: None,
             ai_skill: AiSkillSnapshot::default(),
             gnb: GnbSnapshot::default(),
+        }
+    }
+}
+
+// Only fields written by the 5 Hz statistics tick are included here. A
+// device list, file directory, permission or phase change forces a full read.
+#[derive(Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct HudPatch<'a> {
+    signal: Cow<'a, str>,
+    session_time: Cow<'a, str>,
+    hud_telemetry: Cow<'a, str>,
+    hud_relay: bool,
+    hud_path_kind: Cow<'a, str>,
+    hud_gnb_upgrade_ready: bool,
+    hud_peer_gnb_ip: Cow<'a, str>,
+    hud_local_gnb_ip: Cow<'a, str>,
+    width: u32,
+    height: u32,
+    frame_seq: u64,
+    rtt_ms: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    notice: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+struct HudUpdate<'a> {
+    hud: HudPatch<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfers: Option<&'a [TransferItemSnapshot]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal: Option<TerminalPatch<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiFormat {
+    Hud,
+    Transfers,
+    Terminal,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalPatch<'a> {
+    term_id: u32,
+    base_seq: u64,
+    output_seq: u64,
+    drop_utf16: usize,
+    append: &'a str,
+}
+
+// Only count bytes added since the last v3 read. The text itself lives once
+// in the scrollback. An old reader or a completely overwritten tail resyncs.
+#[derive(Default, Clone, Copy)]
+struct TerminalCursor {
+    base_revision: u64,
+    base_seq: u64,
+    last_append: u64,
+    added_bytes: usize,
+    drop_utf16: usize,
+}
+
+impl TerminalCursor {
+    fn patch(self, last: u64, term: &TerminalSnapshot) -> Option<TerminalPatch<'_>> {
+        if last != self.base_revision || term.output_seq <= self.base_seq {
+            return None;
+        }
+        let start = term.output.len().checked_sub(self.added_bytes)?;
+        Some(TerminalPatch {
+            term_id: term.term_id,
+            base_seq: self.base_seq,
+            output_seq: term.output_seq,
+            drop_utf16: self.drop_utf16,
+            append: term.output.get(start..)?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct PublishedState {
+    // Readers can serialize after unlocking. A writer copies only when a
+    // reader still holds this particular generation.
+    snapshot: Arc<AppStateSnapshot>,
+    terminal: TerminalCursor,
+}
+
+impl<'a> HudPatch<'a> {
+    fn capture<'s>(s: &'s SessionSnapshot, text: impl Fn(&'s str) -> Cow<'a, str>) -> Self {
+        Self {
+            signal: text(&s.signal),
+            session_time: text(&s.session_time),
+            hud_telemetry: text(&s.hud_telemetry),
+            hud_relay: s.hud_relay,
+            hud_path_kind: text(&s.hud_path_kind),
+            hud_gnb_upgrade_ready: s.hud_gnb_upgrade_ready,
+            hud_peer_gnb_ip: text(&s.hud_peer_gnb_ip),
+            hud_local_gnb_ip: text(&s.hud_local_gnb_ip),
+            width: s.width,
+            height: s.height,
+            frame_seq: s.frame_seq,
+            rtt_ms: s.rtt_ms,
+            fps: s.fps,
+            bitrate_kbps: s.bitrate_kbps,
+            notice: text(&s.notice),
         }
     }
 }
@@ -880,15 +1042,19 @@ impl Default for AppStateSnapshot {
 /// counter so [`AppState::snapshot_since`] can short-circuit unchanged polls
 /// with zero clone or JSON allocation.
 pub struct AppState {
-    inner: Mutex<AppStateSnapshot>,
+    inner: Mutex<PublishedState>,
     revision: AtomicU64,
+    last_full_revision: AtomicU64,
+    last_transfers_revision: AtomicU64,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(AppStateSnapshot::default()),
+            inner: Mutex::new(PublishedState::default()),
             revision: AtomicU64::new(1),
+            last_full_revision: AtomicU64::new(1),
+            last_transfers_revision: AtomicU64::new(0),
         }
     }
 }
@@ -897,8 +1063,9 @@ impl Default for AppState {
 /// revision untouched, whereas any [`DerefMut`] mutation bumps `revision`
 /// strictly before the underlying mutex unlocks.
 pub struct AppStateGuard<'a> {
-    guard: MutexGuard<'a, AppStateSnapshot>,
+    guard: MutexGuard<'a, PublishedState>,
     revision: &'a AtomicU64,
+    last_full_revision: &'a AtomicU64,
     mutated: bool,
 }
 
@@ -906,21 +1073,22 @@ impl Deref for AppStateGuard<'_> {
     type Target = AppStateSnapshot;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        &self.guard.snapshot
     }
 }
 
 impl DerefMut for AppStateGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.mutated = true;
-        &mut self.guard
+        Arc::make_mut(&mut self.guard.snapshot)
     }
 }
 
 impl Drop for AppStateGuard<'_> {
     fn drop(&mut self) {
         if self.mutated {
-            self.revision.fetch_add(1, Ordering::AcqRel);
+            let next = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            self.last_full_revision.store(next, Ordering::Release);
         }
     }
 }
@@ -930,6 +1098,7 @@ impl AppState {
         AppStateGuard {
             guard: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
             revision: &self.revision,
+            last_full_revision: &self.last_full_revision,
             mutated: false,
         }
     }
@@ -939,26 +1108,118 @@ impl AppState {
     }
 
     pub fn snapshot(&self) -> AppStateSnapshot {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.clone()
+        self.lock().clone()
     }
 
     /// Returns `(current_revision, None)` when `last_revision != 0` matches the
     /// current revision, avoiding cloning or serializing unchanged state.
-    pub fn snapshot_since(&self, last_revision: u64) -> (u64, Option<AppStateSnapshot>) {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let cur = self.revision.load(Ordering::Acquire);
-        if last_revision != 0 && cur == last_revision {
-            (cur, None)
-        } else {
-            (cur, Some(guard.clone()))
+    pub fn snapshot_since(&self, last_revision: u64) -> (u64, Option<Arc<AppStateSnapshot>>) {
+        if last_revision != 0 && self.revision() == last_revision {
+            return (last_revision, None);
         }
+        let guard = self.lock();
+        (self.revision(), Some(Arc::clone(&guard.guard.snapshot)))
     }
 
     pub fn update(&self, f: impl FnOnce(&mut AppStateSnapshot)) {
+        f(&mut self.lock());
+    }
+
+    /// Only for statistics fields covered by HudPatch. Non-HUD writes must
+    /// use update() or the mutable guard so a delayed poll cannot miss them.
+    pub(crate) fn update_hud(&self, f: impl FnOnce(&mut AppStateSnapshot)) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        f(&mut guard);
-        self.revision.fetch_add(1, Ordering::AcqRel);
+        // Compare exactly the fields we publish. Even a legacy client can
+        // skip the full state when a statistics tick repeated its last sample.
+        let before = HudPatch::capture(&guard.snapshot.session, |s| Cow::Owned(s.to_owned()));
+        f(Arc::make_mut(&mut guard.snapshot));
+        if before != HudPatch::capture(&guard.snapshot.session, Cow::Borrowed) {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn append_terminal(&self, id: u32, text: &str) {
+        use crate::terminal_host::{TERMINAL_BUFFER_MAX_BYTES, append_terminal_output};
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let term = &guard.snapshot.session.terminal;
+        if id == 0 || id != term.term_id || !matches!(term.phase.as_str(), "open" | "opening") {
+            return;
+        }
+        let term = &mut Arc::make_mut(&mut guard.snapshot).session.terminal;
+        let removed = append_terminal_output(
+            Arc::make_mut(&mut term.output),
+            text,
+            TERMINAL_BUFFER_MAX_BYTES,
+        );
+        term.output_seq = term.output_seq.wrapping_add(1);
+        let cursor = &mut guard.terminal;
+        cursor.added_bytes = cursor.added_bytes.saturating_add(text.len());
+        cursor.drop_utf16 = cursor.drop_utf16.saturating_add(removed);
+        cursor.last_append = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    }
+
+    /// A periodic reconciliation with the same rows must not invalidate the UI.
+    pub(crate) fn publish_transfers(&self, rows: Vec<TransferItemSnapshot>) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.snapshot.session.file_transfer.transfers == rows {
+            return;
+        }
+        Arc::make_mut(&mut guard.snapshot)
+            .session
+            .file_transfer
+            .transfers = rows;
+        let next = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.last_transfers_revision.store(next, Ordering::Release);
+    }
+
+    pub(crate) fn ui_json_since(&self, last: u64) -> (u64, Option<String>) {
+        self.poll_ui(last, UiFormat::Hud)
+    }
+
+    pub(crate) fn poll_ui(&self, last: u64, format: UiFormat) -> (u64, Option<String>) {
+        if last != 0 && last == self.revision() {
+            return (last, None);
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.revision();
+        let transfers_changed = last < self.last_transfers_revision.load(Ordering::Acquire);
+        let cursor = guard.terminal;
+        if format == UiFormat::Terminal {
+            guard.terminal = TerminalCursor {
+                base_revision: current,
+                base_seq: guard.snapshot.session.terminal.output_seq,
+                last_append: cursor.last_append,
+                ..TerminalCursor::default()
+            };
+        }
+        let can_patch = last != 0
+            && last < current
+            && last >= self.last_full_revision.load(Ordering::Acquire)
+            && (!transfers_changed || format != UiFormat::Hud);
+        let snapshot = Arc::clone(&guard.snapshot);
+        drop(guard);
+        let terminal_changed = last < cursor.last_append;
+        let terminal = if terminal_changed && format == UiFormat::Terminal {
+            cursor.patch(last, &snapshot.session.terminal)
+        } else {
+            None
+        };
+        if can_patch && (!terminal_changed || terminal.is_some()) {
+            let update = HudUpdate {
+                hud: HudPatch::capture(&snapshot.session, Cow::Borrowed),
+                // A full row list (including []) lets a slow poll skip revisions.
+                transfers: transfers_changed
+                    .then_some(snapshot.session.file_transfer.transfers.as_slice()),
+                terminal,
+            };
+            if let Ok(json) = serde_json::to_string(&update) {
+                return (current, Some(json));
+            }
+        }
+        (
+            current,
+            Some(serde_json::to_string(snapshot.as_ref()).unwrap_or_else(|_| "{}".into())),
+        )
     }
 }
 
@@ -1116,7 +1377,7 @@ fn non_empty_trimmed(raw: impl AsRef<str>) -> Option<String> {
 
 fn default_platform_device_name(platform: &str) -> &'static str {
     match platform {
-        "macos" => "Mac",
+        "macos" | "macos-desktop" => "Mac",
         "windows" => "Windows-PC",
         "linux" => "Linux-PC",
         "android" => "Android",
@@ -1168,11 +1429,14 @@ pub fn local_host_name() -> String {
     default_platform_device_name(current_platform()).to_owned()
 }
 
+/// Discovery and directory registration share a 16-byte platform field.
+/// Distinguish desktop-capable builds from the earlier files/PTY-only Mac.
+/// Authorization is negotiated separately for each connection.
 pub fn current_platform() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows"
     } else if cfg!(target_os = "macos") {
-        "macos"
+        "macos-desktop"
     } else if cfg!(target_os = "linux") {
         "linux"
     } else if cfg!(target_os = "android") {
@@ -1255,6 +1519,13 @@ pub fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
 pub fn friendly_connect_error(err: &ConnectError) -> String {
     match err {
         ConnectError::Expired => "连接票据已过期，请重新获取".to_owned(),
+        ConnectError::Rejected(
+            yq_core::protocol::RejectReason::Unauthorized
+            | yq_core::protocol::RejectReason::BadToken,
+        ) => "授权未通过，请核对凭据并确认对方允许连接".to_owned(),
+        ConnectError::Rejected(yq_core::protocol::RejectReason::NoCommonCodec) => {
+            "双方没有兼容的视频编解码器，请检查客户端和显卡驱动".to_owned()
+        }
         ConnectError::Busy => "对方当前正忙或未开启允许远程协助".to_owned(),
         ConnectError::PasswordRequired => "对方需要验证码或访问密码，请填写后再试".to_owned(),
         ConnectError::AuthorizeTimeout => "对方长时间未响应授权请求".to_owned(),
@@ -1262,6 +1533,11 @@ pub fn friendly_connect_error(err: &ConnectError) -> String {
             "对方设备公钥已变更且未被信任，已中止连接".to_owned()
         }
         ConnectError::Timeout => "连接超时，请检查网络或服务器状态".to_owned(),
+        ConnectError::Transport(reason)
+            if reason.starts_with("未发现同一局域网") || reason.starts_with("局域网直连失败") =>
+        {
+            reason.clone()
+        }
         other => format!("连接失败：{other}"),
     }
 }
@@ -1292,6 +1568,373 @@ pub fn map_displays(entries: &[DisplayEntry], active_id: u8) -> Vec<DisplaySnaps
 #[cfg(test)]
 mod revision_tests {
     use super::*;
+    use crate::terminal_host::{ControllerTerminalState, TERMINAL_BUFFER_MAX_BYTES};
+
+    fn sample_entries(n: usize) -> Vec<FileEntry> {
+        (0..n)
+            .map(|i| FileEntry {
+                name: format!("item-{i}.bin"),
+                is_dir: false,
+                size: 4096,
+                modified_ms: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repeated_hud_samples_do_not_wake_legacy_or_patch_readers() {
+        let state = AppState::default();
+        let sample = |s: &mut AppStateSnapshot| {
+            s.session.fps = 60;
+            s.session.hud_telemetry = "60 fps".into();
+            s.session.rtt_ms = 9;
+        };
+        state.update_hud(sample);
+        let last = state.revision();
+        for _ in 0..100 {
+            state.update_hud(sample);
+        }
+        assert_eq!(last, state.revision());
+        assert!(state.snapshot_since(last).1.is_none());
+        assert!(state.poll_ui(last, UiFormat::Terminal).1.is_none());
+        state.update_hud(|s| s.session.notice = "changed".into());
+        assert!(state.ui_json_since(last).1.unwrap().contains("changed"));
+    }
+
+    #[test]
+    fn snapshot_readers_share_storage_and_preserve_a_consistent_revision() {
+        let state = AppState::default();
+        state.update(|s| s.session.terminal.output = "x".repeat(TERMINAL_BUFFER_MAX_BYTES).into());
+        let (first, snapshot) = state.snapshot_since(0);
+        let snapshot = snapshot.unwrap();
+        let second = state.snapshot_since(0).1.unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &second));
+        assert_eq!(
+            snapshot.session.terminal.output.as_ptr(),
+            state.lock().session.terminal.output.as_ptr()
+        );
+        state.update_hud(|s| s.session.rtt_ms = 7);
+        let next = state.snapshot_since(first).1.unwrap();
+        assert_eq!(snapshot.session.rtt_ms, 0);
+        assert_eq!(next.session.rtt_ms, 7);
+        assert!(!Arc::ptr_eq(&snapshot, &next));
+        assert!(Arc::ptr_eq(
+            &snapshot.session.terminal.output,
+            &next.session.terminal.output
+        ));
+    }
+
+    #[test]
+    fn directory_snapshot_preserves_exact_json_without_retaining_full_paths() {
+        use yq_core::protocol::FILE_LIST_MAX_ENTRIES;
+
+        // Model the previous allocation and wire format independently.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyRow {
+            name: String,
+            path: String,
+            is_dir: bool,
+            size: u64,
+            modified_ms: u64,
+        }
+
+        let long = format!("C:{}", r"\projects\2026".repeat(12));
+        for base in ["", " / ", "/home/用户", r"C:\", r"\\server\share", &long] {
+            let mut rows = sample_entries(FILE_LIST_MAX_ENTRIES);
+            rows[0].is_dir = true;
+            rows[0].name = "引号\"与换行\n🚀".into();
+            rows[0].modified_ms = 1_234_567;
+            let previous: Vec<_> = rows
+                .iter()
+                .map(|r| LegacyRow {
+                    name: r.name.clone(),
+                    path: crate::file_host::join_peer_path(base, &r.name),
+                    is_dir: r.is_dir,
+                    size: r.size,
+                    modified_ms: r.modified_ms,
+                })
+                .collect();
+            let listing = DirectoryEntries::new(base, rows);
+            assert_eq!(
+                serde_json::to_string(&listing).unwrap(),
+                serde_json::to_string(&previous).unwrap()
+            );
+            if base == long {
+                // Count row storage and text payloads. Exclude allocator
+                // slack, container handles, Arc headers and the JSON buffer.
+                let before = std::mem::size_of_val(previous.as_slice())
+                    + previous
+                        .iter()
+                        .map(|r| r.name.len() + r.path.len())
+                        .sum::<usize>();
+                let after = std::mem::size_of_val(&*listing)
+                    + listing.prefix.len()
+                    + listing.iter().map(|r| r.name.len()).sum::<usize>();
+                println!(
+                    "directory rows {}, prefix {} bytes, row and text bytes {before} -> {after}",
+                    listing.len(),
+                    listing.prefix.len()
+                );
+                assert!(after < before / 2);
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&DirectoryEntries::default()).unwrap(),
+            "[]"
+        );
+    }
+
+    #[test]
+    fn hud_revisions_share_large_buffers_until_the_content_changes_then_release_them() {
+        let state = Arc::new(AppState::default());
+        let mut terminal = ControllerTerminalState::new(state.clone());
+        let id = terminal.begin_open();
+        terminal.on_opened(id, "test".into());
+        terminal.on_data(id, &vec![b'x'; TERMINAL_BUFFER_MAX_BYTES]);
+        state.update(|s| {
+            s.session.file_transfer.remote_entries =
+                DirectoryEntries::new("/home/rem", sample_entries(224));
+        });
+        let initial = state.snapshot_since(0).1.unwrap();
+        let rows = Arc::downgrade(&initial.session.file_transfer.remote_entries.rows);
+        let text = Arc::downgrade(&initial.session.terminal.output);
+        for tick in 1..=1000 {
+            // Keep the preceding reader alive so each tick forks the outer state.
+            let reader = state.snapshot_since(0).1.unwrap();
+            state.update_hud(|s| s.session.frame_seq = tick);
+            let current = state.lock();
+            assert_ne!(reader.session.frame_seq, current.session.frame_seq);
+            assert!(Arc::ptr_eq(
+                &initial.session.file_transfer.remote_entries.rows,
+                &current.session.file_transfer.remote_entries.rows
+            ));
+            assert!(Arc::ptr_eq(
+                &initial.session.terminal.output,
+                &current.session.terminal.output
+            ));
+        }
+        terminal.on_data(id, b"y");
+        assert!(state.lock().session.terminal.output.ends_with('y'));
+        assert!(initial.session.terminal.output.ends_with('x'));
+        state.update(|s| s.session.file_transfer.remote_entries = DirectoryEntries::default());
+        assert_eq!(initial.session.file_transfer.remote_entries.len(), 224);
+        drop(initial);
+        assert!(rows.upgrade().is_none());
+        assert!(text.upgrade().is_none());
+    }
+
+    #[test]
+    fn terminal_delta_coalesces_utf8_chunks_and_falls_back_for_older_clients() {
+        let state = Arc::new(AppState::default());
+        let mut terminal = ControllerTerminalState::new(state.clone());
+        let id = terminal.begin_open();
+        terminal.on_opened(id, "test".into());
+        let prefix = "🚀汉";
+        let original = format!(
+            "{prefix}{}",
+            "x".repeat(TERMINAL_BUFFER_MAX_BYTES - prefix.len())
+        );
+        terminal.on_data(id, original.as_bytes());
+        state.update(|s| {
+            s.session.file_transfer.remote_entries =
+                DirectoryEntries::new("D:/files", sample_entries(500));
+        });
+        let base = state.poll_ui(0, UiFormat::Terminal).0;
+        let seq = state.lock().session.terminal.output_seq;
+        terminal.on_data(id, b"a");
+        state.update_hud(|s| s.session.rtt_ms = 9);
+        terminal.on_data(id, "é".as_bytes());
+        terminal.on_data(id, "中".as_bytes());
+        let full = state.poll_ui(base, UiFormat::Transfers).1.unwrap();
+        assert_eq!(full, state.ui_json_since(base).1.unwrap());
+        let (next, delta) = state.poll_ui(base, UiFormat::Terminal);
+        let delta = delta.unwrap();
+        println!(
+            "terminal update full bytes {}, patch bytes {}",
+            full.len(),
+            delta.len()
+        );
+        assert!(full.len() > TERMINAL_BUFFER_MAX_BYTES && delta.len() < 512);
+        let json: serde_json::Value = serde_json::from_str(&delta).unwrap();
+        assert_eq!(json["hud"]["rttMs"], 9);
+        assert_eq!(
+            json["terminal"],
+            serde_json::json!({
+                "termId": id, "baseSeq": seq, "outputSeq": seq + 3,
+                "dropUtf16": 3, "append": "aé中"
+            })
+        );
+        let full_value: serde_json::Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(
+            full_value["session"]["terminal"]["output"],
+            format!("{}aé中", &original[prefix.len()..])
+        );
+        assert!(state.poll_ui(next, UiFormat::Terminal).1.is_none());
+        // Another v3 reader missed the last patch. Never apply the tail twice.
+        assert_eq!(state.poll_ui(base, UiFormat::Terminal).1.unwrap(), full);
+        state.update_hud(|s| s.session.rtt_ms = 10);
+        let hud = state.poll_ui(next, UiFormat::Terminal).1.unwrap();
+        assert!(!hud.contains("terminal") && hud.contains("rttMs"));
+    }
+
+    #[test]
+    fn terminal_delta_resyncs_after_clear_permission_changes_and_overwrite() {
+        let state = Arc::new(AppState::default());
+        let mut terminal = ControllerTerminalState::new(state.clone());
+        let id = terminal.begin_open();
+        let mut last = state.poll_ui(0, UiFormat::Terminal).0;
+        let mut expect_full = |expected: &str| {
+            let (next, data) = state.poll_ui(last, UiFormat::Terminal);
+            let json: serde_json::Value = serde_json::from_str(&data.unwrap()).unwrap();
+            assert_eq!(json["session"]["terminal"]["output"], expected);
+            assert_eq!(json["allowRemote"], false);
+            last = next;
+        };
+        terminal.on_data(id, b"before");
+        terminal.clear();
+        terminal.on_data(id, b"after");
+        expect_full("after");
+        state.lock().allow_remote = false;
+        terminal.on_data(id, b"!");
+        expect_full("after!");
+        let huge = "x".repeat(TERMINAL_BUFFER_MAX_BYTES);
+        terminal.on_data(id, huge.as_bytes());
+        terminal.on_data(id, b"y");
+        expect_full(&format!("{}y", &huge[1..]));
+    }
+
+    #[test]
+    fn transfer_patches_skip_idle_ticks_and_preserve_intervening_changes() {
+        let state = AppState::default();
+        state.update(|s| {
+            s.session.terminal.output = "x".repeat(128 * 1024).into();
+            s.session.file_transfer.remote_entries =
+                DirectoryEntries::new("D:/files", sample_entries(500));
+        });
+        let base = state.revision();
+        state.publish_transfers(vec![]);
+        assert_eq!(base, state.revision());
+        let rows = vec![TransferItemSnapshot {
+            id: "01".repeat(16),
+            name: "example.bin".into(),
+            direction: "send".into(),
+            state: "transferring".into(),
+            state_label: "发送中".into(),
+            size: 1024,
+            done_bytes: 256,
+            progress: 0.25,
+            local_path: String::new(),
+            error: String::new(),
+            can_cancel: true,
+            can_open_folder: false,
+            can_pause: true,
+            can_resume: false,
+            can_retry: false,
+            is_folder: false,
+        }];
+        state.update_hud(|s| s.session.fps = 60);
+        state.publish_transfers(rows.clone());
+        let published = state.revision();
+        state.publish_transfers(rows);
+        assert!(state.poll_ui(published, UiFormat::Transfers).1.is_none());
+        state.update_hud(|s| s.session.rtt_ms = 9);
+        let (current, data) = state.poll_ui(base, UiFormat::Transfers);
+        let data = data.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(v["hud"]["rttMs"], 9);
+        assert_eq!(v["hud"]["fps"], 60);
+        assert_eq!(v["transfers"][0]["doneBytes"], 256);
+        assert!(data.len() < 1024);
+        let full = state.ui_json_since(base).1.unwrap();
+        let legacy: serde_json::Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(
+            legacy["session"]["fileTransfer"]["transfers"],
+            v["transfers"]
+        );
+        assert_eq!(
+            legacy["session"]["fileTransfer"]["remoteEntries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            500
+        );
+        println!(
+            "transfer update full bytes {}, patch bytes {}",
+            full.len(),
+            data.len()
+        );
+        assert!(
+            !state
+                .poll_ui(published, UiFormat::Transfers)
+                .1
+                .unwrap()
+                .contains("transfers")
+        );
+        state.publish_transfers(vec![]);
+        assert!(
+            state
+                .poll_ui(current, UiFormat::Transfers)
+                .1
+                .unwrap()
+                .contains(r#""transfers":[]"#)
+        );
+        state.lock().allow_remote = false;
+        state.update_hud(|s| s.session.fps = 30);
+        let full = state.poll_ui(current, UiFormat::Transfers).1.unwrap();
+        assert!(full.contains(r#""allowRemote":false"#));
+        assert!(full.contains(r#""fps":30"#));
+        assert!(
+            state
+                .poll_ui(0, UiFormat::Transfers)
+                .1
+                .unwrap()
+                .contains("deviceId")
+        );
+    }
+
+    #[test]
+    fn hud_updates_are_small_and_never_mask_an_intervening_full_update() {
+        let state = AppState::default();
+        state.update(|s| {
+            s.session.phase = "connected".into();
+            s.session.terminal.output = "x".repeat(128 * 1024).into();
+        });
+        let (base, full) = state.ui_json_since(0);
+        let full_size = full.unwrap().len();
+        assert!(state.ui_json_since(base).1.is_none());
+        state.update_hud(|s| s.session.rtt_ms = 15);
+        state.update_hud(|s| {
+            s.session.hud_path_kind = "gnb".into();
+            s.session.rtt_ms = 9;
+        });
+        let (rev, patch) = state.ui_json_since(base);
+        let patch = patch.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&patch).unwrap();
+        assert_eq!(value["hud"]["rttMs"], 9);
+        assert_eq!(value["hud"]["hudPathKind"], "gnb");
+        assert!(patch.len() < 512 && full_size > 128 * 1024);
+        assert!(
+            state
+                .snapshot_since(base)
+                .1
+                .unwrap()
+                .session
+                .terminal
+                .output
+                .len()
+                >= 128 * 1024
+        );
+        println!("full bytes {full_size}, hud bytes {}", patch.len());
+        state.lock().allow_remote = false;
+        state.update_hud(|s| s.session.rtt_ms = 22);
+        let (r2, data) = state.ui_json_since(rev);
+        let json: serde_json::Value = serde_json::from_str(&data.unwrap()).unwrap();
+        assert_eq!(json["allowRemote"], false);
+        assert_eq!(json["session"]["rttMs"], 22);
+        state.update(|s| s.device_code.clear());
+        assert!(state.ui_json_since(r2).1.unwrap().contains("deviceId"));
+    }
 
     #[test]
     fn snapshot_since_short_circuits_unchanged_and_tracks_mutations() {

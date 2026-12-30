@@ -1,0 +1,123 @@
+{
+  "gpubase": {
+    "binary_sha256": "45a86e4383c1bb5d30a36ae23ff441fa05542f99fd30ba5c2132c7fad0f0a952",
+    "samples": [
+      {
+        "fps": 56.3,
+        "mbps": 76.9,
+        "generate_p50_us": 2450.0,
+        "generate_max_us": 6144.0,
+        "encode_p50_ms": 14.63,
+        "encode_p99_ms": 32.24,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": false
+      },
+      {
+        "fps": 60.0,
+        "mbps": 81.9,
+        "generate_p50_us": 2495.0,
+        "generate_max_us": 3940.0,
+        "encode_p50_ms": 13.72,
+        "encode_p99_ms": 14.42,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": true
+      },
+      {
+        "fps": 60.0,
+        "mbps": 81.9,
+        "generate_p50_us": 2351.0,
+        "generate_max_us": 3209.0,
+        "encode_p50_ms": 13.42,
+        "encode_p99_ms": 14.28,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": true
+      },
+      {
+        "fps": 59.9,
+        "mbps": 81.8,
+        "generate_p50_us": 1361.0,
+        "generate_max_us": 7387.0,
+        "encode_p50_ms": 13.37,
+        "encode_p99_ms": 14.81,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": true
+      },
+      {
+        "fps": 60.0,
+        "mbps": 81.9,
+        "generate_p50_us": 2405.0,
+        "generate_max_us": 3080.0,
+        "encode_p50_ms": 13.39,
+        "encode_p99_ms": 14.58,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": true
+      }
+    ]
+  },
+  "gpuearly": {
+    "binary_sha256": "3b59114b8add772bbc6b83be3ad06a571be96401f4fa86d8636513cf64b0fd79",
+    "samples": [
+      {
+        "fps": 57.4,
+        "mbps": 78.4,
+        "generate_p50_us": 2209.0,
+        "generate_max_us": 3185.0,
+        "encode_p50_ms": 13.23,
+        "encode_p99_ms": 32.21,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": true
+      },
+      {
+        "fps": 59.9,
+        "mbps": 81.8,
+        "generate_p50_us": 2056.0,
+        "generate_max_us": 6868.0,
+        "encode_p50_ms": 13.19,
+        "encode_p99_ms": 15.86,
+        "keyframes": 1.0,
+        "plain_fps": 60.2,
+        "passed": true
+      },
+      {
+        "fps": 59.9,
+        "mbps": 81.8,
+        "generate_p50_us": 1212.0,
+        "generate_max_us": 5540.0,
+        "encode_p50_ms": 13.08,
+        "encode_p99_ms": 15.21,
+        "keyframes": 1.0,
+        "plain_fps": 59.3,
+        "passed": true
+      },
+      {
+        "fps": 60.0,
+        "mbps": 82.0,
+        "generate_p50_us": 851.0,
+        "generate_max_us": 2696.0,
+        "encode_p50_ms": 13.22,
+        "encode_p99_ms": 14.0,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": true
+      },
+      {
+        "fps": 60.0,
+        "mbps": 81.9,
+        "generate_p50_us": 2061.0,
+        "generate_max_us": 5102.0,
+        "encode_p50_ms": 12.99,
+        "encode_p99_ms": 13.98,
+        "keyframes": 1.0,
+        "plain_fps": 60.0,
+        "passed": true
+      }
+    ]
+  },
+  "note": "Initial five runs for each build on Intel Arc Graphics. gpubase is the previous week 7 binary, gpuearly is the week 8 encoder before the network recovery changes. Full week 8 release measured separately in gpu-pairs. Failed samples included."
+}

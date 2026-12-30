@@ -5,6 +5,9 @@
 #ifndef AppVersion
   #error Use packaging/windows/package.ps1 to validate and supply AppVersion.
 #endif
+#ifndef AppBuild
+  #error Use packaging/windows/package.ps1 to validate and supply AppBuild.
+#endif
 #ifndef PackageDir
   #error Use packaging/windows/package.ps1 to supply a clean PackageDir.
 #endif
@@ -16,9 +19,12 @@
 [Setup]
 AppId={{8F6E1C2A-3D49-4B8F-9A71-7E2D4C1B9F03}
 AppName=YQdesk
-AppVersion={#AppVersion}
-VersionInfoVersion={#AppVersion}
-AppVerName=YQdesk {#AppVersion}
+AppVersion={#AppVersion}+{#AppBuild}
+VersionInfoVersion={#AppVersion}.{#AppBuild}
+VersionInfoProductVersion={#AppVersion}.{#AppBuild}
+VersionInfoTextVersion={#AppVersion}+{#AppBuild}
+VersionInfoProductTextVersion={#AppVersion}+{#AppBuild}
+AppVerName=YQdesk {#AppVersion}+{#AppBuild}
 AppPublisher=YQdesk
 AppPublisherURL=https://github.com/nightcat7788/YQdesk
 AppSupportURL=https://github.com/nightcat7788/YQdesk/issues
@@ -35,7 +41,8 @@ OutputBaseFilename=YQdesk-Setup-{#AppVersion}-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
+; Only ask the tray to quit after the version and service checks pass.
+CloseApplications=no
 RestartApplications=no
 UninstallDisplayIcon={app}\yqdesk_flutter.exe
 
@@ -61,8 +68,12 @@ Filename: "{app}\yqdesk_flutter.exe"; Description: "Launch YQdesk now"; Flags: n
 [Code]
 const
   ClientMutex = 'Local\YQdeskFlutterSingleInstance';
+  InstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F6E1C2A-3D49-4B8F-9A71-7E2D4C1B9F03}_is1';
+  IncomingVersion = '{#AppVersion}.{#AppBuild}';
+  IncomingDisplay = '{#AppVersion}+{#AppBuild}';
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\YQdeskService';
   ServiceStopped = 1;
+  ServiceStopPending = 3;
   ServiceRunning = 4;
 
 type
@@ -121,6 +132,73 @@ end;
 function CanInstallService: Boolean;
 begin
   Result := IsAdminInstallMode and (not RegKeyExists(HKLM, ServiceKey));
+end;
+
+// Pre-RC installers registered three components. The installed Flutter
+// runner carries the missing build in its fourth Windows version component.
+// A full registration remains usable for repair if that runner is damaged.
+function CheckInstallVersion: String;
+var
+  Display, Location, Runner, RegisteredRunner, FileVersion, Normalized: String;
+  Incoming, Installed, ExistingFile: Int64;
+  Legacy, Known: Boolean;
+begin
+  Result := 'Cannot verify the installed YQdesk build. Restore the original installation or contact support before retrying.';
+  if not StrToVersion(IncomingVersion, Incoming) then Exit;
+  Runner := ExpandConstant('{app}\yqdesk_flutter.exe');
+  RegisteredRunner := '';
+  Known := False;
+  if RegKeyExists(HKA, InstallKey) then
+  begin
+    if not RegQueryStringValue(HKA, InstallKey, 'DisplayVersion', Display) then Exit;
+    if not RegQueryStringValue(HKA, InstallKey, 'InstallLocation', Location) then Exit;
+    if Location = '' then Exit;
+    Normalized := Display;
+    Legacy := Pos('+', Display) = 0;
+    if Legacy then Normalized := Normalized + '.0'
+    else
+    begin
+      if Pos('.', Copy(Display, Pos('+', Display), Length(Display))) <> 0 then Exit;
+      if StringChangeEx(Normalized, '+', '.', True) <> 1 then Exit;
+    end;
+    if not StrToVersion(Normalized, Installed) then Exit;
+    if VersionToStr(Installed) <> Normalized then Exit;
+    // A failed upgrade can leave either the registration or the executable
+    // ahead of the other. Check the original path even when /DIR changed.
+    RegisteredRunner := AddBackslash(Location) + 'yqdesk_flutter.exe';
+    if GetVersionNumbersString(RegisteredRunner, FileVersion) then
+    begin
+      if Legacy and (Pos(Display + '.', FileVersion) <> 1) then Exit;
+      if not StrToVersion(FileVersion, ExistingFile) then Exit;
+      if ComparePackedVersion(ExistingFile, Installed) > 0 then Installed := ExistingFile;
+    end
+    else if Legacy then Exit;
+    Known := True;
+  end;
+  // Also protect a newer copy at a manually selected destination. A changed
+  // /DIR must never bypass the check against the registered installation.
+  if FileExists(Runner) then
+  begin
+    if GetVersionNumbersString(Runner, FileVersion) then
+    begin
+      if not StrToVersion(FileVersion, ExistingFile) then Exit;
+      if not Known or (ComparePackedVersion(ExistingFile, Installed) > 0) then
+        Installed := ExistingFile;
+      Known := True;
+    end
+    // A readable full registration permits repairing its own damaged runner.
+    // It says nothing about an unreadable executable at another destination.
+    else if CompareText(Runner, RegisteredRunner) <> 0 then Exit;
+  end;
+  Result := '';
+  if not Known then Exit;
+  if ComparePackedVersion(Installed, Incoming) > 0 then
+    Result := 'A newer YQdesk build (' + VersionToStr(Installed) + ') is installed. ' +
+      'Use that build or a later installer instead of ' + IncomingDisplay + '.'
+  else if ComparePackedVersion(Installed, Incoming) = 0 then
+    Log('YQdesk repair ' + IncomingDisplay)
+  else
+    Log('YQdesk upgrade ' + VersionToStr(Installed) + ' to ' + IncomingDisplay);
 end;
 
 function CurrentServiceState: Cardinal;
@@ -214,16 +292,16 @@ end;
 
 function PrepareFileChange: String;
 var
-  ResultCode: Integer;
+  ResultCode, Attempt: Integer;
   State: Cardinal;
   ImagePath: String;
 begin
   if not RestartPending then ServiceExe := '';
-  Result := CloseTrayClient;
-  if Result <> '' then Exit;
-  // The service's stop command waits for SERVICE_STOPPED with its own deadline.
-  if not IsAdminInstallMode then Exit;
-  if not RegKeyExists(HKLM, ServiceKey) then Exit;
+  if not IsAdminInstallMode or not RegKeyExists(HKLM, ServiceKey) then
+  begin
+    Result := CloseTrayClient;
+    Exit;
+  end;
   ServiceExe := ExpandConstant('{commonpf64}\YQdesk\yq-service.exe');
   if not RegQueryStringValue(HKLM, ServiceKey, 'ImagePath', ImagePath) or
      ((CompareText(ImagePath, '"' + ServiceExe + '" --service') <> 0) and
@@ -233,12 +311,14 @@ begin
     Exit;
   end;
   State := CurrentServiceState;
-  if State = ServiceStopped then Exit;
-  if State <> ServiceRunning then
+  if (State <> ServiceStopped) and (State <> ServiceRunning) then
   begin
     Result := 'Cannot verify YQdeskService state. Wait until it is running or stopped and retry.';
     Exit;
   end;
+  Result := CloseTrayClient;
+  if (Result <> '') or (State = ServiceStopped) then Exit;
+  // The service's stop command waits for SERVICE_STOPPED with its own deadline.
   if not Exec(ServiceExe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Result := 'Could not run the YQdesk service stop command. ' + SysErrorMessage(ResultCode)
   else
@@ -246,8 +326,16 @@ begin
     // The old command can time out just as SCM finishes the stop. Restore
     // the original running state even when this operation must be rejected.
     State := CurrentServiceState;
+    for Attempt := 1 to 20 do
+    begin
+      if State <> ServiceStopPending then Break;
+      Sleep(250);
+      State := CurrentServiceState;
+    end;
     if State = ServiceStopped then RestartPending := True;
-    if (ResultCode <> 0) or (State <> ServiceStopped) then
+    if State = ServiceStopPending then
+      Result := 'YQdeskService is still stopping. Open Windows Services and start it again once stopped, then retry.'
+    else if (ResultCode <> 0) or (State <> ServiceStopped) then
       Result := 'Could not confirm a clean YQdeskService stop. Check Windows Services and retry.';
   end;
 end;
@@ -262,8 +350,10 @@ begin
   if Result then Exit;
   ServiceFailed := True;
   Log('YQdeskService command failed or unexpected SCM state, exit ' + IntToStr(ResultCode));
-  SuppressibleMsgBox('YQdeskService did not reach the expected state. Check Windows Services.',
-    mbError, MB_OK, IDOK);
+  // Do not leave the old service stopped while a sync error dialog is open.
+  if Params <> 'sync' then
+    SuppressibleMsgBox('YQdeskService is not running as expected. Check Windows Services before relying on unattended access. Retry repair with this installer.',
+      mbError, MB_OK, IDOK);
 end;
 
 procedure RestorePendingService;
@@ -278,6 +368,12 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  Result := CheckInstallVersion;
+  if Result <> '' then
+  begin
+    Log('YQdesk version check blocked installation: ' + Result);
+    Exit;
+  end;
   Result := PrepareFileChange;
   if Result = '' then Result := CheckFileLocks;
   // A retry dialog can stay open indefinitely. Resume before showing it.
@@ -287,15 +383,20 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Params: String;
+  SyncFailed: Boolean;
 begin
   if CurStep <> ssPostInstall then Exit;
   if ServiceExe <> '' then
   begin
     // Services always run from Program Files, even for a custom client folder.
     // Sync binaries without --seed-from to preserve the machine identity.
+    SyncFailed := False;
     if CompareText(ExpandConstant('{app}\yq-service.exe'), ServiceExe) <> 0 then
-      RunServiceCommand(ExpandConstant('{app}\yq-service.exe'), 'sync', ServiceStopped);
+      SyncFailed := not RunServiceCommand(ExpandConstant('{app}\yq-service.exe'), 'sync', ServiceStopped);
     RestorePendingService;
+    if SyncFailed then
+      SuppressibleMsgBox('The client was installed but YQdeskService could not be updated. Check Windows Services and run this installer again to repair the service.',
+        mbError, MB_OK, IDOK);
   end
   else if CanInstallService and WizardIsTaskSelected('installservice') then
   begin

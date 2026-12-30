@@ -35,6 +35,7 @@ pub struct FramePacer {
     interval_ns: u64,
     /// Next scheduled release instant; `None` before the first frame.
     next_release_ns: Option<u64>,
+    last_release_ns: Option<u64>,
 }
 
 impl FramePacer {
@@ -44,6 +45,7 @@ impl FramePacer {
         Self {
             interval_ns: interval.as_nanos() as u64,
             next_release_ns: None,
+            last_release_ns: None,
         }
     }
 
@@ -52,6 +54,15 @@ impl FramePacer {
     /// already scheduled is kept, so a cap change never causes a burst.
     pub fn set_interval(&mut self, interval: Duration) {
         self.interval_ns = interval.as_nanos() as u64;
+    }
+
+    /// Bring only a requested recovery slot forward. A temporary loss cap
+    /// may have already scheduled the next raw handoff 33–50 ms away.
+    /// Respect the configured/adaptive cap from the last actual handoff.
+    pub(super) fn expedite_refresh(&mut self, now_ns: u64, cap_ns: u64) {
+        if let (Some(last), Some(next)) = (self.last_release_ns, &mut self.next_release_ns) {
+            *next = (*next).min(last.saturating_add(cap_ns).max(now_ns));
+        }
     }
 
     /// May a held frame be handed over now? Carries the release grid:
@@ -63,16 +74,20 @@ impl FramePacer {
     /// caller must only ask while it actually holds a frame.
     pub fn due(&mut self, now_ns: u64) -> bool {
         if self.interval_ns == 0 {
+            self.last_release_ns = Some(now_ns);
+            self.next_release_ns = None;
             return true;
         }
         let Some(next) = self.next_release_ns else {
             // First frame: release at once and anchor the grid.
+            self.last_release_ns = Some(now_ns);
             self.next_release_ns = Some(now_ns.saturating_add(self.interval_ns));
             return true;
         };
         if now_ns < next {
             return false;
         }
+        self.last_release_ns = Some(now_ns);
         if now_ns - next > self.interval_ns {
             // More than two intervals since the previous release: a stall.
             // One catch-up release now, then re-anchor at now.
@@ -326,6 +341,26 @@ mod tests {
             (148..=152).contains(&second_half),
             "second half at 30 fps cap: 150 ±2, got {second_half}"
         );
+    }
+
+    #[test]
+    fn a_requested_refresh_can_advance_the_loss_slot_but_not_the_user_cap() {
+        let mut pacer = FramePacer::new(Duration::from_millis(50));
+        assert!(pacer.due(0));
+        assert!(pacer.due(51_000_000));
+        pacer.expedite_refresh(52_000_000, CAP_60_NS);
+        assert!(!pacer.due(51_000_000 + CAP_60_NS - 1));
+        assert!(pacer.due(51_000_000 + CAP_60_NS));
+        assert_eq!(
+            pacer.wait_from(51_000_000 + CAP_60_NS),
+            Some(Duration::from_millis(50))
+        );
+        pacer.expedite_refresh(70_000_000, 0);
+        assert!(pacer.due(70_000_000));
+        assert_eq!(pacer.wait_from(70_000_000), Some(Duration::from_millis(50)));
+        pacer.set_interval(Duration::ZERO);
+        assert!(pacer.due(71_000_000));
+        assert_eq!(pacer.wait_from(71_000_000), None);
     }
 
     #[test]

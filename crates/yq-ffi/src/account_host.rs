@@ -22,7 +22,9 @@ use crate::auth_store::{
 };
 use crate::controlled_host::ControlledBridge;
 use crate::presence_host::{LanDiscoveryCache, apply_directory_devices_with_lan};
-use crate::state::{AppState, current_platform, local_host_name, normalize_short_id, unix_ms_now};
+use crate::state::{
+    AccountSnapshot, AppState, current_platform, local_host_name, normalize_short_id, unix_ms_now,
+};
 use crate::wol_host;
 
 const MAX_ALIAS_CHARS: usize = 64;
@@ -107,8 +109,7 @@ fn map_account_error(err: DirectoryError, is_register: bool, is_login: bool) -> 
 }
 
 /// Loads persisted `account.json`, `account_peers.json`, and `settings.json`
-/// account flags into `AppState`. Called during startup for both GUI and
-/// `YQdeskService` headless agent.
+/// account flags into `AppState` after a live change by the service owner.
 pub fn sync_account_state_from_disk(data_dir: &Path, state: &Arc<AppState>) {
     let settings = SettingsStore::open(data_dir)
         .and_then(|s| s.load())
@@ -120,32 +121,36 @@ pub fn sync_account_state_from_disk(data_dir: &Path, state: &Arc<AppState>) {
         .and_then(|s| s.load())
         .unwrap_or_default();
 
-    let logged_in = session.is_logged_in();
-    let this_device_bound = if logged_in {
-        session.device_bound || peers.this_device_bound
+    state.update(|s| {
+        s.security.account_auto_trust = settings.account_auto_trust;
+        s.security.account_require_password = settings.account_require_password;
+        project_account(&mut s.account, &settings, session, peers);
+    });
+}
+
+/// Keep display metadata only. Never park a session token or a peer key
+/// list in the UI state, and preserve the busy and live status fields.
+pub(crate) fn project_account(
+    account: &mut AccountSnapshot,
+    settings: &yq_core::settings::SettingsFile,
+    session: AccountSessionFile,
+    peers: AccountPeersFile,
+) {
+    account.logged_in = session.is_logged_in();
+    account.this_device_bound =
+        peers.this_device_bound || (account.logged_in && session.device_bound);
+    account.username = if account.logged_in {
+        session.username
     } else {
-        peers.this_device_bound
+        String::new()
     };
-    let peer_count = if this_device_bound {
+    account.auto_trust_peers = settings.account_auto_trust;
+    account.require_password = settings.account_require_password;
+    account.peer_count = if account.this_device_bound {
         peers.peer_endpoint_ids.len()
     } else {
         0
     };
-
-    state.update(|s| {
-        s.security.account_auto_trust = settings.account_auto_trust;
-        s.security.account_require_password = settings.account_require_password;
-        s.account.logged_in = logged_in;
-        s.account.username = if logged_in {
-            session.username
-        } else {
-            String::new()
-        };
-        s.account.this_device_bound = this_device_bound;
-        s.account.auto_trust_peers = settings.account_auto_trust;
-        s.account.require_password = settings.account_require_password;
-        s.account.peer_count = peer_count;
-    });
 }
 
 /// Evaluates whether `data_dir` currently holds an active logged-in
@@ -729,6 +734,7 @@ impl AccountHost {
                 });
                 return;
             }
+            lan_cache.clear_directory_base();
             state.update(|s| {
                 s.server_url = url.clone();
                 s.registration_code = effective_reg_code.clone();

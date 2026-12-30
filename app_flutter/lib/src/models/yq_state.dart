@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+part 'connection_trace.dart';
+
 /// Built-in official HTTPS directory & WebCodecs remote portal endpoint.
 const String kYqBuiltinServerUrl = 'https://desktop.homedns.net';
 
@@ -22,8 +24,8 @@ enum YqNetworkStatusKind { none, info, ok, error }
 enum YqSessionPhase { idle, connecting, connected, reconnecting, error }
 
 enum YqSessionRoute {
-  lan('LAN 直连'),
-  gnb('GNB 内网'),
+  lan('局域网直连'),
+  gnb('GNB 跨网'),
   p2p('P2P 直连'),
   selfRelay('自建中继'),
   publicRelay('公共中继'),
@@ -32,6 +34,13 @@ enum YqSessionRoute {
 
   const YqSessionRoute(this.label);
   final String label;
+
+  /// User-facing path of an established session, independent of dial policy.
+  String get connectionLabel => switch (this) {
+    p2p => '公网直连',
+    legacyRelay => '中继',
+    _ => label,
+  };
 
   bool get isRelay =>
       this == selfRelay || this == publicRelay || this == legacyRelay;
@@ -2218,6 +2227,11 @@ String _extractHostFromAddr(String addr) {
   return trimmed;
 }
 
+bool isMacPlatform(String value) => switch (value.trim().toLowerCase()) {
+  'macos' || 'macos-desktop' => true,
+  _ => false,
+};
+
 class YqDeviceItem {
   const YqDeviceItem({
     required this.id,
@@ -2262,6 +2276,16 @@ class YqDeviceItem {
   final bool? gnbDirect;
 
   bool get isGnbDirect => gnbDirect == true && gnbIp.trim().isNotEmpty;
+
+  /// Legacy Mac clients can publish a local placeholder as their name.
+  /// Only for remote labels. Keep the directory record and user alias intact.
+  String get remoteDisplayName {
+    if (isMacPlatform(platform) && name.trim() == '本机') {
+      return alias.trim().isEmpty ? 'macOS 设备' : alias.trim();
+    }
+    return name;
+  }
+
   String get effectiveTarget => lanTarget.isNotEmpty ? lanTarget : id;
   String get lanIp => _extractHostFromAddr(lanAddr);
 
@@ -2935,6 +2959,26 @@ class YqSessionState {
     );
   }
 
+  /// A telemetry packet never replaces session permissions or workspace data.
+  /// Strict field types make an incompatible native packet trigger a resync.
+  YqSessionState withHud(Map<String, dynamic> hud) => copyWith(
+    signal: _parseSignalLevel(hud['signal'] as String),
+    sessionTime: hud['sessionTime'] as String,
+    hudTelemetry: hud['hudTelemetry'] as String,
+    hudRelay: hud['hudRelay'] as bool,
+    hudPathKind: hud['hudPathKind'] as String,
+    hudGnbUpgradeReady: hud['hudGnbUpgradeReady'] as bool,
+    hudPeerGnbIp: hud['hudPeerGnbIp'] as String,
+    hudLocalGnbIp: hud['hudLocalGnbIp'] as String,
+    width: hud['width'] as int,
+    height: hud['height'] as int,
+    frameSeq: hud['frameSeq'] as int,
+    rttMs: hud['rttMs'] as int,
+    fps: hud['fps'] as int,
+    bitrateKbps: hud['bitrateKbps'] as int,
+    notice: hud['notice'] as String,
+  );
+
   YqSessionState copyWith({
     YqSessionPhase? phase,
     String? peerLabel,
@@ -3177,6 +3221,7 @@ class YqState {
     this.lanDiscovery = true,
     this.directPhysicalNic = false,
     this.networkRouteMode = 'auto',
+    this.localLanIp = '',
     this.lanScanning = false,
     this.lanDevices = const [],
     this.discoveryStatus = '',
@@ -3195,6 +3240,7 @@ class YqState {
     this.vdd = const YqVddState(),
     this.share = const YqShareLinkState(),
     this.doctor = const YqNetworkDoctorState(),
+    this.connectionTrace,
     this.aiSkill = const YqAiSkillState(),
     this.gnb = const YqGnbState(),
     this.devices = const [],
@@ -3227,6 +3273,11 @@ class YqState {
 
   /// Dual-mode routing strategy: `'auto' | 'standard' | 'gnb_first'`.
   final String networkRouteMode;
+  final String localLanIp;
+
+  bool get usesGnbRoute =>
+      networkRouteMode == 'gnb_first' ||
+      (networkRouteMode == 'auto' && (gnb.enabled || gnb.running));
   final bool lanScanning;
   final List<YqLanDeviceItem> lanDevices;
   final String discoveryStatus;
@@ -3245,6 +3296,7 @@ class YqState {
   final YqVddState vdd;
   final YqShareLinkState share;
   final YqNetworkDoctorState doctor;
+  final YqConnectionTrace? connectionTrace;
   final YqAiSkillState aiSkill;
   final YqGnbState gnb;
   final List<YqDeviceItem> devices;
@@ -3304,6 +3356,7 @@ class YqState {
       lanDiscovery: _asBool(json['lanDiscovery'], fallback: true),
       directPhysicalNic: _asBool(json['directPhysicalNic']),
       networkRouteMode: _asString(json['networkRouteMode'], fallback: 'auto'),
+      localLanIp: _asString(json['localLanIp']),
       lanScanning: _asBool(json['lanScanning']),
       lanDevices: _asList(json['lanDevices'])
           .map((e) => YqLanDeviceItem.fromJson(_asMap(e)))
@@ -3324,6 +3377,7 @@ class YqState {
       vdd: YqVddState.fromJson(_asMap(json['vdd'])),
       share: YqShareLinkState.fromJson(_asMap(json['share'])),
       doctor: YqNetworkDoctorState.fromJson(_asMap(json['doctor'])),
+      connectionTrace: YqConnectionTrace.tryParse(json['connectionTrace']),
       aiSkill: YqAiSkillState.fromJson(_asMap(json['aiSkill'])),
       gnb: YqGnbState.fromJson(_asMap(json['gnb'])),
       devices: _asList(json['devices'])
@@ -3370,6 +3424,7 @@ class YqState {
     bool? lanDiscovery,
     bool? directPhysicalNic,
     String? networkRouteMode,
+    String? localLanIp,
     bool? lanScanning,
     List<YqLanDeviceItem>? lanDevices,
     String? discoveryStatus,
@@ -3388,6 +3443,8 @@ class YqState {
     YqVddState? vdd,
     YqShareLinkState? share,
     YqNetworkDoctorState? doctor,
+    YqConnectionTrace? connectionTrace,
+    bool clearConnectionTrace = false,
     YqAiSkillState? aiSkill,
     YqGnbState? gnb,
     List<YqDeviceItem>? devices,
@@ -3419,6 +3476,7 @@ class YqState {
       lanDiscovery: lanDiscovery ?? this.lanDiscovery,
       directPhysicalNic: directPhysicalNic ?? this.directPhysicalNic,
       networkRouteMode: networkRouteMode ?? this.networkRouteMode,
+      localLanIp: localLanIp ?? this.localLanIp,
       lanScanning: lanScanning ?? this.lanScanning,
       lanDevices: lanDevices ?? this.lanDevices,
       discoveryStatus: discoveryStatus ?? this.discoveryStatus,
@@ -3438,6 +3496,9 @@ class YqState {
       vdd: vdd ?? this.vdd,
       share: share ?? this.share,
       doctor: doctor ?? this.doctor,
+      connectionTrace: clearConnectionTrace
+          ? null
+          : connectionTrace ?? this.connectionTrace,
       aiSkill: aiSkill ?? this.aiSkill,
       gnb: gnb ?? this.gnb,
       devices: devices ?? this.devices,

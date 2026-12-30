@@ -1,15 +1,17 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
-import '../models/gnb_network.dart';
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/device_link_artwork.dart';
 import '../widgets/dialogs.dart';
+import '../widgets/mac_host_permissions.dart';
 import '../widgets/motion_primitives.dart';
 import '../widgets/qr_connect_dialog.dart';
 import '../widgets/status_banner.dart';
@@ -27,6 +29,9 @@ class _AssistScreenState extends State<AssistScreen> {
   final TextEditingController _partnerIdController = TextEditingController();
   final TextEditingController _partnerCodeController = TextEditingController();
 
+  DeviceDirectory? _directory;
+  List<YqRecentDevice> _recent = const [];
+  bool _showAllRecent = false;
   bool _showLocalCode = false;
   bool _showPartnerCode = false;
   String _permission = 'control';
@@ -174,13 +179,16 @@ class _AssistScreenState extends State<AssistScreen> {
       return;
     }
     if ((files || terminal) && _permission != 'control') return;
+    final known = DeviceDirectory(state).lookup(target);
     final error = target.isEmpty
         ? '请输入对方的设备 ID 或粘贴直连票据'
         : state.isLocalTarget(target)
         ? '这是本机 ID，请输入另一台设备的 ID'
         : !_looksLikeTarget(target)
         ? '请输入 9 位设备 ID、局域网地址或直连票据'
-        : null;
+        : files || terminal
+        ? known?.unavailable
+        : DeviceAccess.localDesktopRestriction ?? known?.desktopUnavailable;
     if (error != null) {
       setState(() => _inputError = error);
       _targetFocus.requestFocus();
@@ -188,13 +196,8 @@ class _AssistScreenState extends State<AssistScreen> {
     }
     final code = _partnerCodeController.text.trim();
     if (code.isEmpty &&
-        state.requiresAccountPassword &&
-        state.devices.any(
-          (d) =>
-              d.accountBound &&
-              (connectionTargetKey(d.id) == target ||
-                  d.effectiveTarget == target),
-        )) {
+        !target.startsWith('YQ1.') &&
+        known?.needsPassword == true) {
       setState(() => _codeError = '该设备需要验证码或访问密码');
       _codeFocus.requestFocus();
       return;
@@ -212,40 +215,15 @@ class _AssistScreenState extends State<AssistScreen> {
     }
   }
 
-  Future<void> _openLanConnectDialog(YqLanDeviceItem item) async {
-    final device = item.toDeviceItem();
-    final res = await showDialog<YqCommandResult>(
-      context: context,
-      builder: (_) => YqPasswordConnectDialog(
-        device: device,
-        lanMode: true,
-        onConnect: (code, permission) => widget.bridge.connect(
-          target: item.id,
-          code: code,
-          permission: permission,
-        ),
-        onDirectConnect:
-            item.accountBound && !widget.bridge.state.requiresAccountPassword
-            ? () {
-                final directRes = widget.bridge.connect(
-                  target: item.id,
-                  code: '',
-                  permission: _permission,
-                );
-                if (!directRes.ok && directRes.message.isNotEmpty && mounted) {
-                  ScaffoldMessenger.of(context)
-                    ..hideCurrentSnackBar()
-                    ..showSnackBar(SnackBar(content: Text(directRes.message)));
-                }
-              }
-            : null,
-      ),
+  Future<void> _openLanConnectDialog(DeviceAccess access) async {
+    final res = await requestDeviceConnection(
+      context,
+      widget.bridge,
+      access,
+      alwaysPrompt: true,
+      permission: _permission,
     );
-    if (res != null && mounted && res.message.isNotEmpty) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(res.message)));
-    }
+    if (res != null && mounted && res.message.isNotEmpty) _notify(res.message);
   }
 
   @override
@@ -258,6 +236,16 @@ class _AssistScreenState extends State<AssistScreen> {
 
   Widget _buildContent(BuildContext context) {
     final state = widget.bridge.state;
+    // Typing and copy feedback rebuild this screen without changing the
+    // native snapshot. Reuse its device index only while that snapshot lives.
+    var directory = _directory;
+    if (directory == null || !identical(directory.state, state)) {
+      directory = _directory = DeviceDirectory(state);
+      _recent = [
+        for (final item in state.recentDevices)
+          if (!directory.isLocal(item.id)) item,
+      ];
+    }
     final p = YqTheme.paletteOf(context);
     final width = MediaQuery.sizeOf(context).width;
     final compact = width < 600;
@@ -265,13 +253,19 @@ class _AssistScreenState extends State<AssistScreen> {
         width >= 940 && MediaQuery.textScalerOf(context).scale(14) <= 18;
     final local = YqWaterfallItem(
       key: _localAnchor,
-      index: wide ? 0 : 1,
+      index: 2,
       child: _buildLocalDeviceCard(context, state, expandCard: wide),
     );
     final partner = YqWaterfallItem(
       index: wide ? 1 : 0,
-      child: _buildPartnerConnectCard(context, state, expandCard: wide),
+      child: _buildPartnerConnectCard(context, directory, expandCard: wide),
     );
+    final recent = _recent.isNotEmpty
+        ? YqWaterfallItem(
+            index: wide ? 0 : 1,
+            child: _buildRecentDevicesSection(context, directory),
+          )
+        : null;
 
     return SingleChildScrollView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -285,18 +279,19 @@ class _AssistScreenState extends State<AssistScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (wide)
+              if (wide) ...[
+                if (recent != null) ...[recent, const SizedBox(height: 16)],
                 IntrinsicHeight(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Expanded(flex: 11, child: local),
-                      const SizedBox(width: 18),
                       Expanded(flex: 9, child: partner),
+                      const SizedBox(width: 16),
+                      Expanded(flex: 11, child: local),
                     ],
                   ),
-                )
-              else ...[
+                ),
+              ] else ...[
                 Row(
                   children: [
                     Expanded(
@@ -331,20 +326,20 @@ class _AssistScreenState extends State<AssistScreen> {
                 ),
                 const SizedBox(height: 8),
                 partner,
+                if (recent != null) ...[const SizedBox(height: 16), recent],
                 const SizedBox(height: 16),
                 local,
               ],
-              const SizedBox(height: 18),
-              YqWaterfallItem(
-                index: 2,
-                child: _buildRecentDevicesSection(context, state),
-              ),
+              if (Platform.isMacOS) ...[
+                const SizedBox(height: 16),
+                const MacHostPermissions(),
+              ],
               const SizedBox(height: 16),
               YqWaterfallItem(
                 index: 3,
                 child: _buildLanDiscoverySection(
                   context,
-                  state,
+                  directory,
                   isCompact: compact,
                 ),
               ),
@@ -366,6 +361,7 @@ class _AssistScreenState extends State<AssistScreen> {
       RegExp(r'[\s\u2009\u00A0]+'),
       '',
     );
+    final lanIp = state.localLanIp.trim();
     final hasRegisteredId = RegExp(r'^\d{9}$').hasMatch(compactId);
     final displayCode = state.deviceCode.isEmpty
         ? '------'
@@ -377,7 +373,9 @@ class _AssistScreenState extends State<AssistScreen> {
       key: const Key('assist_local_device_card'),
       padding: EdgeInsets.all(MediaQuery.sizeOf(context).width < 380 ? 14 : 20),
       title: '本机信息',
-      subtitle: state.deviceName,
+      subtitle: lanIp.isNotEmpty && lanIp != state.gnb.virtualIp.trim()
+          ? '${state.deviceName} · 局域网 $lanIp'
+          : state.deviceName,
       expandChild: expandCard,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -441,7 +439,7 @@ class _AssistScreenState extends State<AssistScreen> {
                             Icon(
                               Icons.verified_user_rounded,
                               size: 15,
-                              color: p.okBorder,
+                              color: p.okFg,
                             ),
                             const SizedBox(width: 6),
                             Flexible(
@@ -494,8 +492,8 @@ class _AssistScreenState extends State<AssistScreen> {
                                     Icons.hub_rounded,
                                     size: 14,
                                     color: state.gnb.running
-                                        ? p.okBorder
-                                        : p.warnBorder,
+                                        ? p.okFg
+                                        : p.warnFg,
                                   ),
                                   const SizedBox(width: 5),
                                   Flexible(
@@ -583,12 +581,7 @@ class _AssistScreenState extends State<AssistScreen> {
     return Container(
       key: const Key('assist_device_id_well'),
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [
-            dark ? const Color(0xFF18191C) : const Color(0xFFFFFAF3),
-            dark ? const Color(0xFF2A211C) : const Color(0xFFFFEDD8),
-          ],
-        ),
+        gradient: LinearGradient(colors: [p.cardSubtleBg, p.navActiveBg]),
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: p.navActiveBorder.withAlpha(92)),
       ),
@@ -753,8 +746,7 @@ class _AssistScreenState extends State<AssistScreen> {
   Widget _buildBottomShareAndTicketBar(BuildContext context, YqState state) {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final width = MediaQuery.sizeOf(context).width;
-    final isNarrow = width < 570 || (width >= 760 && width < 1200);
+
     final allow = state.allowRemote;
     final canUseTicket = allow && !state.service.running;
     final share = state.share;
@@ -766,32 +758,26 @@ class _AssistScreenState extends State<AssistScreen> {
       alignment: WrapAlignment.spaceBetween,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-          decoration: BoxDecoration(
-            color: p.infoBg,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: p.infoBorder.withAlpha(140)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.verified_user_outlined, size: 14, color: p.infoBorder),
-              const SizedBox(width: 5),
-              Flexible(
-                child: Text(
-                  state.authSummary.isNotEmpty ? state.authSummary : '验证码或弹窗确认',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: p.infoFg,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.verified_user_outlined,
+              size: 16,
+              color: p.textSecondary,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                state.authSummary.isNotEmpty ? state.authSummary : '验证码或弹窗确认',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
         Wrap(
           spacing: 6,
@@ -854,22 +840,9 @@ class _AssistScreenState extends State<AssistScreen> {
     if (isShareActive) {
       final remainingMins = share.remainingMinutes();
       return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          AnimatedOpacity(
-            duration: const Duration(milliseconds: 180),
-            opacity: allow ? 1.0 : 0.52,
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              decoration: BoxDecoration(
-                color: p.cardSubtleBg,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: p.border),
-              ),
-              child: ticketRow,
-            ),
-          ),
+          ticketRow,
           const SizedBox(height: 8),
           Container(
             key: const Key('assist_share_active_card'),
@@ -905,7 +878,7 @@ class _AssistScreenState extends State<AssistScreen> {
                           Icon(
                             Icons.visibility_outlined,
                             size: 13.5,
-                            color: p.okBorder,
+                            color: p.okFg,
                           ),
                           const SizedBox(width: 5),
                           Flexible(
@@ -1043,27 +1016,20 @@ class _AssistScreenState extends State<AssistScreen> {
       );
     }
 
-    final descText = Text(
-      '生成 15 分钟只读网页观看链接，对方用浏览器打开即看',
-      style: TextStyle(color: p.textSecondary, fontSize: 11, height: 1.25),
+    const shareHint = '生成 15 分钟只读网页观看链接，对方用浏览器打开即看';
+    final shareStyle = OutlinedButton.styleFrom(
+      minimumSize: const Size(0, 36),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
+      textStyle: const TextStyle(
+        fontFamily: YqTheme.uiFontFamily,
+        fontFamilyFallback: YqTheme.cjkFontFallback,
+        fontSize: 12,
+        fontWeight: FontWeight.w600,
+      ),
     );
-
     final qrBtn = OutlinedButton.icon(
       key: const Key('assist_qr_btn'),
-      style: OutlinedButton.styleFrom(
-        visualDensity: VisualDensity.compact,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        backgroundColor: p.cardSubtleBg,
-        foregroundColor: p.textPrimary,
-        side: BorderSide(color: p.border, width: 1.1),
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-        textStyle: const TextStyle(
-          fontFamily: YqTheme.uiFontFamily,
-          fontFamilyFallback: YqTheme.cjkFontFallback,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
+      style: shareStyle,
       onPressed:
           (!allow ||
               !RegExp(r'^\d{9}$').hasMatch(connectionTargetKey(state.deviceId)))
@@ -1082,23 +1048,7 @@ class _AssistScreenState extends State<AssistScreen> {
 
     final createBtn = OutlinedButton.icon(
       key: const Key('assist_share_create_btn'),
-      style: OutlinedButton.styleFrom(
-        visualDensity: VisualDensity.compact,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        backgroundColor: allow ? p.navActiveBg : p.cardSubtleBg,
-        foregroundColor: p.navActiveFg,
-        side: BorderSide(
-          color: allow ? p.navActiveBorder.withAlpha(170) : p.border,
-          width: 1.2,
-        ),
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-        textStyle: const TextStyle(
-          fontFamily: YqTheme.uiFontFamily,
-          fontFamilyFallback: YqTheme.cjkFontFallback,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
+      style: shareStyle,
       onPressed: (!allow || share.busy)
           ? null
           : () => widget.bridge.shareCreate(),
@@ -1110,70 +1060,30 @@ class _AssistScreenState extends State<AssistScreen> {
     );
 
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        AnimatedOpacity(
-          duration: const Duration(milliseconds: 180),
-          opacity: allow ? 1.0 : 0.52,
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            decoration: BoxDecoration(
-              color: p.cardSubtleBg,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: p.border),
+        ticketRow,
+        const Divider(height: 16),
+        Wrap(
+          spacing: 10,
+          runSpacing: 4,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              '分享本机屏幕',
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                ticketRow,
-                const Divider(height: 12),
-                if (isNarrow)
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 1),
-                            child: Icon(
-                              Icons.public_rounded,
-                              size: 14,
-                              color: p.navActiveFg,
-                            ),
-                          ),
-                          const SizedBox(width: 5),
-                          Expanded(child: descText),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [qrBtn, createBtn],
-                      ),
-                    ],
-                  )
-                else
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.public_rounded,
-                        size: 14,
-                        color: p.navActiveFg,
-                      ),
-                      const SizedBox(width: 5),
-                      Expanded(child: descText),
-                      const SizedBox(width: 6),
-                      qrBtn,
-                      const SizedBox(width: 6),
-                      createBtn,
-                    ],
-                  ),
-              ],
-            ),
-          ),
+            Wrap(spacing: 8, runSpacing: 4, children: [qrBtn, createBtn]),
+          ],
+        ),
+        Text(
+          shareHint,
+          style: TextStyle(color: p.textSecondary, fontSize: 12, height: 1.4),
         ),
         if (share.statusMessage.isNotEmpty) ...[
           const SizedBox(height: 6),
@@ -1239,13 +1149,26 @@ class _AssistScreenState extends State<AssistScreen> {
     );
   }
 
+  String _routePolicy(YqState state) {
+    if (state.networkRouteMode == 'standard') return '仅限局域网直连';
+    if (!state.usesGnbRoute) return '局域网直连 · GNB 未开启';
+    if (!state.gnb.running) return '优先局域网直连 · GNB 未运行';
+    return '优先局域网直连，跨网使用 GNB';
+  }
+
   Widget _buildPartnerConnectCard(
     BuildContext context,
-    YqState state, {
+    DeviceDirectory directory, {
     required bool expandCard,
   }) {
     final p = YqTheme.paletteOf(context);
+    final state = directory.state;
     final control = _permission == 'control';
+    final known = directory.lookup(_lastTarget);
+    final targetHint = known == null || known.isSelf
+        ? null
+        : '${known.device.connectionName} · ${_connectionStatus(known)}';
+    final desktopRestriction = DeviceAccess.localDesktopRestriction;
     final width = MediaQuery.sizeOf(context).width;
     final narrow = width < 380 || (width >= 940 && width < 1050);
     final isTicket = _lastTarget.startsWith('YQ1.');
@@ -1256,19 +1179,7 @@ class _AssistScreenState extends State<AssistScreen> {
     return YqSectionCard(
       key: const Key('assist_partner_connect_card'),
       padding: EdgeInsets.all(narrow ? 14 : 20),
-      title: '连接其他设备',
-      subtitle: '输入设备 ID 或粘贴分享信息',
       expandChild: expandCard,
-      trailing: TextButton.icon(
-        key: const Key('paste_partner_button'),
-        style: TextButton.styleFrom(
-          foregroundColor: p.navActiveFg,
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-        ),
-        onPressed: _pasteFromClipboard,
-        icon: const Icon(Icons.content_paste_rounded, size: 17),
-        label: const Text('智能粘贴'),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisAlignment: expandCard
@@ -1278,6 +1189,48 @@ class _AssistScreenState extends State<AssistScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '连接其他设备',
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontWeight: FontWeight.w700,
+                        fontSize: narrow ? 17 : 20,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    key: const Key('paste_partner_button'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: p.navActiveFg,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    onPressed: _pasteFromClipboard,
+                    icon: const Icon(Icons.content_paste_rounded, size: 17),
+                    label: const Text('智能粘贴'),
+                  ),
+                ],
+              ),
+              Row(
+                children: [
+                  Icon(Icons.hub_outlined, size: 15, color: p.textSecondary),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _routePolicy(state),
+                      key: const Key('assist_route_policy'),
+                      style: TextStyle(
+                        color: p.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 22),
               TextField(
                 key: const Key('partner_id_field'),
                 controller: _partnerIdController,
@@ -1292,13 +1245,19 @@ class _AssistScreenState extends State<AssistScreen> {
                 onSubmitted: (_) => _codeFocus.requestFocus(),
                 style: YqTheme.monoStyle(
                   color: p.textPrimary,
-                  fontSize: 16,
+                  fontSize: isTicket || _lastTarget.length > 11
+                      ? 16
+                      : (narrow ? 19 : 22),
                   fontWeight: FontWeight.w700,
-                  letterSpacing: 0.7,
+                  letterSpacing: 1,
                 ),
                 decoration: InputDecoration(
-                  labelText: isTicket ? '直连票据' : '对方设备 ID',
-                  hintText: '例如 619 204 831',
+                  labelText: isTicket ? '直连票据' : '设备 ID 或局域网地址',
+                  floatingLabelBehavior: FloatingLabelBehavior.always,
+                  hintText: '输入 9 位设备 ID',
+                  hintStyle: TextStyle(color: p.textMuted, fontSize: 16),
+                  helperText: targetHint,
+                  helperMaxLines: 2,
                   prefixIcon: const Icon(
                     Icons.desktop_windows_outlined,
                     size: 20,
@@ -1346,7 +1305,9 @@ class _AssistScreenState extends State<AssistScreen> {
                   labelText: narrow ? '验证码或密码' : '验证码或访问密码',
                   errorText: _codeError,
                   errorMaxLines: 3,
-                  hintText: '也可以等待对方确认',
+                  hintText: known?.needsPassword == true
+                      ? '该设备需要验证'
+                      : '也可以等待对方确认',
                   prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
                   suffixIcon: IconButton(
                     key: const Key('toggle_partner_code'),
@@ -1373,32 +1334,25 @@ class _AssistScreenState extends State<AssistScreen> {
                 ),
               ],
               const SizedBox(height: 18),
-              Text(
-                '连接权限',
-                style: TextStyle(
-                  color: p.textSecondary,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
+              if (desktopRestriction == null) ...[
+                YqSegmentedPills<String>(
+                  expand: true,
+                  value: _permission,
+                  onChanged: (v) => setState(() => _permission = v),
+                  options: const [
+                    YqPillOption(
+                      value: 'control',
+                      label: '控制桌面',
+                      icon: Icons.mouse_outlined,
+                    ),
+                    YqPillOption(
+                      value: 'view',
+                      label: '仅观看',
+                      icon: Icons.visibility_outlined,
+                    ),
+                  ],
                 ),
-              ),
-              const SizedBox(height: 8),
-              YqSegmentedPills<String>(
-                expand: true,
-                value: _permission,
-                onChanged: (v) => setState(() => _permission = v),
-                options: const [
-                  YqPillOption(
-                    value: 'control',
-                    label: '控制桌面',
-                    icon: Icons.mouse_outlined,
-                  ),
-                  YqPillOption(
-                    value: 'view',
-                    label: '仅观看',
-                    icon: Icons.visibility_outlined,
-                  ),
-                ],
-              ),
+              ],
               if (state.assistHint.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 YqStatusBanner(
@@ -1419,17 +1373,21 @@ class _AssistScreenState extends State<AssistScreen> {
                     style: FilledButton.styleFrom(
                       minimumSize: const Size(0, 48),
                     ),
-                    onPressed: () => _connectNow(),
+                    onPressed: desktopRestriction == null
+                        ? () => _connectNow()
+                        : null,
                     icon: Icon(
                       control
                           ? Icons.arrow_forward_rounded
                           : Icons.visibility_outlined,
                       size: 19,
                     ),
-                    label: Text(control ? '连接远程桌面' : '仅观看屏幕'),
+                    label: Text(
+                      desktopRestriction ?? (control ? '连接远程桌面' : '仅观看屏幕'),
+                    ),
                   ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 12),
                 if (control)
                   Row(
                     children: [
@@ -1474,9 +1432,109 @@ class _AssistScreenState extends State<AssistScreen> {
     );
   }
 
+  void _focusLanTarget() {
+    _targetFocus.requestFocus();
+    _partnerIdController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _partnerIdController.text.length,
+    );
+    final target = _targetFocus.context;
+    if (target != null) {
+      Scrollable.ensureVisible(
+        target,
+        alignment: 0.25,
+        duration: const Duration(milliseconds: 200),
+      );
+    }
+  }
+
+  Widget _buildLanEmpty(BuildContext context, YqNetworkDoctorState doctor) {
+    final p = YqTheme.paletteOf(context);
+    // Only report what the last local probe confirmed. Neither the directory
+    // nor the overlay explains the absence of physical LAN broadcasts.
+    String? result(String id) =>
+        doctor.items.where((item) => item.id == id).firstOrNull?.status;
+    final adapter = result('lan_interface');
+    final beacon = result('lan_beacon');
+    final adapterIssue = adapter != null && adapter != 'ok';
+    final beaconIssue = beacon != null && beacon != 'ok';
+    final issue = !doctor.running && (adapterIssue || beaconIssue);
+    final message = doctor.running
+        ? '正在检查本机网卡和局域网发现端口…'
+        : adapterIssue
+        ? '上次检查未确认可用的局域网 IPv4。请检查网线或 Wi-Fi，连接后重新扫描。'
+        : beaconIssue
+        ? '上次检查发现本机信标异常。请检查局域网权限和发现端口，再重新扫描。'
+        : adapter == 'ok' && beacon == 'ok'
+        ? '本机网卡和发现端口检查通过。请确认对方在同一局域网内，并已开启远程协助。'
+        : '暂未发现同局域网内的其他 YQdesk 设备。请确认对方已开启远程协助。';
+    return Wrap(
+      spacing: 12,
+      runSpacing: 8,
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              issue ? Icons.warning_amber_rounded : Icons.radar_rounded,
+              color: issue ? p.warnFg : p.textMuted,
+              size: 21,
+            ),
+            const SizedBox(width: 10),
+            Flexible(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  message,
+                  key: const Key('assist_lan_hint'),
+                  style: TextStyle(color: p.textSecondary, fontSize: 13),
+                ),
+              ),
+            ),
+          ],
+        ),
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            TextButton.icon(
+              key: const Key('assist_lan_doctor'),
+              onPressed: doctor.running
+                  ? null
+                  : () {
+                      final res = widget.bridge.runNetworkDoctor();
+                      if (!res.ok) {
+                        _notify(
+                          res.message.isEmpty ? '无法启动网络诊断，请稍后重试' : res.message,
+                        );
+                      }
+                    },
+              icon: const Icon(Icons.monitor_heart_outlined, size: 16),
+              label: Text(
+                doctor.running
+                    ? '诊断中'
+                    : doctor.hasResult
+                    ? '重新诊断'
+                    : '网络诊断',
+              ),
+            ),
+            FilledButton.tonalIcon(
+              key: const Key('assist_lan_manual'),
+              onPressed: _focusLanTarget,
+              icon: const Icon(Icons.edit_outlined, size: 16),
+              label: const Text('输入地址'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
   Widget _buildLanDiscoverySection(
     BuildContext context,
-    YqState state, {
+    DeviceDirectory directory, {
     required bool isCompact,
   }) {
     final p = YqTheme.paletteOf(context);
@@ -1488,8 +1546,16 @@ class _AssistScreenState extends State<AssistScreen> {
       ),
     );
 
-    final subtitle = state.lanDevices.isNotEmpty && state.lanDiscovery
-        ? '发现 ${state.lanDevices.length} 台设备，选择设备可通过局域网直连'
+    final state = directory.state;
+    final discovered = [
+      if (state.lanDiscovery)
+        for (final lan in state.lanDevices)
+          if (directory.lookup(lan.id) case final DeviceAccess access
+              when access.lan)
+            (beacon: lan, access: access),
+    ];
+    final subtitle = discovered.isNotEmpty && state.lanDiscovery
+        ? '发现 ${discovered.length} 台设备，连接时优先尝试局域网'
         : null;
 
     Widget body;
@@ -1539,7 +1605,7 @@ class _AssistScreenState extends State<AssistScreen> {
           ],
         ),
       );
-    } else if (state.lanScanning && state.lanDevices.isEmpty) {
+    } else if (state.lanScanning && discovered.isEmpty) {
       body = Padding(
         padding: const EdgeInsets.symmetric(vertical: 16),
         child: Row(
@@ -1559,26 +1625,10 @@ class _AssistScreenState extends State<AssistScreen> {
           ],
         ),
       );
-    } else if (state.lanDevices.isEmpty) {
-      body = Padding(
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        child: Row(
-          children: [
-            Icon(Icons.radar_rounded, color: p.textMuted, size: 22),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                '暂未发现同局域网内的其他 YQdesk 设备。请确认对方已开启远程协助。',
-                style: TextStyle(color: p.textSecondary, fontSize: 13.5),
-              ),
-            ),
-          ],
-        ),
-      );
+    } else if (discovered.isEmpty) {
+      body = _buildLanEmpty(context, state.doctor);
     } else {
-      final overlay = GnbNetwork(state);
-      bool direct(int i) =>
-          overlay.at(state.lanDevices[i].gnbIp)?.direct == true;
+      bool direct(int i) => discovered[i].access.gnbReady;
       body = LayoutBuilder(
         builder: (context, c) {
           final cols = c.maxWidth >= 820 ? 3 : (c.maxWidth >= 500 ? 2 : 1);
@@ -1592,23 +1642,25 @@ class _AssistScreenState extends State<AssistScreen> {
             spacing: spacing,
             runSpacing: spacing,
             children: [
-              for (var i = 0; i < state.lanDevices.length; i++)
+              for (var i = 0; i < discovered.length; i++)
                 SizedBox(
                   width: cardW,
                   child: YqWaterfallItem(
                     key: ValueKey<String>(
-                      'lan_wf_${state.lanDevices[i].endpointId}',
+                      'lan_wf_${discovered[i].beacon.endpointId}',
                     ),
                     index: i,
                     child: YqHoverCard(
                       key: Key(
-                        'assist_lan_card_${state.lanDevices[i].endpointId}',
+                        'assist_lan_card_${discovered[i].beacon.endpointId}',
                       ),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 13,
                         vertical: 12,
                       ),
-                      onTap: () => _openLanConnectDialog(state.lanDevices[i]),
+                      onTap: discovered[i].access.canDesktop
+                          ? () => _openLanConnectDialog(discovered[i].access)
+                          : null,
                       child: Row(
                         children: [
                           Stack(
@@ -1625,7 +1677,9 @@ class _AssistScreenState extends State<AssistScreen> {
                                   ),
                                 ),
                                 child: Icon(
-                                  _platformIcon(state.lanDevices[i].platform),
+                                  _platformIcon(
+                                    discovered[i].access.device.platform,
+                                  ),
                                   color: p.navActiveFg,
                                   size: 20,
                                 ),
@@ -1645,7 +1699,7 @@ class _AssistScreenState extends State<AssistScreen> {
                                     ),
                                     boxShadow: [
                                       BoxShadow(
-                                        color: YqTheme.emerald.withAlpha(170),
+                                        color: YqTheme.emerald.withAlpha(50),
                                         blurRadius: 6,
                                         spreadRadius: 0.6,
                                       ),
@@ -1661,9 +1715,16 @@ class _AssistScreenState extends State<AssistScreen> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  state.lanDevices[i].name.isNotEmpty
-                                      ? state.lanDevices[i].name
-                                      : state.lanDevices[i].displayIp,
+                                  discovered[i]
+                                          .access
+                                          .device
+                                          .connectionName
+                                          .isNotEmpty
+                                      ? discovered[i]
+                                            .access
+                                            .device
+                                            .connectionName
+                                      : discovered[i].beacon.displayIp,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -1679,23 +1740,30 @@ class _AssistScreenState extends State<AssistScreen> {
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
                                     _buildLanBadge(
-                                      label: '局域网',
-                                      bg: p.okBg,
-                                      border: p.okBorder,
-                                      fg: p.okFg,
+                                      label:
+                                          discovered[i]
+                                              .access
+                                              .desktopUnavailable ??
+                                          '局域网',
+                                      bg: discovered[i].access.canDesktop
+                                          ? p.okBg
+                                          : p.warnBg,
+                                      border: discovered[i].access.canDesktop
+                                          ? p.okBorder
+                                          : p.warnBorder,
+                                      fg: discovered[i].access.canDesktop
+                                          ? p.okFg
+                                          : p.warnFg,
                                     ),
-                                    if (state
-                                        .lanDevices[i]
+                                    if (discovered[i]
+                                        .access
                                         .gnbIp
                                         .isNotEmpty) ...[
                                       Tooltip(
-                                        message: direct(i)
-                                            ? 'OpenGNB 虚拟专网直连：${state.lanDevices[i].gnbIp}'
-                                            : 'OpenGNB 已分配虚拟地址 ${state.lanDevices[i].gnbIp}（尚未确认打通）',
+                                        message:
+                                            '${discovered[i].access.gnbLabel} · ${discovered[i].access.gnbIp}',
                                         child: _buildLanBadge(
-                                          label: direct(i)
-                                              ? 'GNB 直连'
-                                              : 'GNB 已分配',
+                                          label: discovered[i].access.gnbLabel,
                                           bg: direct(i) ? p.okBg : p.warnBg,
                                           border: direct(i)
                                               ? p.okBorder
@@ -1704,9 +1772,9 @@ class _AssistScreenState extends State<AssistScreen> {
                                         ),
                                       ),
                                       Text(
-                                        'GNB ${state.lanDevices[i].gnbIp}',
+                                        'GNB ${discovered[i].access.gnbIp}',
                                         key: Key(
-                                          'assist_lan_gnb_ip_${state.lanDevices[i].endpointId}',
+                                          'assist_lan_gnb_ip_${discovered[i].beacon.endpointId}',
                                         ),
                                         style: YqTheme.monoStyle(
                                           color: direct(i) ? p.okFg : p.warnFg,
@@ -1715,7 +1783,10 @@ class _AssistScreenState extends State<AssistScreen> {
                                         ),
                                       ),
                                     ],
-                                    if (state.lanDevices[i].accountBound)
+                                    if (discovered[i]
+                                        .access
+                                        .device
+                                        .accountBound)
                                       _buildLanBadge(
                                         label: '同账号',
                                         bg: p.infoBg,
@@ -1723,9 +1794,9 @@ class _AssistScreenState extends State<AssistScreen> {
                                         fg: p.infoFg,
                                       ),
                                     Text(
-                                      state.lanDevices[i].displayIp.isNotEmpty
-                                          ? state.lanDevices[i].displayIp
-                                          : state.lanDevices[i].lanAddr,
+                                      discovered[i].beacon.displayIp.isNotEmpty
+                                          ? discovered[i].beacon.displayIp
+                                          : discovered[i].beacon.lanAddr,
                                       style: YqTheme.monoStyle(
                                         color: p.textSecondary,
                                         fontSize: 11.5,
@@ -1737,39 +1808,41 @@ class _AssistScreenState extends State<AssistScreen> {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 9,
-                              vertical: 5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.navActiveBg,
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: p.navActiveBorder.withAlpha(140),
+                          if (discovered[i].access.canDesktop) ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.navActiveBg,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: p.navActiveBorder.withAlpha(140),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '连接',
+                                    style: TextStyle(
+                                      color: p.navActiveFg,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 15,
+                                    color: p.navActiveFg,
+                                  ),
+                                ],
                               ),
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  '连接',
-                                  style: TextStyle(
-                                    color: p.navActiveFg,
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const SizedBox(width: 2),
-                                Icon(
-                                  Icons.chevron_right_rounded,
-                                  size: 15,
-                                  color: p.navActiveFg,
-                                ),
-                              ],
-                            ),
-                          ),
+                          ],
                         ],
                       ),
                     ),
@@ -1829,223 +1902,244 @@ class _AssistScreenState extends State<AssistScreen> {
     );
   }
 
-  Widget _buildRecentDevicesSection(BuildContext context, YqState state) {
+  String _connectionStatus(DeviceAccess access) {
+    final blocked = access.desktopUnavailable;
+    if (blocked != null) return blocked;
+    if (access.lan) return '局域网可用';
+    if (access.gnbReady) return access.gnbLabel;
+    return '在线';
+  }
+
+  Widget _buildRecentDevicesSection(
+    BuildContext context,
+    DeviceDirectory directory,
+  ) {
     final p = YqTheme.paletteOf(context);
-    return YqSectionCard(
-      title: '最近连接',
-      padding: const EdgeInsets.all(16),
-      child: state.recentDevices.isEmpty
-          ? Padding(
-              padding: const EdgeInsets.symmetric(vertical: 18),
-              child: Row(
-                children: [
-                  Icon(Icons.history_rounded, color: p.textMuted, size: 22),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      '连接过的设备会显示在这里。',
-                      style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+    final recent = _recent;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Keep the first row reachable without building the full history.
+        final width = constraints.maxWidth;
+        final cols = math.min(
+          recent.length,
+          width >= 900 ? 3 : (width >= 600 ? 2 : 1),
+        );
+        final limit = math.max(2, cols);
+        final visible = _showAllRecent ? recent : recent.take(limit);
+        const gap = 10.0;
+        final cardWidth = (width - gap * (cols - 1)) / cols;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '最近连接',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
-                ],
+                ),
+                if (recent.length > limit)
+                  TextButton.icon(
+                    key: const Key('assist_recent_toggle'),
+                    onPressed: () =>
+                        setState(() => _showAllRecent = !_showAllRecent),
+                    icon: Icon(
+                      _showAllRecent ? Icons.expand_less : Icons.expand_more,
+                      size: 18,
+                    ),
+                    label: Text(
+                      _showAllRecent ? '收起' : '查看全部 (${recent.length})',
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              key: const Key('recent_devices_grid'),
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (final item in visible)
+                  SizedBox(
+                    width: cardWidth,
+                    child: _buildRecentDevice(
+                      context,
+                      directory,
+                      item,
+                      showAction:
+                          cardWidth >= 460 &&
+                          MediaQuery.textScalerOf(context).scale(14) <= 18,
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildRecentDevice(
+    BuildContext context,
+    DeviceDirectory directory,
+    YqRecentDevice item, {
+    required bool showAction,
+  }) {
+    final p = YqTheme.paletteOf(context);
+    final access = directory.lookup(item.id);
+    final id = connectionTargetKey(item.id);
+    final platform = access?.device.platform ?? item.platform;
+    final name = access?.device.connectionName ?? item.connectionName;
+    final blocked = access != null
+        ? access.desktopUnavailable
+        : !item.online
+        ? '设备离线'
+        : DeviceAccess.desktopRestriction(platform);
+    final status =
+        blocked ?? (access == null ? '在线' : _connectionStatus(access));
+    final slot = 'recent_${item.id}';
+    final copied = _activeCopiedSlot == slot;
+
+    Future<void> open() async {
+      if (access == null) {
+        _setTarget(item.id, code: '');
+        _connectNow();
+        return;
+      }
+      final result = await requestDeviceConnection(
+        context,
+        widget.bridge,
+        access,
+        permission: _permission,
+      );
+      if (mounted && result != null && !result.ok) _notify(result.message);
+    }
+
+    // A recent ID may refer to a discovery endpoint. Only prefill an
+    // unambiguous short ID that dials the same destination as the row.
+    final canFill =
+        RegExp(r'^\d{9}$').hasMatch(id) &&
+        (access == null
+            ? item.online
+            : access.canConnect && access.target == id);
+
+    return YqHoverCard(
+      key: Key('recent_device_card_${item.id}'),
+      backgroundColor: p.cardBg,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+      onTap: blocked == null ? open : null,
+      child: Row(
+        children: [
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              color: blocked == null ? p.navActiveBg : p.cardSubtleBg,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Tooltip(
+              message: DeviceAccess.platformLabel(platform),
+              child: Icon(
+                _platformIcon(platform),
+                size: 20,
+                color: blocked == null ? p.navActiveFg : p.textMuted,
               ),
-            )
-          : LayoutBuilder(
-              builder: (context, c) {
-                final cols = c.maxWidth >= 820
-                    ? 3
-                    : (c.maxWidth >= 500 ? 2 : 1);
-                const spacing = 12.0;
-                final cardW = math.max(
-                  1.0,
-                  (c.maxWidth - spacing * (cols - 1)) / cols,
-                );
-                return Wrap(
-                  key: const Key('recent_devices_grid'),
-                  spacing: spacing,
-                  runSpacing: spacing,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    for (var i = 0; i < state.recentDevices.length; i++)
-                      SizedBox(
-                        width: cardW,
-                        child: YqWaterfallItem(
-                          key: ValueKey<String>(
-                            'recent_wf_${state.recentDevices[i].id}',
-                          ),
-                          index: i,
-                          child: YqHoverCard(
-                            key: Key(
-                              'recent_device_card_${state.recentDevices[i].id}',
-                            ),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 13,
-                              vertical: 12,
-                            ),
-                            onTap: () {
-                              final item = state.recentDevices[i];
-                              _setTarget(item.id);
-                              _connectNow();
-                            },
-                            child: Row(
-                              children: [
-                                Stack(
-                                  clipBehavior: Clip.none,
-                                  children: [
-                                    Container(
-                                      width: 40,
-                                      height: 40,
-                                      decoration: BoxDecoration(
-                                        color: p.navActiveBg,
-                                        borderRadius: BorderRadius.circular(10),
-                                        border: Border.all(
-                                          color: p.navActiveBorder.withAlpha(
-                                            110,
-                                          ),
-                                        ),
-                                      ),
-                                      child: Icon(
-                                        _platformIcon(
-                                          state.recentDevices[i].platform,
-                                        ),
-                                        color: p.navActiveFg,
-                                        size: 20,
-                                      ),
-                                    ),
-                                    Positioned(
-                                      right: -2,
-                                      bottom: -2,
-                                      child: Container(
-                                        width: 11,
-                                        height: 11,
-                                        decoration: BoxDecoration(
-                                          shape: BoxShape.circle,
-                                          color: state.recentDevices[i].online
-                                              ? YqTheme.emerald
-                                              : p.borderStrong,
-                                          border: Border.all(
-                                            color: p.cardBg,
-                                            width: 1.8,
-                                          ),
-                                          boxShadow:
-                                              state.recentDevices[i].online
-                                              ? [
-                                                  BoxShadow(
-                                                    color: YqTheme.emerald
-                                                        .withAlpha(160),
-                                                    blurRadius: 6,
-                                                    spreadRadius: 0.5,
-                                                  ),
-                                                ]
-                                              : null,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(width: 11),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        state.recentDevices[i].name.isNotEmpty
-                                            ? state.recentDevices[i].name
-                                            : state.recentDevices[i].displayId,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: p.textPrimary,
-                                          fontSize: 13.5,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Wrap(
-                                        spacing: 6,
-                                        runSpacing: 2,
-                                        crossAxisAlignment:
-                                            WrapCrossAlignment.center,
-                                        children: [
-                                          Text(
-                                            state.recentDevices[i].displayId,
-                                            style: YqTheme.monoStyle(
-                                              color: p.textSecondary,
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                          Text(
-                                            state
-                                                    .recentDevices[i]
-                                                    .platform
-                                                    .isNotEmpty
-                                                ? state
-                                                      .recentDevices[i]
-                                                      .platform
-                                                : '桌面',
-                                            style: TextStyle(
-                                              color: p.textMuted,
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                IconButton(
-                                  key: Key(
-                                    'recent_copy_id_${state.recentDevices[i].id}',
-                                  ),
-                                  tooltip:
-                                      _activeCopiedSlot ==
-                                          'recent_${state.recentDevices[i].id}'
-                                      ? '✓ 已复制'
-                                      : '复制设备 ID',
-                                  visualDensity: VisualDensity.compact,
-                                  style:
-                                      _activeCopiedSlot ==
-                                          'recent_${state.recentDevices[i].id}'
-                                      ? IconButton.styleFrom(
-                                          backgroundColor: p.okBg,
-                                          foregroundColor: p.okFg,
-                                        )
-                                      : null,
-                                  onPressed: () => _copyText(
-                                    state.recentDevices[i].id,
-                                    '设备 ID',
-                                    slot: 'recent_${state.recentDevices[i].id}',
-                                    showSnackBar: true,
-                                  ),
-                                  icon: Icon(
-                                    _activeCopiedSlot ==
-                                            'recent_${state.recentDevices[i].id}'
-                                        ? Icons.check_rounded
-                                        : Icons.copy_rounded,
-                                    size: 16,
-                                    color:
-                                        _activeCopiedSlot ==
-                                            'recent_${state.recentDevices[i].id}'
-                                        ? p.okFg
-                                        : p.textMuted,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                    if (name != item.displayId)
+                      Text(
+                        item.displayId,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: YqTheme.monoStyle(
+                          color: p.textSecondary,
+                          fontSize: 12,
                         ),
                       ),
+                    Text(
+                      status,
+                      style: TextStyle(
+                        color: blocked == null ? p.okFg : p.textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
                   ],
-                );
-              },
+                ),
+              ],
             ),
+          ),
+          if (showAction && blocked == null)
+            TextButton.icon(
+              onPressed: open,
+              icon: const Icon(Icons.arrow_forward_rounded, size: 17),
+              label: Text(_permission == 'control' ? '连接' : '仅观看屏幕'),
+            ),
+          if (canFill)
+            IconButton(
+              key: Key('recent_fill_id_${item.id}'),
+              tooltip: '填入设备 ID',
+              visualDensity: VisualDensity.compact,
+              onPressed: () {
+                _setTarget(formatGroupedDeviceId(id), code: '');
+                _codeFocus.requestFocus();
+                final field = _targetFocus.context;
+                if (field != null) {
+                  Scrollable.ensureVisible(
+                    field,
+                    alignment: 0.2,
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 200),
+                  );
+                }
+              },
+              icon: Icon(Icons.input_rounded, size: 17, color: p.navActiveFg),
+            ),
+          IconButton(
+            key: Key('recent_copy_id_${item.id}'),
+            tooltip: copied ? '✓ 已复制' : '复制设备 ID',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _copyText(item.id, '设备 ID', slot: slot),
+            icon: Icon(
+              copied ? Icons.check_rounded : Icons.copy_rounded,
+              size: 16,
+              color: copied ? p.okFg : p.textSecondary,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
   IconData _platformIcon(String platform) {
-    final lower = platform.toLowerCase();
+    final lower = DeviceAccess.platformLabel(platform).toLowerCase();
     if (lower.contains('mac') || lower.contains('ios')) {
       return Icons.laptop_mac_rounded;
     }

@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
+import '../models/device_directory.dart';
 import '../models/gnb_network.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
@@ -45,39 +46,26 @@ class _GnbScreenState extends State<GnbScreen> {
     }
   }
 
-  void _connect(GnbNode node, YqGnbState previous) {
-    final device = node.device;
-    if (device == null || !node.canConnect) return;
-    showDialog<YqCommandResult>(
-      context: context,
-      builder: (_) => YqPasswordConnectDialog(
-        device: device,
-        lanMode: device.isLan,
-        onConnect: (code, permission) {
-          // The dialog can outlive a lease, a room change or a policy edit.
-          final state = widget.bridge.state;
-          if (state.session.isActive ||
-              !GnbNetwork(state).stillMatches(node, previous)) {
-            return const YqCommandResult(
-              ok: false,
-              message: '内网状态已改变，请返回列表重新选择设备',
-            );
-          }
-          return widget.bridge.connect(
-            target: device.effectiveTarget,
-            code: code,
-            permission: permission,
-          );
-        },
-      ),
+  Future<void> _connect(DeviceAccess access) async {
+    final result = await requestDeviceConnection(
+      context,
+      widget.bridge,
+      access,
+      alwaysPrompt: true,
+      viaGnb: true,
+      headlessFiles: !access.canDesktop,
     );
+    if (mounted && result != null && !result.ok) {
+      _feedback(context, result.message);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final state = widget.bridge.state;
     final g = state.gnb;
-    final nodes = GnbNetwork(state).nodes;
+    final directory = DeviceDirectory(state);
+    final nodes = directory.overlay.nodes;
     final visible = nodes.where((n) => n.matches(_search.text)).toList();
     final count = nodes.where((n) => n.direct).length;
     final p = YqTheme.paletteOf(context);
@@ -86,7 +74,7 @@ class _GnbScreenState extends State<GnbScreen> {
     final header = _Overview(
       g: g,
       count: count,
-      route: state.networkRouteMode,
+      usesGnbRoute: state.usesGnbRoute,
       onSettings: widget.onSettings,
       onDevices: widget.onDevices,
       onRefresh: _refresh,
@@ -197,8 +185,9 @@ class _GnbScreenState extends State<GnbScreen> {
               child: _NodeCard(
                 node: node,
                 busy: g.busy,
-                standard: state.networkRouteMode == 'standard',
-                onConnect: () => _connect(node, g),
+                standard: !state.usesGnbRoute,
+                access: directory.lookup(node.device?.effectiveTarget ?? ''),
+                onConnect: _connect,
                 onDevices: widget.onDevices,
               ),
             );
@@ -213,7 +202,7 @@ class _Overview extends StatelessWidget {
   const _Overview({
     required this.g,
     required this.count,
-    required this.route,
+    required this.usesGnbRoute,
     required this.onSettings,
     required this.onDevices,
     required this.onRefresh,
@@ -221,7 +210,7 @@ class _Overview extends StatelessWidget {
 
   final YqGnbState g;
   final int count;
-  final String route;
+  final bool usesGnbRoute;
   final ValueChanged<bool> onSettings;
   final VoidCallback onDevices;
   final VoidCallback onRefresh;
@@ -229,15 +218,15 @@ class _Overview extends StatelessWidget {
   (String, String) get _description {
     if (g.busy) return ('正在更新组网状态', '更新完成后可以选择设备。');
     if (g.running) {
-      if (route == 'standard') {
-        return ('标准连接已启用', '当前策略会跳过 GNB 专网直拨。选择自动推荐或专网优先即可使用内网入口。');
+      if (!usesGnbRoute) {
+        return ('仅使用局域网直连', '跨网连接请在「连接方式」中选择「GNB 跨网」。');
       }
       if (count > 0) {
-        return ('已打通 $count 个内网节点', '选择设备验证身份。网络变化时可能切换线路，实际路径可在会话中查看。');
+        return ('已打通 $count 个内网节点', '优先局域网直连，无法直连时尝试 GNB 跨网。连接后会显示实际线路。');
       }
       return ('内网运行中', '等待对端打通。只有地址的节点暂时无法从这里连接。');
     }
-    if (!g.supported) return ('此平台暂不支持 GNB 组网', '可以通过局域网发现或设备编号连接。');
+    if (!g.supported) return ('此平台暂不支持 GNB 组网', '可以连接同一局域网内的设备。');
     if (!g.binaryFound || !g.wintunFound) {
       final missing = [
         if (!g.binaryFound) 'gnb.exe',
@@ -258,14 +247,10 @@ class _Overview extends StatelessWidget {
       'custom_conf' => '自定义配置',
       _ => '同账号组网',
     };
-    final policy = switch (route) {
-      'gnb_first' => 'GNB 专网优先',
-      'standard' => '标准直连+中继',
-      _ => '自动推荐',
-    };
-    final ready = g.running && !g.busy && route != 'standard';
+    final route = usesGnbRoute ? YqSessionRoute.gnb : YqSessionRoute.lan;
+    final ready = g.running && !g.busy && usesGnbRoute;
     final supported = g.supported || g.running;
-    final configureRoute = g.running && route == 'standard';
+    final configureRoute = g.running && !usesGnbRoute;
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -331,7 +316,7 @@ class _Overview extends StatelessWidget {
                 key: const Key('gnb_policy'),
                 onPressed: g.busy ? null : () => onSettings(true),
                 icon: const Icon(Icons.alt_route_rounded, size: 17),
-                label: Text(policy),
+                label: Text(route.connectionLabel),
               ),
             if (!supported)
               FilledButton(onPressed: onDevices, child: const Text('查看我的设备'))
@@ -341,7 +326,7 @@ class _Overview extends StatelessWidget {
                 onPressed: g.busy ? null : () => onSettings(configureRoute),
                 child: Text(
                   configureRoute
-                      ? '调整连接策略'
+                      ? '调整连接方式'
                       : (!g.binaryFound || !g.wintunFound)
                       ? '检查组件'
                       : '配置内网',
@@ -386,12 +371,14 @@ class _NodeCard extends StatelessWidget {
   const _NodeCard({
     required this.node,
     required this.onConnect,
+    required this.access,
     required this.onDevices,
     required this.standard,
     required this.busy,
   });
   final GnbNode node;
-  final VoidCallback onConnect;
+  final DeviceAccess? access;
+  final ValueChanged<DeviceAccess> onConnect;
   final VoidCallback onDevices;
   final bool standard;
   final bool busy;
@@ -409,13 +396,16 @@ class _NodeCard extends StatelessWidget {
     final meta = [
       status,
       if (node.direct && latency > 0) '$latency ms',
-      if (device != null && device.platform.isNotEmpty) device.platform,
+      if (device != null && device.platform.isNotEmpty)
+        DeviceAccess.platformLabel(device.platform),
       if (device != null && !device.online) '设备离线',
+      if (node.canConnect && access?.desktopUnavailable != null)
+        access!.desktopUnavailable!,
       if (device == null && !node.conflict) '未匹配 YQdesk 设备',
       if (node.direct && !node.canConnect && busy)
         '更新中'
       else if (node.direct && standard)
-        '当前策略已停用专网直拨',
+        '仅允许局域网直连',
     ].join('  ·  ');
     final details = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -447,12 +437,19 @@ class _NodeCard extends StatelessWidget {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         _Address(ip: node.ip),
-        if (node.canConnect)
+        if (node.canConnect &&
+            access?.gnbReady == true &&
+            access?.canConnect == true)
           FilledButton.icon(
             key: ValueKey('gnb_connect_${node.ip}'),
-            onPressed: onConnect,
-            icon: const Icon(Icons.connected_tv_rounded, size: 18),
-            label: const Text('连接'),
+            onPressed: () => onConnect(access!),
+            icon: Icon(
+              access!.canDesktop
+                  ? Icons.connected_tv_rounded
+                  : Icons.folder_open,
+              size: 18,
+            ),
+            label: Text(access!.canDesktop ? '连接' : '后台文件'),
           )
         else if (device == null || !device.online)
           TextButton(onPressed: onDevices, child: const Text('查看设备')),

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'src/bridge/yq_ffi_bridge.dart';
+import 'src/models/yq_state.dart';
 import 'src/screens/home_shell.dart';
 import 'src/screens/startup_error_screen.dart';
 import 'src/screens/stream_screen.dart';
@@ -50,6 +51,7 @@ class _YqDeskAppState extends State<YqDeskApp> {
   YqStartupFailure? _failure;
   bool _retrying = false;
   bool _themeManuallySet = false;
+  YqRepairDestination? _repair;
   bool _lastSessionActive = false;
   bool _lastHasPrompt = false;
   bool _lastHasPinAlert = false;
@@ -111,6 +113,7 @@ class _YqDeskAppState extends State<YqDeskApp> {
 
     if (_lastSessionActive != isActive) {
       _lastSessionActive = isActive;
+      if (isActive) _repair = null;
       needsRebuild = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -173,8 +176,16 @@ class _YqDeskAppState extends State<YqDeskApp> {
     final state = _bridge.state;
     final hasModal = state.prompt != null || state.session.pinAlert != null;
     final activeScreen = state.session.isActive
-        ? StreamScreen(bridge: _bridge)
+        ? StreamScreen(
+            bridge: _bridge,
+            onRepair: (destination) {
+              if (_bridge.state.session.phase != YqSessionPhase.error) return;
+              _repair = destination;
+              _bridge.disconnectSession();
+            },
+          )
         : HomeShell(
+            initialRepair: _repair,
             bridge: _bridge,
             themeMode: _themeMode,
             onThemeModeChanged: _handleThemeModeChanged,

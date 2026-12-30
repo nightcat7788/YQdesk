@@ -709,10 +709,14 @@ async fn file_pause_resume_retry_and_reconnect_auto_resume_end_to_end() {
         // Because user cancelled `tid_r`, reconnect auto-resume must NOT include it!
         let pre_retry_reconnect = host.take_incomplete_sources_for_reconnect();
         assert!(
-            !pre_retry_reconnect.iter().any(|s| matches!(
-                s,
-                TransferSource::LocalSend { path, .. } if path == &file_retry
-            )),
+            pre_retry_reconnect
+                .paused
+                .iter()
+                .all(|(v, _)| v.id != tid_r)
+                && !pre_retry_reconnect.automatic.iter().any(|s| matches!(
+                    s,
+                    TransferSource::LocalSend { path, .. } if path == &file_retry
+                )),
             "user-cancelled transfer must be excluded from reconnect auto-resume"
         );
 
@@ -744,7 +748,6 @@ async fn file_pause_resume_retry_and_reconnect_auto_resume_end_to_end() {
     let file_reconnect = tmp.path().join("auto_resumed.bin");
     std::fs::write(&file_reconnect, b"resumed across reconnect").unwrap();
     let tid_rec = engine.offer(file_reconnect.clone()).await.unwrap();
-    engine.set_paused(Some(tid_rec), true);
     lock_shared(&host.shared).resume_registry.record_send(
         tid_rec,
         file_reconnect.clone(),
@@ -752,15 +755,33 @@ async fn file_pause_resume_retry_and_reconnect_auto_resume_end_to_end() {
         false,
     );
     let mut resume_sources = host.take_incomplete_sources_for_reconnect();
-    if resume_sources.is_empty() {
-        // On ultra-fast loopback `tid_rec` may have already finished before `set_paused`;
+    if resume_sources.automatic.is_empty() {
+        // On ultra-fast loopback `tid_rec` may have already finished before the snapshot;
         // still exercise `queue_reconnect_resume` -> `attach_if_ready` replay deterministically.
-        resume_sources.push(TransferSource::LocalSend {
+        resume_sources.automatic.push(TransferSource::LocalSend {
             path: file_reconnect.clone(),
             is_dir: false,
             mount_clipboard: false,
         });
     }
+    // A paused item at disconnect must stay local even while the active item resumes.
+    let held_id = [0xd3; 16];
+    let held_file = tmp.path().join("held.bin");
+    std::fs::write(&held_file, b"until explicit resume").unwrap();
+    let mut registry = TransferResumeRegistry::default();
+    registry.record_send(held_id, held_file, false, false);
+    resume_sources.merge(registry.collect_incomplete_for_reconnect(&[TransferView {
+        id: held_id,
+        name: "held.bin".into(),
+        dir: Direction::Send,
+        size: 21,
+        done: 0,
+        state: TransferState::Paused,
+        error: None,
+        local_path: None,
+        queue_seq: 42,
+        is_folder: false,
+    }]));
     host.teardown();
     t1.abort();
     t2.abort();
@@ -796,6 +817,29 @@ async fn file_pause_resume_retry_and_reconnect_auto_resume_end_to_end() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    let held_hex = encode_transfer_id(&held_id);
+    assert!(
+        state
+            .snapshot()
+            .session
+            .file_transfer
+            .transfers
+            .iter()
+            .any(|v| v.id == held_hex && v.can_resume && v.state == "paused")
+    );
+    let plan = host2.take_incomplete_sources_for_reconnect();
+    assert_eq!(plan.paused.len(), 1);
+    assert!(!rem_recv_2.join("held.bin").exists());
+    host2.handle_cmd(FileHostCmd::Resume { id: held_hex }).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read(rem_recv_2.join("held.bin")).unwrap_or_default() != b"until explicit resume"
+    {
+        assert!(
+            Instant::now() < deadline,
+            "explicit resume did not deliver held.bin"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     host2.teardown();
     t3.abort();
     t4.abort();

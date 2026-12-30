@@ -376,8 +376,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // Preserves existing tested status copy 'QUIC · 低延迟就绪'.
-      expect(find.text('QUIC · 低延迟就绪'), findsOneWidget);
+      // Presence does not predict latency or the selected path.
+      expect(find.text('在线'), findsOneWidget);
+      expect(find.text('QUIC · 低延迟就绪'), findsNothing);
 
       // Health summary row is shown for 619204831 and omitted for 738491205.
       expect(

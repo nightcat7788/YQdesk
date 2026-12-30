@@ -657,6 +657,8 @@ pub enum ControlMessage {
         kind: String,
         payload: String,
     },
+    /// Host → opted-in controller, once after successful injection.
+    FirstInputApplied,
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -1071,6 +1073,7 @@ impl std::fmt::Debug for ControlMessage {
                 .debug_struct("ClipboardPullResumable")
                 .field("batch_id", batch_id)
                 .finish(),
+            Self::FirstInputApplied => f.write_str("FirstInputApplied"),
             Self::WebRtcSignal {
                 session_tag,
                 kind,

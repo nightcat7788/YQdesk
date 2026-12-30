@@ -10,6 +10,8 @@
 //!   one-click proxy `DIRECT` rules, and a copyable router/proxy AI prompt.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::doctor::{DoctorItem, is_global_unicast_ipv6, parse_http_url_host_port};
 
@@ -124,6 +126,8 @@ pub fn is_virtual_or_tun_interface_name(name: &str) -> bool {
         "isatap",
         "npcap",
         "gnb",
+        "p2pnet",
+        "vpn",
     ];
     SUBSTRINGS.iter().any(|s| lower.contains(s))
 }
@@ -284,6 +288,143 @@ fn probe_default_route_ipv4() -> Option<Ipv4Addr> {
         IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(v4),
         _ => None,
     }
+}
+
+/// The prefix length reported by the adapter is authoritative. On Windows
+/// the first entry in the separate prefix list can be a /32 host route.
+#[derive(Clone, Copy, Debug)]
+struct LanAddress {
+    ip: IpAddr,
+    prefix: u8,
+    physical: bool,
+}
+
+impl LanAddress {
+    fn from_interface(iface: &if_addrs::Interface) -> Self {
+        let ip = iface.ip().to_canonical();
+        let prefix = match &iface.addr {
+            if_addrs::IfAddr::V4(addr) => addr.prefixlen,
+            if_addrs::IfAddr::V6(addr) if ip.is_ipv4() => addr.prefixlen.saturating_sub(96),
+            if_addrs::IfAddr::V6(addr) => addr.prefixlen,
+        };
+        let physical = iface.is_oper_up()
+            && !iface.is_p2p()
+            && !is_virtual_or_tun_interface_name(&iface.name)
+            && is_hardware_interface_up(iface);
+        #[cfg(target_os = "linux")]
+        let physical = physical
+            && std::path::Path::new("/sys/class/net")
+                .join(&iface.name)
+                .join("device")
+                .exists();
+        Self {
+            ip,
+            prefix,
+            physical,
+        }
+    }
+
+    fn contains_host(&self, peer: IpAddr) -> bool {
+        match (self.ip, peer) {
+            (IpAddr::V4(local), IpAddr::V4(peer)) if (1..=30).contains(&self.prefix) => {
+                let mask = u32::MAX << (32 - self.prefix);
+                let host = peer.to_bits() & !mask;
+                local.to_bits() & mask == peer.to_bits() & mask && host != 0 && host != !mask
+            }
+            (IpAddr::V6(local), IpAddr::V6(peer)) if (1..=127).contains(&self.prefix) => {
+                let mask = u128::MAX << (128 - self.prefix);
+                local.to_bits() & mask == peer.to_bits() & mask && peer.to_bits() & !mask != 0
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LanInventory {
+    // Keep virtual addresses too. None of our own addresses is a peer.
+    addresses: Vec<LanAddress>,
+    default_v4: Option<Ipv4Addr>,
+}
+
+fn is_private_unicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    }
+}
+
+impl LanInventory {
+    fn contains_peer(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        if !is_private_unicast(ip) || self.addresses.iter().any(|a| a.ip == ip) {
+            return false;
+        }
+        // An overlapping tunnel (e.g. GNB /16 on a physical 10/8) must not
+        // inherit LAN privileges from the less specific physical prefix.
+        let mut longest_physical = 0;
+        let mut longest_virtual = 0;
+        for addr in &self.addresses {
+            if addr.contains_host(ip) {
+                if addr.physical && is_private_unicast(addr.ip) {
+                    longest_physical = longest_physical.max(addr.prefix);
+                } else {
+                    longest_virtual = longest_virtual.max(addr.prefix);
+                }
+            }
+        }
+        longest_physical > longest_virtual
+    }
+
+    fn display_ipv4(&self) -> Option<Ipv4Addr> {
+        self.addresses
+            .iter()
+            .filter_map(|addr| match addr.ip {
+                IpAddr::V4(v4)
+                    if addr.physical
+                        && is_private_unicast(addr.ip)
+                        && addr.contains_host(addr.ip) =>
+                {
+                    Some(v4)
+                }
+                _ => None,
+            })
+            .min_by_key(|v4| (v4.is_link_local(), Some(*v4) != self.default_v4, *v4))
+    }
+}
+
+fn with_lan_inventory<T>(read: impl FnOnce(&LanInventory) -> T) -> T {
+    static CACHE: Mutex<Option<(Instant, LanInventory)>> = Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, inv)) = cache.as_ref()
+        && at.elapsed() < Duration::from_secs(1)
+    {
+        return read(inv);
+    }
+    let inventory = LanInventory {
+        addresses: if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .iter()
+            .map(LanAddress::from_interface)
+            .collect(),
+        default_v4: probe_default_route_ipv4(),
+    };
+    let result = read(&inventory);
+    *cache = Some((Instant::now(), inventory));
+    result
+}
+
+/// A private unicast peer on a currently active physical LAN prefix.
+/// This does not authenticate a peer or grant access to a virtual network.
+pub fn is_on_link_lan(ip: IpAddr) -> bool {
+    is_private_unicast(ip.to_canonical()) && with_lan_inventory(|inv| inv.contains_peer(ip))
+}
+
+/// Physical LAN address for the local device card, independent of discovery.
+pub fn local_lan_ipv4() -> Option<Ipv4Addr> {
+    with_lan_inventory(LanInventory::display_ipv4)
 }
 
 fn read_proxy_env_hint() -> Option<String> {
@@ -525,6 +666,83 @@ pub fn build_router_ai_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lan_addr(ip: &str, prefix: u8, physical: bool) -> LanAddress {
+        LanAddress {
+            ip: ip.parse().unwrap(),
+            prefix,
+            physical,
+        }
+    }
+
+    #[test]
+    fn lan_peer_requires_an_active_physical_prefix_and_a_distinct_host() {
+        let inv = LanInventory {
+            addresses: vec![
+                lan_addr("192.168.31.63", 25, true),
+                lan_addr("192.168.31.64", 32, false),
+                lan_addr("10.199.0.1", 16, false),
+                lan_addr("172.16.1.1", 0, true),
+                lan_addr("fd42:31::1", 64, true),
+                lan_addr("fe80::1", 64, true),
+            ],
+            default_v4: None,
+        };
+        for peer in [
+            "192.168.31.92",
+            "::ffff:192.168.31.92",
+            "fd42:31::2",
+            "fe80::2",
+        ] {
+            assert!(inv.contains_peer(peer.parse().unwrap()), "{peer}");
+        }
+        for peer in [
+            "192.168.31.63",
+            "::ffff:192.168.31.63",
+            "192.168.31.64",
+            "192.168.31.0",
+            "192.168.31.127",
+            "192.168.31.128",
+            "10.199.0.2",
+            "172.16.1.2",
+            "127.0.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "1.1.1.1",
+            "::",
+            "::1",
+            "ff02::1",
+            "fd42:31::",
+            "fd42:31::1",
+            "fd42:32::1",
+            "2001:db8::1",
+        ] {
+            assert!(!inv.contains_peer(peer.parse().unwrap()), "{peer}");
+        }
+    }
+
+    #[test]
+    fn physical_card_address_prefers_default_without_counting_overlapping_tunnels() {
+        let mut inv = LanInventory {
+            addresses: vec![
+                lan_addr("169.254.1.2", 16, true),
+                lan_addr("10.1.2.3", 8, true),
+                lan_addr("192.168.31.63", 24, true),
+                lan_addr("10.199.0.1", 16, false),
+            ],
+            default_v4: Some(Ipv4Addr::new(192, 168, 31, 63)),
+        };
+        assert_eq!(inv.display_ipv4(), inv.default_v4);
+        assert!(inv.contains_peer("10.3.2.1".parse().unwrap()));
+        assert!(!inv.contains_peer("10.199.0.2".parse().unwrap()));
+        inv.default_v4 = Some(Ipv4Addr::new(10, 199, 0, 1));
+        assert_eq!(inv.display_ipv4(), Some(Ipv4Addr::new(10, 1, 2, 3)));
+        assert_eq!(LanInventory::default().display_ipv4(), None);
+        for name in ["P2PNet", "utun5", "Work VPN", "vEthernet", "WireGuard"] {
+            assert!(is_virtual_or_tun_interface_name(name));
+        }
+    }
 
     #[test]
     fn classifies_physical_vs_tun_and_detects_fake_ip() {

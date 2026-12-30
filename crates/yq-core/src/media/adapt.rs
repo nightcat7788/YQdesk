@@ -115,6 +115,7 @@ pub struct AdaptView {
     pub queue_frames: f32,
     pub cuts: u32,
     pub climbs: u32,
+    /// Rebuild requests, including the one-off recovery cut.
     pub rebuilds: u32,
     pub episodes: u32,
 }
@@ -230,6 +231,10 @@ impl AdaptController {
         self.sync_tier_to_bitrate();
         self.tier_entered_ns = Some(now_ns);
         self.episodes = self.episodes.saturating_add(1);
+        // The sender also issues an encoder rebuild on this path. Include
+        // that request in telemetry, but keep recovery outside the normal
+        // rate-limit window (record_rebuild also debits that budget).
+        self.rebuilds = self.rebuilds.saturating_add(1);
     }
 
     pub fn decision_now(&self) -> Decision {
@@ -766,5 +771,23 @@ mod tests {
         assert_eq!(ctrl.view().scale, ScaleTier::Full);
         assert_eq!(ctrl.view().bitrate_kbps, 8_000);
         assert_eq!(ctrl.view().fps_cap, 0);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn a_recovery_rebuild_is_visible_without_spending_the_ladder_budget() {
+        let mut ctrl = AdaptController::new(AdaptConfig {
+            bitrate_kbps: 8000,
+            scaled_rebuild: false,
+        });
+        ctrl.recovery_cut(1_000_000_000, 4000);
+        assert_eq!(ctrl.view().episodes, 1);
+        assert_eq!(ctrl.view().rebuilds, 1);
+        assert!(ctrl.rebuild_times.is_empty());
+        assert_eq!(ctrl.decision_now().bitrate_kbps, 4000);
     }
 }

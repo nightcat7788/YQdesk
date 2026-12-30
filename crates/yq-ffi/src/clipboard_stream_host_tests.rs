@@ -427,9 +427,9 @@ async fn smart_dual_mode_virtual_resumable_hint_and_clipboard_pull_resumable_mou
     use yq_core::file::{FileEngine, FileEngineConfig, FileEvent, FileTransport};
     use yq_core::protocol::{
         ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD,
-        FEATURE_ULTRA_FILE_TRANSFER, FEATURE_VIRTUAL_CLIPBOARD, permission,
+        FEATURE_ULTRA_FILE_TRANSFER, FEATURE_VIRTUAL_CLIPBOARD, our_features, permission,
     };
-    use yq_core::testutil::connected_pair_with_permission;
+    use yq_core::testutil::connected_pair_announcing_with_endpoints;
     use yq_core::transport::Incoming;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -440,8 +440,13 @@ async fn smart_dual_mode_virtual_resumable_hint_and_clipboard_pull_resumable_mou
     std::fs::create_dir_all(&rem_recv).unwrap();
     std::fs::create_dir_all(&src_root).unwrap();
 
-    let (controlled_sess, controller_sess) =
-        connected_pair_with_permission(permission::CONTROL).await;
+    let (controlled_sess, controller_sess, [remote, local]) =
+        connected_pair_announcing_with_endpoints(
+            permission::CONTROL,
+            our_features(),
+            our_features(),
+        )
+        .await;
     let deadline = Instant::now() + Duration::from_secs(3);
     while !controller_sess
         .peer_features()
@@ -752,11 +757,17 @@ async fn smart_dual_mode_virtual_resumable_hint_and_clipboard_pull_resumable_mou
         FEATURE_RICH_CLIPBOARD,
         FEATURE_VIRTUAL_CLIPBOARD,
     );
-    for h in [
+    let tasks = [
         lw_task, ctrl_vpump, rem_vpump, r1, r2, t_c_ctrl, t_c_str, t_c_ev, t_r_ctrl, t_r_str,
-    ] {
+    ];
+    for h in &tasks {
         h.abort();
     }
+    for h in tasks {
+        let _ = h.await;
+    }
+    controlled_sess.close().await;
+    tokio::join!(remote.close(), local.close());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

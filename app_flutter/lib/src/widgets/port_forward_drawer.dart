@@ -21,21 +21,9 @@ class _PortServicePreset {
 }
 
 const List<_PortServicePreset> _kPortServicePresets = <_PortServicePreset>[
-  _PortServicePreset(
-    port: 3000,
-    label: 'Web 3000',
-    icon: Icons.web_rounded,
-  ),
-  _PortServicePreset(
-    port: 8080,
-    label: 'HTTP 8080',
-    icon: Icons.http_rounded,
-  ),
-  _PortServicePreset(
-    port: 22,
-    label: 'SSH 22',
-    icon: Icons.terminal_rounded,
-  ),
+  _PortServicePreset(port: 3000, label: 'Web 3000', icon: Icons.web_rounded),
+  _PortServicePreset(port: 8080, label: 'HTTP 8080', icon: Icons.http_rounded),
+  _PortServicePreset(port: 22, label: 'SSH 22', icon: Icons.terminal_rounded),
   _PortServicePreset(
     port: 3389,
     label: 'RDP 3389',
@@ -207,8 +195,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
       });
     } else {
       setState(() {
-        _validationError =
-            res.message.isNotEmpty ? res.message : '添加端口映射规则失败';
+        _validationError = res.message.isNotEmpty ? res.message : '添加端口映射规则失败';
       });
     }
   }
@@ -225,9 +212,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
         ? const BorderRadius.horizontal(left: Radius.circular(18))
         : const BorderRadius.vertical(top: Radius.circular(18));
     final specular = YqTheme.glassSpecularHighlight(isDark);
-    final surfaceFill = isDark
-        ? const Color(0xF017181B)
-        : const Color(0xF5FCFBF9);
+    final surfaceFill = p.sidebarBg.withAlpha(isDark ? 240 : 245);
 
     final panel = ClipRRect(
       borderRadius: radius,
@@ -267,9 +252,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                             width: 28,
                             height: 28,
                             decoration: BoxDecoration(
-                              gradient: const LinearGradient(
-                                colors: [Color(0xFFF97316), Color(0xFFEA580C)],
-                              ),
+                              gradient: YqTheme.uuAccentGradient,
                               borderRadius: BorderRadius.circular(8),
                             ),
                             child: const Icon(
@@ -322,11 +305,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                 isWarn: true,
                               )
                             else if (!widget.session.portForwardSupported)
-                              _infoStrip(
-                                '远端节点暂不支持端口映射协议',
-                                p: p,
-                                isWarn: true,
-                              )
+                              _infoStrip('远端节点暂不支持端口映射协议', p: p, isWarn: true)
                             else
                               _infoStrip(
                                 '通过 QUIC 多路复用加密隧道将远端端口安全映射到本机 127.0.0.1',
@@ -371,8 +350,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                     spacing: 6,
                                     runSpacing: 5,
                                     children: [
-                                      for (final preset
-                                          in _kPortServicePresets)
+                                      for (final preset in _kPortServicePresets)
                                         _PresetServiceChip(
                                           key: Key('pf_preset_${preset.port}'),
                                           preset: preset,
@@ -397,7 +375,6 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                     decoration: _fieldDecoration(
                                       '规则备注（可选，如：远端 Web 服务）',
                                       p: p,
-                                      isDark: isDark,
                                     ),
                                   ),
                                   const SizedBox(height: 7),
@@ -417,7 +394,6 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                           decoration: _fieldDecoration(
                                             '本机端口 (1..65535)',
                                             p: p,
-                                            isDark: isDark,
                                           ),
                                         ),
                                       ),
@@ -438,7 +414,6 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                           decoration: _fieldDecoration(
                                             '远端端口 (1..65535)',
                                             p: p,
-                                            isDark: isDark,
                                           ),
                                         ),
                                       ),
@@ -462,7 +437,6 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                           decoration: _fieldDecoration(
                                             '远端目标主机',
                                             p: p,
-                                            isDark: isDark,
                                           ),
                                         ),
                                       ),
@@ -470,9 +444,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                       FilledButton.icon(
                                         key: const Key('pf_add_btn'),
                                         style: FilledButton.styleFrom(
-                                          backgroundColor: const Color(
-                                            0xFFEA580C,
-                                          ),
+                                          backgroundColor: YqTheme.actionFill,
                                           foregroundColor: Colors.white,
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 13,
@@ -665,7 +637,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                 icon: Icon(
                   Icons.delete_outline_rounded,
                   size: 16,
-                  color: p.errorBorder,
+                  color: p.errorFg,
                 ),
               ),
             ],
@@ -684,7 +656,8 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                   child: InkWell(
                     key: Key('pf_copy_addr_${rule.id}'),
                     borderRadius: BorderRadius.circular(999),
-                    onTap: () => unawaited(_copyLocalAddress(rule.id, localAddr)),
+                    onTap: () =>
+                        unawaited(_copyLocalAddress(rule.id, localAddr)),
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 160),
                       padding: const EdgeInsets.symmetric(
@@ -818,10 +791,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
           opacity: clampedOpacity,
           child: Transform.translate(
             offset: Offset(0, (1.0 - t) * 14.0),
-            child: Transform.scale(
-              scale: 0.965 + 0.035 * t,
-              child: child,
-            ),
+            child: Transform.scale(scale: 0.965 + 0.035 * t, child: child),
           ),
         );
       },
@@ -829,12 +799,8 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
     );
   }
 
-  InputDecoration _fieldDecoration(
-    String hint, {
-    required YqPalette p,
-    required bool isDark,
-  }) {
-    final brand = isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
+  InputDecoration _fieldDecoration(String hint, {required YqPalette p}) {
+    final brand = p.navActiveFg;
     return InputDecoration(
       isDense: true,
       filled: true,
@@ -857,11 +823,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
     );
   }
 
-  Widget _infoStrip(
-    String text, {
-    required YqPalette p,
-    bool isWarn = false,
-  }) {
+  Widget _infoStrip(String text, {required YqPalette p, bool isWarn = false}) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
@@ -908,14 +870,9 @@ class _PresetServiceChipState extends State<_PresetServiceChip> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final active = widget.selected;
-    final activeBg = isDark
-        ? const Color(0xFF2B190E)
-        : const Color(0xFFFFF3EB);
-    final activeFg = isDark
-        ? const Color(0xFFFDBA74)
-        : const Color(0xFFC2410C);
+    final activeBg = p.navActiveBg;
+    final activeFg = p.navActiveFg;
     final fg = !widget.enabled
         ? p.textMuted.withAlpha(120)
         : (active ? activeFg : p.textPrimary);
@@ -943,7 +900,7 @@ class _PresetServiceChipState extends State<_PresetServiceChip> {
               borderRadius: BorderRadius.circular(999),
               border: Border.all(
                 color: active
-                    ? const Color(0xFFEA580C)
+                    ? p.navActiveBorder
                     : (_hovered && widget.enabled ? p.borderStrong : p.border),
               ),
             ),
@@ -1001,11 +958,7 @@ class _RuleMetricChip extends StatelessWidget {
                 fontSize: 10.8,
                 fontWeight: FontWeight.w600,
               )
-            : TextStyle(
-                color: fg,
-                fontSize: 10.8,
-                fontWeight: FontWeight.w700,
-              ),
+            : TextStyle(color: fg, fontSize: 10.8, fontWeight: FontWeight.w700),
       ),
     );
   }

@@ -11,6 +11,9 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
 use crate::protocol::ALPN;
 use crate::transport::cc_delay::DelayConfig;
 
+mod restricted;
+pub use restricted::build_restricted_endpoint;
+
 /// How long `build_endpoint` waits for a relayed endpoint to come online.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -222,10 +225,19 @@ pub(crate) fn transport_config(
             // the pub const constructor `VarInt::from_u32`
             // (varint.rs:27-29).
             let mut ack = AckFrequencyConfig::default();
+            // Keep the per-packet ACK request and cap the delay the peer
+            // can add to loss probes when a small flight ends in a hole.
+            ack.max_ack_delay(Some(Duration::from_millis(2)));
             ack.ack_eliciting_threshold(VarInt::from_u32(0)); // 0 = ack every packet at once
             ack
         }))
         .initial_rtt(Duration::from_millis(100))
+        // A burst can span eight interleaved stripes. On jittery paths a
+        // short RTT sample and a few out-of-order ACKs can otherwise trigger
+        // redundant retransmissions and repeated congestion window cuts.
+        // This tunes QUIC loss inference, not the deadlines for video frames.
+        .packet_threshold(8)
+        .time_threshold(1.5)
         .congestion_controller_factory(cfg.cc.factory())
         .build())
 }

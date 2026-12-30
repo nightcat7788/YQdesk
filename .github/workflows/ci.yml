@@ -100,6 +100,24 @@ jobs:
       - run: cargo check -p yq-core --all-targets --features testutil --target ${{ matrix.target }}
       - run: cargo check -p yq-cli --all-targets --target ${{ matrix.target }}
 
+  mac-host:
+    name: Build macOS host and verify embedded FFI
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: cargo test --locked -p yq-ffi --lib mac_desktop
+      - run: bash tools/build-macos-host.sh
+
   flutter:
     name: Flutter analyze and test
     runs-on: ubuntu-latest

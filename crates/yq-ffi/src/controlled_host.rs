@@ -14,7 +14,7 @@ use yq_core::port_forward::run_controlled_port_forward;
 use yq_core::protocol::{
     ColorMode, ControlMessage, DisplayInfo, FEATURE_CURSOR_SHAPE, FEATURE_GAMEPAD,
     FEATURE_HIGH_FPS, FEATURE_MULTI_DISPLAY, FEATURE_TRUE_COLOR_444, QualityTier, RejectReason,
-    our_features, permission,
+    permission,
 };
 use yq_core::settings::{PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
@@ -61,7 +61,6 @@ use yq_core::media::send::{SenderConfig, SenderHandle, SenderSnapshot, run_sende
 use yq_core::platform::{InputInjector, PlatformError};
 #[cfg(windows)]
 use yq_core::protocol::{AUDIO_CODEC_OPUS, AudioFormat, InputKind};
-#[cfg(windows)]
 use yq_core::transport::Incoming;
 #[cfg(windows)]
 use yq_platform_windows::audio_capture::LoopbackCapture;
@@ -236,7 +235,6 @@ impl ControlledBridge {
     }
 
     pub fn reload_presence(&self) {
-        crate::relay_resolver::invalidate_relay_cache();
         self.presence_reload_tx
             .send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -433,12 +431,9 @@ async fn run_controlled_host(
 
         // While YQdeskService is active (`delegated == true`), NEVER bind a
         // duplicate controlled `iroh::Endpoint` with the same `secret_key`!
-        // Holding an endpoint with the same key evicts YQdeskService on the
-        // relay server and rejects incoming connections with `Busy`.
+        // Only the active owner may publish and accept incoming sessions.
         if *service_delegated_rx.borrow_and_update() {
-            tracing::info!(
-                "系统服务已托管被控端：桌面端释放自身 iroh 端点，避免同密钥抢占中继或拒接 Busy"
-            );
+            tracing::info!("系统服务已托管被控端，桌面端释放重复的监听端点");
             state.update(|s| {
                 s.discovery_status = "局域网发现已交由系统服务托管".to_owned();
                 s.ticket.clear();
@@ -447,7 +442,6 @@ async fn run_controlled_host(
             let presence_task = tokio::spawn(run_presence_supervisor(
                 data_dir.clone(),
                 secret_key.clone(),
-                None,
                 None,
                 Arc::clone(&state),
                 Arc::clone(&controlling_short_id),
@@ -500,7 +494,7 @@ async fn run_controlled_host(
             continue;
         }
 
-        // Wait before even resolving a relay or creating the directory presence
+        // Wait before binding the endpoint or creating the directory presence
         // task. A network edit can reload this loop while setup is still open.
         if state.lock().needs_access_setup {
             tokio::select! {
@@ -511,19 +505,27 @@ async fn run_controlled_host(
             continue;
         }
 
-        // Build endpoint: prefer configured self-hosted relay (with N0 fallback)
-        // and BBRv3 congestion control; degrade cleanly if offline. Race against
-        // shutdown so rapid teardown never blocks.
-        let (node, initial_custom_relay) = match crate::relay_resolver::build_controlled_endpoint(
-            &data_dir,
-            &secret_key,
-            &mut shutdown_rx,
-        )
-        .await
-        {
-            None => return,
-            Some(Ok(pair)) => pair,
-            Some(Err(err)) => {
+        let mut settings = yq_core::settings::SettingsStore::open(&data_dir)
+            .and_then(|s| s.load())
+            .unwrap_or_default();
+        settings.network_route_mode = state.lock().network_route_mode.clone();
+        let bind = crate::intranet::effective_physical_bind_addr(
+            &settings,
+            crate::gnb_host::load_gnb_settings(&data_dir).enabled || state.lock().gnb.running,
+        );
+        let route_cache = lan_cache.clone().unwrap_or_default();
+        let node = match tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            built = crate::intranet::build(
+                crate::intranet::Scope::Incoming,
+                Arc::clone(&state),
+                Arc::clone(&route_cache),
+                &secret_key,
+                bind,
+            ) => built,
+        } {
+            Ok(node) => node,
+            Err(err) => {
                 tracing::error!(error = %err, "无法建立被控端端点");
                 state.update(|s| {
                     s.footer_status = format!("网络端点启动失败：{err}");
@@ -551,7 +553,6 @@ async fn run_controlled_host(
             data_dir.clone(),
             secret_key.clone(),
             Some(node.endpoint.clone()),
-            initial_custom_relay,
             Arc::clone(&state),
             Arc::clone(&controlling_short_id),
             lan_cache.clone(),
@@ -574,17 +575,29 @@ async fn run_controlled_host(
 
         // Controller-side active LAN scanner (runs whenever lan_discovery == true,
         // independent of service_delegated or directory server configuration).
-        let lan_scanner_task = lan_cache.clone().map(|cache| {
-            tokio::spawn(run_lan_scanner(
-                Some(node.endpoint.clone()),
-                node.addr.id,
-                data_dir.clone(),
-                Arc::clone(&state),
-                Arc::clone(&controlling_short_id),
-                cache,
-                epoch_shut_rx.clone(),
+        let lan_scanner_task = if service_ctx.is_some() {
+            Some(tokio::spawn(
+                crate::presence_host::run_agent_overlay_scanner(
+                    node.endpoint.clone(),
+                    Arc::clone(&state),
+                    route_cache,
+                    epoch_shut_rx.clone(),
+                    presence_reload_rx.clone(),
+                ),
             ))
-        });
+        } else {
+            lan_cache.clone().map(|cache| {
+                tokio::spawn(run_lan_scanner(
+                    Some(node.endpoint.clone()),
+                    node.addr.id,
+                    data_dir.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&controlling_short_id),
+                    cache,
+                    epoch_shut_rx.clone(),
+                ))
+            })
+        };
 
         let offer = VideoOffer {
             display: DisplayInfo {
@@ -607,12 +620,12 @@ async fn run_controlled_host(
                 break;
             }
 
-            // Rotate ticket if missing, expiring soon, or the endpoint's home relay changed.
+            // Rotate ticket if missing, expiring soon, or the advertised listener addresses changed.
             let must_renew = match current_ticket.as_ref() {
                 None => true,
                 Some(t) => {
                     ticket_remaining(t) < RENEW_AHEAD
-                        || !t.addr.relay_urls().eq(node.endpoint.addr().relay_urls())
+                        || t.addr != crate::intranet::advertised(&state, node.endpoint.addr())
                 }
             };
             if must_renew && let Ok(t) = issue_fresh_ticket(&node, &tokens, &state) {
@@ -754,7 +767,12 @@ async fn run_controlled_host(
                     }
                     current_ticket = None;
                 }
-                Ok(AcceptOutcome::Busy) | Ok(AcceptOutcome::Rejected(_)) => {
+                Ok(outcome @ (AcceptOutcome::Busy | AcceptOutcome::Rejected(_))) => {
+                    let reason = match outcome {
+                        AcceptOutcome::Rejected(reason) => crate::FailureReason::rejection(&reason),
+                        _ => crate::FailureReason::Busy,
+                    };
+                    tracing::info!(reason = %reason.code(), "入站连接未获授权");
                     state.update(|s| s.prompt = None);
                 }
                 Err(AcceptError::Timeout) => {
@@ -789,7 +807,7 @@ fn issue_fresh_ticket(
     state: &Arc<AppState>,
 ) -> Result<Ticket, String> {
     let token = generate_token().map_err(|e| format!("生成票据令牌失败：{e}"))?;
-    let addr = node.endpoint.addr();
+    let addr = crate::intranet::advertised(state, node.endpoint.addr());
     let ticket = new_ticket(addr, token, TICKET_TTL).map_err(|e| format!("创建票据失败：{e}"))?;
     tokens.insert(token, ticket.expires_unix_ms);
     let encoded = ticket.encode_to_string();
@@ -896,6 +914,14 @@ async fn accept_round(
     #[cfg(not(windows))]
     let host_codecs = vec![yq_core::protocol::Codec::H264];
 
+    #[cfg(target_os = "macos")]
+    let offer = crate::mac_host::offer(offer);
+    // The Mac sends its nonempty announcement after installing the
+    // pause/resume subscriber, so the first desktop request isn't lost.
+    #[cfg(target_os = "macos")]
+    let features = 0;
+    #[cfg(not(target_os = "macos"))]
+    let features = yq_core::protocol::our_features();
     accept_controller_auth_codecs(
         node,
         offer,
@@ -903,7 +929,7 @@ async fn accept_round(
         busy,
         tokens.clone(),
         hooks,
-        our_features(),
+        features,
     )
     .await
 }
@@ -937,6 +963,11 @@ async fn run_controlled_session(
     }
     #[cfg(not(windows))]
     {
+        let mut control = session.subscribe_control();
+        #[cfg(target_os = "macos")]
+        let desktop = crate::mac_host::Desktop::new(Arc::clone(&session)).await;
+        #[cfg(target_os = "macos")]
+        let input = desktop.can_input.then(|| desktop.input.clone());
         let health_summary = crate::service_ipc::collect_local_health();
         if !health_summary.is_empty() {
             let _ = session
@@ -959,8 +990,24 @@ async fn run_controlled_session(
         );
         let incoming_session = Arc::clone(&session);
         let incoming_task = tokio::spawn(async move {
+            #[cfg(target_os = "macos")]
+            let mut readers = tokio::task::JoinSet::new();
             loop {
                 match incoming_session.next_incoming().await {
+                    #[cfg(target_os = "macos")]
+                    Ok(Some(Incoming::Input(mut recv))) => {
+                        // A single datagram reader, owned by this connection.
+                        while readers.try_join_next().is_some() {}
+                        if let Some(injector) = input.as_ref().filter(|_| readers.is_empty()) {
+                            readers.spawn(yq_core::input::run_input(
+                                Arc::clone(&incoming_session),
+                                recv,
+                                Box::new(injector.clone()),
+                            ));
+                        } else {
+                            let _ = recv.stop(0u32.into());
+                        }
+                    }
                     Ok(Some(Incoming::File(recv))) => {
                         if let Err(err) = file_streams_tx.try_send(recv) {
                             let mut recv = err.into_inner();
@@ -972,7 +1019,6 @@ async fn run_controlled_session(
                 }
             }
         });
-        let mut control = session.subscribe_control();
         let (mut term_host, mut term_rx) =
             ControlledTerminalHost::new_with_service(data_dir.clone(), service_ctx.clone());
         let lost = loop {
@@ -994,6 +1040,8 @@ async fn run_controlled_session(
                     term_host.forward_event(&session, ev).await;
                 }
                 msg = control.recv() => match msg {
+                    #[cfg(target_os = "macos")]
+                    Ok(ControlMessage::SetVideoPaused { paused }) => desktop.pause(paused),
                     Ok(ControlMessage::WolRelayRequest { mac, broadcast }) => {
                         let s = Arc::clone(&session);
                         tokio::spawn(async move {
@@ -1055,10 +1103,16 @@ async fn run_controlled_session(
                         let _ = term_host.handle_control_message(&session, other).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // A lost pause must fail closed.
+                        #[cfg(target_os = "macos")]
+                        desktop.pause(true);
+                    }
                 }
             }
         };
+        #[cfg(target_os = "macos")]
+        drop(desktop);
         let _ = pf_stop_tx.send(true);
         incoming_task.abort();
         file_task.abort();

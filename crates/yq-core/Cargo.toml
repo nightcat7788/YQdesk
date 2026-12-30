@@ -12,14 +12,15 @@ opus = ["dep:opus"]
 # The impaired link is an iroh custom transport: three of iroh's own
 # dependencies become ours, to name its types. All are in the lock file.
 testutil = [
-    "iroh/unstable-custom-transports",
     "dep:iroh-base",
     "dep:noq-udp",
     "dep:n0-watcher",
 ]
 
 [dependencies]
-iroh.workspace = true
+# The restricted endpoint uses iroh's PathSelector to pin an approved IP path.
+iroh = { workspace = true, features = ["unstable-custom-transports"] }
+futures-core.workspace = true
 iroh-base = { workspace = true, optional = true }
 noq-udp = { workspace = true, optional = true }
 n0-watcher = { workspace = true, optional = true }
@@ -46,7 +47,7 @@ flate2.workspace = true
 if-addrs = "0.15"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile.workspace = true

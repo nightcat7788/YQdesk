@@ -41,52 +41,117 @@ bool _isForbiddenLegacyBlueOrCyan(Color color) {
   return bannedBlueCyan.contains(color.toARGB32());
 }
 
+double _contrast(Color foreground, Color background) {
+  final fg = foreground.computeLuminance() + 0.05;
+  final bg = background.computeLuminance() + 0.05;
+  return fg > bg ? fg / bg : bg / fg;
+}
+
 void main() {
-  test('YqPalette.dark (Titanium Graphite) and YqPalette.light (Warm Sandstone) match exact Signal Amber tokens and ban legacy blue/cyan/purple', () {
-    expect(YqTheme.primary, const Color(0xFFEA580C));
-    expect(YqTheme.primaryDark, const Color(0xFFC2410C));
+  test('Small labels and controls stay legible on both surfaces', () {
+    for (final theme in [YqTheme.light(), YqTheme.dark()]) {
+      final p = theme.extension<YqPalette>()!;
+      final scheme = theme.colorScheme;
+      final button = theme.filledButtonTheme.style!;
+      for (final pair in [
+        (p.navActiveFg, p.navActiveBg),
+        (p.infoFg, p.infoBg),
+        (p.warnFg, p.warnBg),
+        (p.okFg, p.okBg),
+        (p.errorFg, p.errorBg),
+        (scheme.onPrimary, scheme.primary),
+        (scheme.onSecondary, scheme.secondary),
+        (scheme.onError, scheme.error),
+        (Colors.white, YqTheme.dangerFill),
+        (
+          YqTheme.emeraldBright,
+          Color.alphaBlend(
+            YqTheme.emeraldBright.withAlpha(42),
+            YqPalette.dark.cardBg,
+          ),
+        ),
+        for (final c in YqTheme.uuAccentGradient.colors) (Colors.white, c),
+        for (final state in [
+          <WidgetState>{},
+          {WidgetState.hovered},
+          {WidgetState.pressed},
+        ])
+          (
+            button.foregroundColor!.resolve(state)!,
+            button.backgroundColor!.resolve(state)!,
+          ),
+        for (final surface in [
+          p.cardBg,
+          p.canvasBg,
+          p.cardSubtleBg,
+          p.cardHoverBg,
+        ])
+          for (final fg in [
+            p.textPrimary,
+            p.textSecondary,
+            p.textMuted,
+            scheme.primary,
+          ])
+            (fg, surface),
+      ]) {
+        expect(
+          _contrast(pair.$1, pair.$2),
+          greaterThanOrEqualTo(4.5),
+          reason: '${theme.brightness} $pair',
+        );
+      }
+    }
+  });
+
+  test('Light and dark themes use muted blue-grey and exclude legacy neon colors', () {
+    expect(YqTheme.primary, const Color(0xFF476997));
+    expect(YqTheme.primaryDark, const Color(0xFF34547E));
+    expect(YqTheme.primaryHover, const Color(0xFF8EAFDA));
+    expect(YqTheme.actionFill, const Color(0xFF466995));
 
     const dark = YqPalette.dark;
-    expect(dark.canvasBg, const Color(0xFF111214));
+    expect(dark.canvasBg, const Color(0xFF15191F));
     expect(dark.canvasBg, isNot(const Color(0xFF000000)));
-    expect(dark.sidebarBg, const Color(0xFF17181B));
-    expect(dark.cardBg, const Color(0xFF1B1C20));
-    expect(dark.cardSubtleBg, const Color(0xFF141518));
-    expect(dark.cardHoverBg, const Color(0xFF23252B));
-    expect(dark.border, const Color(0xFF2A2C32));
-    expect(dark.borderStrong, const Color(0xFF3F424B));
-    expect(dark.textPrimary, const Color(0xFFF4F4F5));
-    expect(dark.textSecondary, const Color(0xFFA1A1AA));
-    expect(dark.textMuted, const Color(0xFF71717A));
-    expect(dark.navActiveBg, const Color(0xFF2B190E));
-    expect(dark.navActiveBorder, const Color(0xFFEA580C));
-    expect(dark.navActiveFg, const Color(0xFFFDBA74));
-    expect(dark.infoBg, const Color(0xFF26180E));
-    expect(dark.infoBorder, const Color(0xFFF97316));
-    expect(dark.infoFg, const Color(0xFFFED7AA));
-    expect(dark.okBg, const Color(0xFF0A2118));
-    expect(dark.okBorder, const Color(0xFF10B981));
-    expect(dark.okFg, const Color(0xFF6EE7B7));
+    expect(dark.sidebarBg, const Color(0xFF1B2027));
+    expect(dark.cardBg, const Color(0xFF212730));
+    expect(dark.cardSubtleBg, const Color(0xFF191E25));
+    expect(dark.cardHoverBg, const Color(0xFF29323E));
+    expect(dark.border, const Color(0xFF303944));
+    expect(dark.borderStrong, const Color(0xFF455263));
+    expect(dark.textPrimary, const Color(0xFFE9EEF5));
+    expect(dark.textSecondary, const Color(0xFFB1BDCC));
+    expect(dark.textMuted, const Color(0xFF929FB0));
+    expect(dark.navActiveBg, const Color(0xFF2A3A50));
+    expect(dark.navActiveBorder, const Color(0xFF425C7B));
+    expect(dark.navActiveFg, const Color(0xFFB4CEEF));
+    expect(dark.infoBg, const Color(0xFF253445));
+    expect(dark.infoBorder, const Color(0xFF4C6582));
+    expect(dark.infoFg, const Color(0xFFB4CEEF));
+    expect(dark.okBg, const Color(0xFF203732));
+    expect(dark.okBorder, const Color(0xFF41665B));
+    expect(dark.okFg, const Color(0xFF90C6B6));
 
     const light = YqPalette.light;
-    expect(light.canvasBg, const Color(0xFFF6F5F2));
-    expect(light.sidebarBg, const Color(0xFFFCFBF9));
+    expect(light.canvasBg, const Color(0xFFF4F6F9));
+    expect(light.sidebarBg, const Color(0xFFFBFCFE));
     expect(light.cardBg, const Color(0xFFFFFFFF));
-    expect(light.cardSubtleBg, const Color(0xFFF1EFEA));
-    expect(light.cardHoverBg, const Color(0xFFEAE7E0));
-    expect(light.border, const Color(0xFFE4E2DC));
-    expect(light.borderStrong, const Color(0xFFC8C5BC));
-    expect(light.textPrimary, const Color(0xFF18181B));
-    expect(light.textSecondary, const Color(0xFF52525B));
-    expect(light.textMuted, const Color(0xFF71717A));
-    expect(light.navActiveBg, const Color(0xFFFFF3EB));
-    expect(light.navActiveBorder, const Color(0xFFEA580C));
-    expect(light.navActiveFg, const Color(0xFFC2410C));
-    expect(light.infoBg, const Color(0xFFFFF3EB));
-    expect(light.infoBorder, const Color(0xFFEA580C));
-    expect(light.infoFg, const Color(0xFF9A3412));
+    expect(light.cardSubtleBg, const Color(0xFFF1F4F8));
+    expect(light.cardHoverBg, const Color(0xFFE9EFF6));
+    expect(light.border, const Color(0xFFDFE5ED));
+    expect(light.borderStrong, const Color(0xFFC1CCDB));
+    expect(light.textPrimary, const Color(0xFF202B3A));
+    expect(light.textSecondary, const Color(0xFF4F6074));
+    expect(light.textMuted, const Color(0xFF5C6B80));
+    expect(light.navActiveBg, const Color(0xFFE6EEF9));
+    expect(light.navActiveBorder, const Color(0xFFBDCEE4));
+    expect(light.navActiveFg, const Color(0xFF34547E));
+    expect(light.infoBg, const Color(0xFFEFF4FA));
+    expect(light.infoBorder, const Color(0xFFC3D3E6));
+    expect(light.infoFg, const Color(0xFF385A82));
 
     final inspectedColors = <Color>[
+      YqTheme.actionFill,
+      YqTheme.primaryHover,
       YqTheme.primary,
       YqTheme.primaryDark,
       YqTheme.emerald,
@@ -344,8 +409,9 @@ void main() {
           }
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
-          expect(find.text('QUIC · 低延迟就绪'), findsOneWidget);
-          expect(find.text('GNB 直连'), findsOneWidget);
+          expect(find.text('在线'), findsOneWidget);
+          expect(find.text('QUIC · 低延迟就绪'), findsNothing);
+          expect(find.text('GNB 可用'), findsOneWidget);
           expect(find.text('10.199.0.2'), findsOneWidget);
 
           final listBtn = find.byKey(const Key('devices_view_list_btn'));

@@ -247,6 +247,66 @@ async fn p_frames_are_held_until_stream_report_confirms_then_release_cleanly() {
 }
 
 #[tokio::test]
+async fn ack_releases_the_last_capture_even_if_the_screen_stops_changing() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let mut sender = run_sender(
+        remote,
+        capture,
+        RecordingIrEncoder {
+            caps: EncoderCapabilities::default(),
+            ledger: Arc::default(),
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    session
+        .send_control(ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 1,
+            ..StreamReport::default()
+        }))
+        .await
+        .unwrap();
+    for after_seq in 0..3 {
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq })
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while sender.snapshot.borrow().recovery_episodes == 0 {
+            sender.snapshot.changed().await.unwrap();
+        }
+        while sender.snapshot.borrow().held_frames < 2 {
+            control.push_frame();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("recovery must start before the hold deadline");
+    let last_key = sender.snapshot.borrow().last_seq_sent;
+    session
+        .send_control(ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 4096,
+            last_keyframe_seq: last_key,
+            ..StreamReport::default()
+        }))
+        .await
+        .unwrap();
+    // No push_frame after the ACK. A paused desktop might not change again.
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while sender.snapshot.borrow().last_seq_sent == last_key {
+            sender.snapshot.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("last update stranded until the next capture");
+    assert_eq!(sender.snapshot.borrow().last_seq_sent, last_key + 1);
+    sender.stop();
+    let _ = sender.join().await;
+}
+
+#[tokio::test]
 async fn a_hold_never_outlives_two_keyframe_deadlines() {
     let (remote, session) = connected_pair().await;
     let (capture, control) = FakeCapture::new(1920, 1080);
@@ -289,6 +349,22 @@ async fn a_hold_never_outlives_two_keyframe_deadlines() {
         }
     }
     let seq_after = sender.snapshot.borrow().last_seq_sent;
+    // Deltas encoded during the hold are not on the wire. The first frame
+    // that follows them must not reference any of those suppressed deltas.
+    let resumed = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let frame = session.next_frame_stream().await.unwrap().unwrap();
+            if frame.header.seq > seq_before_expire {
+                break frame.header;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        resumed.is_keyframe(),
+        "resumed on a dangling delta: {resumed:?}"
+    );
     sender.stop();
     let _ = sender.join().await;
     assert!(captured_mid, "hold should have engaged");

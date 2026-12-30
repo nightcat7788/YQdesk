@@ -62,6 +62,63 @@ fn click(seq: u32, down: bool) -> InputEvent {
 }
 
 #[tokio::test]
+async fn receipt_requires_opt_in_and_successful_input_and_is_sent_only_once() {
+    use yq_core::protocol::FEATURE_INPUT_RECEIPT;
+    for (flags, fail, expected) in [
+        (0, false, false),
+        (FEATURE_INPUT_RECEIPT, true, false),
+        (FEATURE_INPUT_RECEIPT, false, true),
+    ] {
+        let (host, client) =
+            yq_core::testutil::connected_pair_announcing(permission::CONTROL, flags, 0).await;
+        let mut rx = client.subscribe_control();
+        let (injector, task) = start_fake_input(&host);
+        if fail {
+            injector.fail_everything();
+        }
+        let mut stream = client.open_raw_uni(StreamKind::Input as u8).await.unwrap();
+        let release = InputEvent {
+            seq: 1,
+            t_ns: 1,
+            kind: InputKind::ReleaseAll,
+        };
+        write_input(&mut stream, &release).await.unwrap();
+        if !fail {
+            wait_events(&injector, 1).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                    .await
+                    .is_err()
+            );
+        }
+        for event in [key(2, true), key(3, false)] {
+            write_input(&mut stream, &event).await.unwrap();
+        }
+        stream.finish().unwrap();
+        let stats = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.injected, if fail { 0 } else { 3 });
+        if expected {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ControlMessage::FirstInputApplied
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.recv())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn events_reach_the_injector_in_order_and_release_on_end() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
     let (injector, task) = start_fake_input(&controlled);

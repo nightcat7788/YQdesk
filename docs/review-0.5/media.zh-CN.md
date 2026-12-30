@@ -2,7 +2,7 @@
 
 **优先解决两个问题。** 用户需要知道当前会话是否真的走了 GNB 内网。开发者需要知道卡顿发生在发送、网络、解码还是显示。先统一路径和帧时间的统计口径，再决定是否提高码率、减少拷贝或改变调度。
 
-评审基于 YQdesk 本地工作树和 open-remote 的 [cde297e](https://github.com/pepedd864/open-remote/tree/cde297effcdcad1f51556e9c8cffcb93df3fd3d2) 源码。下文引用历史试点数据，未在相同设备上实测两个产品的速度。各项改动和验收条件均为 0.5 建议。
+评审基于 YQdesk 本地工作树和 open-remote 的 [cde297e](https://github.com/pepedd864/open-remote/tree/cde297effcdcad1f51556e9c8cffcb93df3fd3d2) 源码。下文引用历史试点数据，未在相同设备上实测两个产品的速度。路径分析保留首轮审查背景。当前候选验收按[双线路策略](../network-dual-mode-routing.md)及[下一版计划](../YQDESK_0.5_RC1_PLAN.zh-CN.md)执行。
 
 ## 1. 先确认 GNB 承载了这次会话
 
@@ -31,7 +31,7 @@ GNB 虚拟地址只能说明覆盖网络的入口。声称底层点对点直达�
 | Windows 显示 | [提交记录](../../crates/yq-core/src/media/recv.rs#L1069)用于[计算 FPS](../../crates/yq-core/src/media/recv.rs#L1369-L1374)。[纹理释放](../../crates/yq-platform-windows/src/flutter_present.rs#L261-L280)提供消费反馈，[超过 200 ms 未确认](../../crates/yq-core/src/media/recv.rs#L1147-L1173)可用提交时间估计。 | 分列提交、消费确认和超时估计的样本数与间隔。真实屏幕响应另用高速摄影校准，避免将纹理释放时间等同于面板刷新时间。 |
 | Flutter 与 Android | [状态轮询](../../app_flutter/lib/src/bridge/yq_ffi_bridge.dart#L614-L626)约 200 ms 一次，[无变化跳过解析](../../app_flutter/lib/src/bridge/yq_ffi_bridge.dart#L890-L931)。Windows [纹理通知](../../app_flutter/windows/runner/yq_video_texture.cpp#L500-L512)独立运行。Android 约 8 ms 检查一次，[复制后异步投递](../../app_flutter/lib/src/bridge/yq_ffi_bridge.dart#L1704-L1779)，视频和音频在途上限分别为 3 和 6。 | 分别测 JSON 解析、界面构建与光栅耗时、每秒复制字节、平台通道等待。先缩小状态更新范围。仅在复制占比显著时试原生缓冲交接，要求归还确认、断开清理、队列上限和旧路径回退。 |
 
-open-remote 将[编码前积压控制](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/internal/agent/capture_flow.go#L42-L83)、[码率决策](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/internal/agent/bitrate_update.go#L70-L120)和[接收端过期帧处理](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/internal/viewer/frame_queue.go#L33-L70)分开。YQdesk 可以沿用这种分工。发送端有持续画面需求且确认速率稳定时才逐级探高，出现持续排队或 RTT 上升时先收缩。GNB、普通直连、中继分别记录探高后的收益与恢复时间。只凭内网标签提高上限会掩盖底层绕行、主机过载和弱网。
+open-remote 将[编码前积压控制](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/internal/agent/capture_flow.go#L42-L83)、[码率决策](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/internal/agent/bitrate_update.go#L70-L120)和[接收端过期帧处理](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/internal/viewer/frame_queue.go#L33-L70)分开。YQdesk 可以沿用这种分工。发送端有持续画面需求且确认速率稳定时才逐级探高，出现持续排队或 RTT 上升时先收缩。局域网直连和 GNB 跨网分别记录探高后的收益与恢复时间。只凭内网标签提高上限会掩盖底层绕行、主机过载和弱网。
 
 显示侧可参考 [Flutter 卡顿监测](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/apps/openremote/lib/logging/ui_jank_monitor.dart#L40-L78)和[恢复前台时重建基线](https://github.com/pepedd864/open-remote/blob/cde297effcdcad1f51556e9c8cffcb93df3fd3d2/apps/openremote/lib/pages/session/stream_stall_monitor.dart#L219-L231)。后台时长、主动暂停、静止桌面和活跃画面分别统计。保留 50 ms 下限和三帧规则，沿用 YQdesk [连续停顿判定](../../crates/yq-core/src/media/freeze.rs#L105-L141)，避免一次长停顿拉低观测帧率后，漏掉紧接着的第二次停顿。
 
@@ -54,7 +54,7 @@ open-remote 将[编码前积压控制](https://github.com/pepedd864/open-remote/
 
 ## 5. 分阶段验收
 
-1. **路径可信。** 分别验证普通自动选路、GNB 优先、探测过期、重拨成功、失败回退和断网恢复。每次切换对照已选路径与 HUD，要求误标 GNB 为零、旧线路样本串入新线路为零。把切换开始到首个可消费帧的间隔计入整场体验。
+1. **路径可信。** 分别验证局域网优先、局域网不通后走 GNB、探测过期、重拨成功、两路失效时停止和断网恢复。每次切换对照已选路径与 HUD，要求误标 GNB 为零、旧线路样本串入新线路为零。把切换开始到首个可消费帧的间隔计入整场体验。
 2. **保住现有测试。** 完整 Rust 工作区、Flutter 测试及 release 专项都要通过。[回环测试](../../crates/yq-core/tests/end_to_end_loopback.rs#L74-L90)维持 300 帧至少呈现 290 帧、每帧小于 40 ms、RTT 小于 5 ms。连续停顿和文件夹收发各重复十次，保留失败运行与原始日志，禁止放宽阈值。
-3. **分线路做配对测试。** 同一对设备、同一编码器、分辨率、码率上限和输入脚本，按实际 LAN、普通直连、GNB、中继分组。以 1080p60 为起点，交替运行旧版与候选版，每组至少八对。分别测试文字静止、快速滚动、持续运动、拖拽并传文件，再测 2% 丢包与 M4 抖动。硬件支持时补 4K 和多会话压力测试。
+3. **分线路做配对测试。** 同一对设备、同一编码器、分辨率、码率上限和输入脚本，按实选的局域网直连、GNB 跨网分组。以 1080p60 为起点，交替运行旧版与候选版，每组至少八对。分别测试文字静止、快速滚动、持续运动、拖拽并传文件，再测 2% 丢包与 M4 抖动。硬件支持时补 4K 和多会话压力测试。
 4. **按收益决定默认开关。** 每组报告首帧、帧间隔、输入响应的 p50/p95/p99、最长连续停顿、解码量、文件吞吐、CPU/GPU、内存峰值与移动端功耗。只接受目标场景 p99 改善，且同组最长停顿、输入 p95 和有效帧数的配对中位数无回退的方案。另要求文件校验一致、无卡键、只读模式无输入注入、断开后缓冲回收。证据不足时保留旧策略并标明未测环境。

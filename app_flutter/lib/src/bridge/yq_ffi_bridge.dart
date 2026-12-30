@@ -26,16 +26,14 @@ typedef _YqShutdownDart = void Function();
 typedef _YqGetStateNative = ffi.Pointer<Utf8> Function();
 typedef _YqGetStateDart = ffi.Pointer<Utf8> Function();
 
-typedef _YqGetStateSinceNative =
-    ffi.Pointer<Utf8> Function(
-      ffi.Uint64 lastRevision,
-      ffi.Pointer<ffi.Uint64> outRevision,
-    );
-typedef _YqGetStateSinceDart =
-    ffi.Pointer<Utf8> Function(
-      int lastRevision,
-      ffi.Pointer<ffi.Uint64> outRevision,
-    );
+typedef _YqGetStateSinceNative = ffi.Pointer<Utf8> Function(
+  ffi.Uint64 lastRevision,
+  ffi.Pointer<ffi.Uint64> outRevision,
+);
+typedef _YqGetStateSinceDart = ffi.Pointer<Utf8> Function(
+  int lastRevision,
+  ffi.Pointer<ffi.Uint64> outRevision,
+);
 
 typedef _YqDispatchNative = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8> cmd);
 typedef _YqDispatchDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8> cmd);
@@ -106,33 +104,29 @@ typedef _YqGamepadDart = void Function(
   int thumbRy,
 );
 
-typedef _YqAndroidPollVideoNative =
-    ffi.Int32 Function(
-      ffi.Pointer<ffi.Uint32> outMeta,
-      ffi.Pointer<ffi.Uint8> outBuf,
-      ffi.Size bufCap,
-    );
-typedef _YqAndroidPollVideoDart =
-    int Function(
-      ffi.Pointer<ffi.Uint32> outMeta,
-      ffi.Pointer<ffi.Uint8> outBuf,
-      int bufCap,
-    );
+typedef _YqAndroidPollVideoNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Uint32> outMeta,
+  ffi.Pointer<ffi.Uint8> outBuf,
+  ffi.Size bufCap,
+);
+typedef _YqAndroidPollVideoDart = int Function(
+  ffi.Pointer<ffi.Uint32> outMeta,
+  ffi.Pointer<ffi.Uint8> outBuf,
+  int bufCap,
+);
 
-typedef _YqAndroidPollAudioNative =
-    ffi.Int32 Function(
-      ffi.Pointer<ffi.Uint32> outRate,
-      ffi.Pointer<ffi.Uint16> outChannels,
-      ffi.Pointer<ffi.Uint8> outBuf,
-      ffi.Size bufCap,
-    );
-typedef _YqAndroidPollAudioDart =
-    int Function(
-      ffi.Pointer<ffi.Uint32> outRate,
-      ffi.Pointer<ffi.Uint16> outChannels,
-      ffi.Pointer<ffi.Uint8> outBuf,
-      int bufCap,
-    );
+typedef _YqAndroidPollAudioNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Uint32> outRate,
+  ffi.Pointer<ffi.Uint16> outChannels,
+  ffi.Pointer<ffi.Uint8> outBuf,
+  ffi.Size bufCap,
+);
+typedef _YqAndroidPollAudioDart = int Function(
+  ffi.Pointer<ffi.Uint32> outRate,
+  ffi.Pointer<ffi.Uint16> outChannels,
+  ffi.Pointer<ffi.Uint8> outBuf,
+  int bufCap,
+);
 
 class _YqNativeBindings {
   _YqNativeBindings(ffi.DynamicLibrary lib)
@@ -143,7 +137,9 @@ class _YqNativeBindings {
       getStateJson = lib.lookupFunction<_YqGetStateNative, _YqGetStateDart>(
         'yq_ffi_get_state_json',
       ),
-      getStateJsonSince = _tryLookupGetStateSince(lib),
+      getStateJsonSince = YqFfiBridge.selectSnapshotReader(
+        (symbol) => _tryLookupGetStateSince(lib, symbol),
+      ),
       dispatchJson = lib.lookupFunction<_YqDispatchNative, _YqDispatchDart>(
         'yq_ffi_dispatch_json',
       ),
@@ -175,10 +171,10 @@ class _YqNativeBindings {
     ffi.DynamicLibrary lib,
   ) {
     try {
-      return lib.lookupFunction<
-        _YqAndroidPollVideoNative,
-        _YqAndroidPollVideoDart
-      >('yq_ffi_android_poll_video_frame');
+      return lib
+          .lookupFunction<_YqAndroidPollVideoNative, _YqAndroidPollVideoDart>(
+            'yq_ffi_android_poll_video_frame',
+          );
     } catch (_) {
       return null;
     }
@@ -188,10 +184,10 @@ class _YqNativeBindings {
     ffi.DynamicLibrary lib,
   ) {
     try {
-      return lib.lookupFunction<
-        _YqAndroidPollAudioNative,
-        _YqAndroidPollAudioDart
-      >('yq_ffi_android_poll_audio_pcm');
+      return lib
+          .lookupFunction<_YqAndroidPollAudioNative, _YqAndroidPollAudioDart>(
+            'yq_ffi_android_poll_audio_pcm',
+          );
     } catch (_) {
       return null;
     }
@@ -207,10 +203,13 @@ class _YqNativeBindings {
     }
   }
 
-  static _YqGetStateSinceDart? _tryLookupGetStateSince(ffi.DynamicLibrary lib) {
+  static _YqGetStateSinceDart? _tryLookupGetStateSince(
+    ffi.DynamicLibrary lib,
+    String symbol,
+  ) {
     try {
       return lib.lookupFunction<_YqGetStateSinceNative, _YqGetStateSinceDart>(
-        'yq_ffi_get_state_json_since',
+        symbol,
       );
     } catch (_) {
       return null;
@@ -585,9 +584,10 @@ class YqFfiBridge extends ChangeNotifier {
     try {
       // Older runtimes could start accepting connections as part of init().
       // Confirm the consent-aware ABI before invoking any lifecycle method.
-      final accessVersion = library.lookupFunction<ffi.Uint32 Function(), int Function()>(
-        'yq_ffi_access_setup_version',
-      );
+      final accessVersion = library
+          .lookupFunction<ffi.Uint32 Function(), int Function()>(
+            'yq_ffi_access_setup_version',
+          );
       if (accessVersion() != 1) throw YqStartupFailure.incompatibleLibrary;
       native = _YqNativeBindings(library);
     } catch (_) {
@@ -613,17 +613,6 @@ class YqFfiBridge extends ChangeNotifier {
       );
       live._refreshFromNative();
       if (live._isLoading) throw failure;
-      live._pollTimer = Timer.periodic(
-        const Duration(milliseconds: 200),
-        (_) => live._refreshFromNative(),
-      );
-      if (Platform.isAndroid &&
-          (native.androidPollVideo != null || native.androidPollAudio != null)) {
-        live._androidMediaTimer = Timer.periodic(
-          const Duration(milliseconds: 8),
-          (_) => live._pumpAndroidMedia(),
-        );
-      }
       return live;
     } catch (_) {
       // A retry must start with no live pollers, channel handlers or runtime.
@@ -654,6 +643,8 @@ class YqFfiBridge extends ChangeNotifier {
   final YqVideoTextureChannel videoTexture;
   StreamSubscription<void>? _cursorUnlockedSub;
   Timer? _pollTimer;
+  Duration? _pollPeriod;
+  ffi.Pointer<ffi.Uint64>? _revisionPtr;
   Timer? _androidMediaTimer;
   ffi.Pointer<ffi.Uint8>? _androidMediaBuf;
   int _androidMediaBufCap = 0;
@@ -817,8 +808,7 @@ class YqFfiBridge extends ChangeNotifier {
 
   void _syncCursorLockFromState({bool forceUnlock = false}) {
     final session = _state.session;
-    final hasBlockingModal =
-        _state.prompt != null || session.pinAlert != null;
+    final hasBlockingModal = _state.prompt != null || session.pinAlert != null;
     final enteredBlockingModal = hasBlockingModal && !_hadBlockingModal;
     _hadBlockingModal = hasBlockingModal;
 
@@ -865,13 +855,133 @@ class YqFfiBridge extends ChangeNotifier {
     }
   }
 
+  /// Older libraries may only support the full snapshot entry point.
   @visibleForTesting
-  static YqState decodeNativeSnapshot(String raw) {
+  static T? selectSnapshotReader<T>(T? Function(String symbol) lookup) =>
+      lookup('yq_ffi_get_ui_json_since_v3') ??
+      lookup('yq_ffi_get_ui_json_since_v2') ??
+      lookup('yq_ffi_get_ui_json_since') ??
+      lookup('yq_ffi_get_state_json_since');
+
+  // Unlike legacy full snapshots, v2 transfer rows must be complete. Decoding
+  // a malformed row with legacy defaults could hide active transfers.
+  static YqTransferItem _decodeTransferRow(Object? row) {
+    if (row
+        case <String, dynamic>{
+          'id': final String id,
+          'name': String(),
+          'direction': 'send' || 'recv',
+          'state':
+              'waiting' || 'transferring' || 'paused' || 'done' || 'failed',
+          'stateLabel': String(),
+          'size': int() && >= 0,
+          'doneBytes': int() && >= 0,
+          'progress': num() && >= 0 && <= 1,
+          'localPath': String(),
+          'error': String(),
+          'canCancel': bool(),
+          'canOpenFolder': bool(),
+          'canPause': bool(),
+          'canResume': bool(),
+          'canRetry': bool(),
+          'isFolder': bool(),
+        }
+        when id.isNotEmpty) {
+      return YqTransferItem.fromJson(row);
+    }
+    throw YqStartupFailure.invalidState;
+  }
+
+  // Rust bounds scrollback at 128 KiB of UTF-8. A UTF-16 view cannot
+  // contain more code units than that. Never split a surrogate pair.
+  static YqTerminalState _appendTerminal(YqTerminalState old, Object? delta) {
+    if (delta
+        case <String, dynamic>{
+          'termId': final int id,
+          'baseSeq': final int base,
+          'outputSeq': final int seq,
+          'dropUtf16': final int drop,
+          'append': final String append,
+        }
+        when delta.length == 5 &&
+            (old.phase == YqTerminalPhase.open ||
+                old.phase == YqTerminalPhase.opening) &&
+            id > 0 &&
+            id == old.termId &&
+            base == old.outputSeq &&
+            seq > base &&
+            drop >= 0 &&
+            drop <= old.output.length &&
+            append.isNotEmpty &&
+            old.output.length - drop + append.length <= 128 * 1024) {
+      if (drop < old.output.length &&
+          old.output.codeUnitAt(drop) & 0xfc00 == 0xdc00) {
+        throw YqStartupFailure.invalidState;
+      }
+      return old.copyWith(
+        output: old.output.substring(drop) + append,
+        outputSeq: seq,
+      );
+    }
+    throw YqStartupFailure.invalidState;
+  }
+
+  @visibleForTesting
+  static YqState decodeNativeSnapshot(String raw, {YqState? previous}) {
     final dynamic json;
     try {
       json = jsonDecode(raw);
     } on FormatException {
       throw YqStartupFailure.invalidState;
+    }
+    if (json is Map<String, dynamic> &&
+        (json.containsKey('hud') ||
+            json.containsKey('transfers') ||
+            json.containsKey('terminal'))) {
+      final hud = json['hud'];
+      final rows = json['transfers'];
+      final hasTransfers = json.containsKey('transfers');
+      final hasTerminal = json.containsKey('terminal');
+      if (previous == null ||
+          hud is! Map<String, dynamic> ||
+          json.length != 1 + (hasTransfers ? 1 : 0) + (hasTerminal ? 1 : 0) ||
+          (hasTransfers && rows is! List)) {
+        throw YqStartupFailure.invalidState;
+      }
+      try {
+        var session = previous.session.withHud(hud);
+        if (rows is List) {
+          final files = previous.session.fileTransfer;
+          final old = files.transfers;
+          var changed = rows.length != old.length;
+          final items = List<YqTransferItem>.generate(rows.length, (index) {
+            final item = _decodeTransferRow(rows[index]);
+            if (index < old.length && item == old[index]) return old[index];
+            changed = true;
+            return item;
+          }, growable: false);
+          if (changed) {
+            session = session.copyWith(
+              fileTransfer: files.copyWith(transfers: items),
+            );
+          }
+        }
+        if (hasTerminal) {
+          final terminal = _appendTerminal(
+            previous.session.terminal,
+            json['terminal'],
+          );
+          // A strictly newer outputSeq already proves the session changed.
+          return previous.copyWith(
+            session: session.copyWith(terminal: terminal),
+          );
+        }
+        return session == previous.session
+            ? previous
+            : previous.copyWith(session: session);
+      } on TypeError {
+        throw YqStartupFailure.invalidState;
+      }
     }
     // Rust emits {} on serialization errors. An empty ID is valid before
     // directory registration, but a missing ID or permission flag is not.
@@ -887,6 +997,41 @@ class YqFfiBridge extends ChangeNotifier {
     return YqState.fromJson(json);
   }
 
+  @visibleForTesting
+  static Duration pollPeriodFor(YqSessionState session) {
+    if (session.phase == YqSessionPhase.connecting ||
+        session.phase == YqSessionPhase.reconnecting ||
+        (session.phase == YqSessionPhase.connected &&
+            (session.terminal.phase == YqTerminalPhase.open ||
+                session.terminal.phase == YqTerminalPhase.opening))) {
+      return const Duration(milliseconds: 40);
+    }
+    return session.phase == YqSessionPhase.connected
+        ? const Duration(milliseconds: 100)
+        : const Duration(milliseconds: 200);
+  }
+
+  void _syncPollers(_YqNativeBindings native) {
+    final period = pollPeriodFor(_state.session);
+    if (_pollPeriod != period) {
+      _pollPeriod = period;
+      _pollTimer?.cancel();
+      _pollTimer = Timer.periodic(period, (_) => _refreshFromNative());
+    }
+    if (!Platform.isAndroid) return;
+    if (_state.session.phase == YqSessionPhase.connected &&
+        (native.androidPollVideo != null || native.androidPollAudio != null)) {
+      _androidMediaTimer ??= Timer.periodic(
+        const Duration(milliseconds: 8),
+        (_) => _pumpAndroidMedia(),
+      );
+    } else {
+      _androidMediaTimer?.cancel();
+      _androidMediaTimer = null;
+      _freeAndroidScratch();
+    }
+  }
+
   void _refreshFromNative() {
     final native = _native;
     if (native == null || _disposed || _refreshingFromNative) return;
@@ -897,14 +1042,10 @@ class YqFfiBridge extends ChangeNotifier {
       int nextRevision = _lastNativeRevision;
       final sinceFn = native.getStateJsonSince;
       if (sinceFn != null) {
-        final revPtr = calloc<ffi.Uint64>();
-        try {
-          revPtr.value = _lastNativeRevision;
-          ptr = sinceFn(_lastNativeRevision, revPtr);
-          nextRevision = revPtr.value;
-        } finally {
-          calloc.free(revPtr);
-        }
+        final revPtr = _revisionPtr ??= calloc<ffi.Uint64>();
+        revPtr.value = _lastNativeRevision;
+        ptr = sinceFn(_lastNativeRevision, revPtr);
+        nextRevision = revPtr.value;
         if (ptr == ffi.nullptr) {
           _lastNativeRevision = nextRevision;
           return;
@@ -918,16 +1059,29 @@ class YqFfiBridge extends ChangeNotifier {
       try {
         jsonText = ptr.toDartString();
       } catch (_) {
+        _lastNativeRevision = 0;
         return;
       } finally {
         native.freeString(ptr);
       }
 
-      if (jsonText.isEmpty) return;
       try {
         final prevSession = _state.session;
         final prevPhase = prevSession.phase;
-        _state = decodeNativeSnapshot(jsonText);
+        final next = decodeNativeSnapshot(
+          jsonText,
+          previous: _lastNativeRevision == 0 ? null : _state,
+        );
+        if (identical(next, _state)) {
+          _lastNativeRevision = nextRevision;
+          return;
+        }
+        _state = next;
+        if (prevPhase != next.session.phase ||
+            prevSession.terminal.phase != next.session.terminal.phase ||
+            _pollTimer == null) {
+          _syncPollers(native);
+        }
         if (!_prefsHydratedFromNative) {
           _prefsHydratedFromNative = true;
           _defaultColorMode = YqColorMode.fromWire(_state.defaultColorMode);
@@ -945,7 +1099,8 @@ class YqFfiBridge extends ChangeNotifier {
         _applyDefaultStreamPreferencesIfConnected(prevPhase);
         notifyListeners();
       } catch (_) {
-        // Keep last known good state on malformed snapshot.
+        // Keep the last known good state and request a complete replacement.
+        _lastNativeRevision = 0;
       }
     } finally {
       _refreshingFromNative = false;
@@ -1170,11 +1325,7 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult setDeviceTags({
     required String id,
     required List<String> tags,
-  }) => dispatch({
-    'op': 'set_device_tags',
-    'id': id,
-    'tags': tags,
-  });
+  }) => dispatch({'op': 'set_device_tags', 'id': id, 'tags': tags});
 
   String? generatePassword() {
     final res = dispatch({'op': 'generate_password'});
@@ -1478,14 +1629,12 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult fileMkdirRemote(String name) =>
       dispatch({'op': 'file_mkdir_remote', 'name': name});
 
-  YqCommandResult fileSend(
-    List<String> paths, {
-    bool mountClipboard = false,
-  }) => dispatch({
-    'op': 'file_send',
-    'paths': paths,
-    if (mountClipboard) 'mountClipboard': true,
-  });
+  YqCommandResult fileSend(List<String> paths, {bool mountClipboard = false}) =>
+      dispatch({
+        'op': 'file_send',
+        'paths': paths,
+        if (mountClipboard) 'mountClipboard': true,
+      });
 
   YqCommandResult clipboardConfirmSync() =>
       dispatch({'op': 'clipboard_confirm_sync'});
@@ -1493,8 +1642,7 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult clipboardCancelSync() =>
       dispatch({'op': 'clipboard_cancel_sync'});
 
-  YqCommandResult clipboardDismiss() =>
-      dispatch({'op': 'clipboard_dismiss'});
+  YqCommandResult clipboardDismiss() => dispatch({'op': 'clipboard_dismiss'});
 
   YqCommandResult clipboardPullResumable() =>
       dispatch({'op': 'clipboard_pull_resumable'});
@@ -1666,6 +1814,21 @@ class YqFfiBridge extends ChangeNotifier {
     _cursorUnlockedSub?.cancel();
     _pollTimer?.cancel();
     _androidMediaTimer?.cancel();
+    final revision = _revisionPtr;
+    if (revision != null) {
+      calloc.free(revision);
+      _revisionPtr = null;
+    }
+    _freeAndroidScratch();
+    releaseAllInput();
+    unawaited(videoTexture.setCursorLocked(false));
+    unawaited(videoTexture.disposeTexture());
+    videoTexture.dispose();
+    _native?.shutdown();
+    super.dispose();
+  }
+
+  void _freeAndroidScratch() {
     if (_androidMediaBuf != null) {
       calloc.free(_androidMediaBuf!);
       _androidMediaBuf = null;
@@ -1683,12 +1846,6 @@ class YqFfiBridge extends ChangeNotifier {
       calloc.free(_androidChPtr!);
       _androidChPtr = null;
     }
-    releaseAllInput();
-    unawaited(videoTexture.setCursorLocked(false));
-    unawaited(videoTexture.disposeTexture());
-    videoTexture.dispose();
-    _native?.shutdown();
-    super.dispose();
   }
 
   void _ensureAndroidScratch(int minCap) {
@@ -1760,12 +1917,7 @@ class YqFfiBridge extends ChangeNotifier {
         );
         if (n < 0) {
           _ensureAndroidScratch(-n);
-          n = pollAudio(
-            ratePtr,
-            chPtr,
-            _androidMediaBuf!,
-            _androidMediaBufCap,
-          );
+          n = pollAudio(ratePtr, chPtr, _androidMediaBuf!, _androidMediaBufCap);
         }
         if (n <= 0) break;
         final copy = Uint8List.fromList(_androidMediaBuf!.asTypedList(n));

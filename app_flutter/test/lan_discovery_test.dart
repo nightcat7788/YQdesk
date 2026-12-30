@@ -5,6 +5,60 @@ import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 
 void main() {
+  testWidgets(
+    'LAN empty state diagnoses locally and focuses manual entry without connecting',
+    (tester) async {
+      final bridge = YqFfiBridge.mock(initialState: const YqState());
+      addTearDown(bridge.dispose);
+      tester.view.physicalSize = const Size(320, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      final doctor = find.byKey(const Key('assist_lan_doctor'));
+      final manual = find.byKey(const Key('assist_lan_manual'));
+      final target = find.byKey(const Key('partner_id_field'));
+      await tester.ensureVisible(doctor);
+      await tester.pumpAndSettle();
+      bridge.clearMockInputLogs();
+      await tester.tap(doctor);
+      await tester.pumpAndSettle();
+      expect(bridge.mockDispatchedCommands, [{'op': 'network_doctor_run'}]);
+      expect(find.textContaining('本机网卡和发现端口检查通过'), findsOneWidget);
+      expect(bridge.state.session.phase, YqSessionPhase.idle);
+
+      for (final (id, hint) in [
+        ('lan_interface', '请检查网线或 Wi-Fi'),
+        ('lan_beacon', '信标异常'),
+        ('gnb_runtime', '暂未发现同局域网'),
+      ]) {
+        bridge.setMockState(
+          bridge.state.copyWith(
+            doctor: YqNetworkDoctorState(
+              items: [YqDoctorItem(id: id, status: 'warn')],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining(hint), findsOneWidget);
+      }
+      bridge.setMockState(
+        bridge.state.copyWith(
+          doctor: bridge.state.doctor.copyWith(running: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextButton>(doctor).onPressed, isNull);
+      await tester.ensureVisible(manual);
+      await tester.tap(manual);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(target).focusNode!.hasFocus, isTrue);
+      expect(target.hitTestable(), findsOneWidget);
+      expect(bridge.mockDispatchedCommands, [{'op': 'network_doctor_run'}]);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   test(
     'YqState.fromJson parses LAN discovery fields with backward-compatible defaults',
     () {
@@ -318,14 +372,16 @@ void main() {
       await tester.tap(find.byKey(const Key('devices_filter_lan')));
       await tester.pumpAndSettle();
 
-      // Offline non-LAN device is filtered out; both LAN badges and QUIC status remain visible.
+      // Offline non-LAN device is filtered out; both LAN addresses are offered as candidates.
       expect(find.text('CI 构建节点 Ubuntu'), findsNothing);
       expect(
         find.byKey(Key('device_lan_badge_${pureLan.id}')),
         findsOneWidget,
       );
       expect(find.byKey(const Key('device_lan_badge_619204831')), findsOneWidget);
-      expect(find.text('QUIC · 低延迟就绪'), findsNWidgets(2));
+      expect(find.text('局域网可用'), findsNWidgets(2));
+      expect(find.text('在线'), findsNWidgets(2));
+      expect(find.text('QUIC · 低延迟就绪'), findsNothing);
       expect(find.text('192.168.31.108'), findsOneWidget);
       expect(find.text('192.168.31.93'), findsOneWidget);
 

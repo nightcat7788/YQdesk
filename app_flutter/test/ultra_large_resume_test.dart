@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+import 'package:yqdesk_flutter/src/theme/yq_theme.dart';
 
 const int _kGiB = 1024 * 1024 * 1024;
 const int _kTiB = 1024 * 1024 * 1024 * 1024;
@@ -57,112 +58,107 @@ YqState _connectedStreamState({
 }
 
 void main() {
-  test(
-    'YqTransferItem & YqClipboardSyncState parse JSON with safe defaults, round-trip, and format >= 1024 GiB as TB',
-    () {
-      // 1. Omitted flags infer canPause/canResume from state and default canRetry/isFolder to false.
-      final transferringDefault = YqTransferItem.fromJson(const {
-        'id': 'tx-1',
-        'name': 'dataset.tar',
-        'direction': 'send',
-        'state': 'transferring',
-        'size': _kTiB,
-        'doneBytes': 512 * _kGiB,
-      });
-      expect(transferringDefault.canPause, isTrue);
-      expect(transferringDefault.canResume, isFalse);
-      expect(transferringDefault.canRetry, isFalse);
-      expect(transferringDefault.isFolder, isFalse);
-      expect(transferringDefault.progress, closeTo(0.5, 1e-6));
+  test('YqTransferItem & YqClipboardSyncState parse JSON with safe defaults, round-trip, and format >= 1024 GiB as TB', () {
+    // 1. Omitted flags infer canPause/canResume from state and default canRetry/isFolder to false.
+    final transferringDefault = YqTransferItem.fromJson(const {
+      'id': 'tx-1',
+      'name': 'dataset.tar',
+      'direction': 'send',
+      'state': 'transferring',
+      'size': _kTiB,
+      'doneBytes': 512 * _kGiB,
+    });
+    expect(transferringDefault.canPause, isTrue);
+    expect(transferringDefault.canResume, isFalse);
+    expect(transferringDefault.canRetry, isFalse);
+    expect(transferringDefault.isFolder, isFalse);
+    expect(transferringDefault.progress, closeTo(0.5, 1e-6));
 
-      final pausedDefault = YqTransferItem.fromJson(const {
-        'id': 'tx-2',
-        'name': 'backup.iso',
-        'direction': 'recv',
-        'state': 'paused',
-        'size': _kTiB,
-        'doneBytes': 256 * _kGiB,
-      });
-      expect(pausedDefault.canPause, isFalse);
-      expect(pausedDefault.canResume, isTrue);
-      expect(pausedDefault.canRetry, isFalse);
-      expect(pausedDefault.isFolder, isFalse);
+    final pausedDefault = YqTransferItem.fromJson(const {
+      'id': 'tx-2',
+      'name': 'backup.iso',
+      'direction': 'recv',
+      'state': 'paused',
+      'size': _kTiB,
+      'doneBytes': 256 * _kGiB,
+    });
+    expect(pausedDefault.canPause, isFalse);
+    expect(pausedDefault.canResume, isTrue);
+    expect(pausedDefault.canRetry, isFalse);
+    expect(pausedDefault.isFolder, isFalse);
 
-      // 2. Explicit flags override inferred defaults and round-trip cleanly.
-      final explicitFolder = YqTransferItem.fromJson(const {
-        'id': 'tx-folder',
-        'name': 'huge-dataset-dir',
-        'direction': 'recv',
-        'state': 'failed',
-        'stateLabel': '连接中断',
-        'size': _kTiB,
-        'doneBytes': 384 * _kGiB,
-        'canCancel': false,
-        'canPause': false,
-        'canResume': false,
-        'canRetry': true,
-        'isFolder': true,
-        'error': '网络抖动，支持从断点重试',
-      });
-      expect(explicitFolder.canRetry, isTrue);
-      expect(explicitFolder.isFolder, isTrue);
-      expect(explicitFolder.canPause, isFalse);
-      expect(explicitFolder.canResume, isFalse);
-      final roundTrippedTransfer = YqTransferItem.fromJson(
-        explicitFolder.toJson(),
-      );
-      expect(roundTrippedTransfer, equals(explicitFolder));
-      expect(roundTrippedTransfer.hashCode, equals(explicitFolder.hashCode));
-      expect(
-        explicitFolder.copyWith(canRetry: false, isFolder: false).isFolder,
-        isFalse,
-      );
+    // 2. Explicit flags override inferred defaults and round-trip cleanly.
+    final explicitFolder = YqTransferItem.fromJson(const {
+      'id': 'tx-folder',
+      'name': 'huge-dataset-dir',
+      'direction': 'recv',
+      'state': 'failed',
+      'stateLabel': '连接中断',
+      'size': _kTiB,
+      'doneBytes': 384 * _kGiB,
+      'canCancel': false,
+      'canPause': false,
+      'canResume': false,
+      'canRetry': true,
+      'isFolder': true,
+      'error': '网络抖动，支持从断点重试',
+    });
+    expect(explicitFolder.canRetry, isTrue);
+    expect(explicitFolder.isFolder, isTrue);
+    expect(explicitFolder.canPause, isFalse);
+    expect(explicitFolder.canResume, isFalse);
+    final roundTrippedTransfer = YqTransferItem.fromJson(
+      explicitFolder.toJson(),
+    );
+    expect(roundTrippedTransfer, equals(explicitFolder));
+    expect(roundTrippedTransfer.hashCode, equals(explicitFolder.hashCode));
+    expect(
+      explicitFolder.copyWith(canRetry: false, isFolder: false).isFolder,
+      isFalse,
+    );
 
-      // 3. YqClipboardSyncState defaults and explicit canPullResumable + truncated.
-      final legacyClip = YqClipboardSyncState.fromJson(const {
-        'phase': 'virtual_ready',
-        'direction': 'remote_to_local',
-        'kind': 'files',
-        'batchId': 7,
-        'fileCount': 3,
-        'totalBytes': 1024 * 1024,
-      });
-      expect(legacyClip.canPullResumable, isFalse);
-      expect(legacyClip.truncated, isFalse);
+    // 3. YqClipboardSyncState defaults and explicit canPullResumable + truncated.
+    final legacyClip = YqClipboardSyncState.fromJson(const {
+      'phase': 'virtual_ready',
+      'direction': 'remote_to_local',
+      'kind': 'files',
+      'batchId': 7,
+      'fileCount': 3,
+      'totalBytes': 1024 * 1024,
+    });
+    expect(legacyClip.canPullResumable, isFalse);
+    expect(legacyClip.truncated, isFalse);
 
-      final ultraClip = YqClipboardSyncState.fromJson(const {
-        'phase': 'error',
-        'direction': 'remote_to_local',
-        'kind': 'files',
-        'batchId': 9,
-        'fileCount': 4200,
-        'totalBytes': _kTiB,
-        'canPullResumable': true,
-        'truncated': true,
-        'message': '复制条目超过 2,048 项上限，已截断',
-      });
-      expect(ultraClip.canPullResumable, isTrue);
-      expect(ultraClip.truncated, isTrue);
-      final roundTrippedClip = YqClipboardSyncState.fromJson(
-        ultraClip.toJson(),
-      );
-      expect(roundTrippedClip, equals(ultraClip));
-      expect(roundTrippedClip.hashCode, equals(ultraClip.hashCode));
-      expect(
-        ultraClip.copyWith(canPullResumable: false).canPullResumable,
-        isFalse,
-      );
+    final ultraClip = YqClipboardSyncState.fromJson(const {
+      'phase': 'error',
+      'direction': 'remote_to_local',
+      'kind': 'files',
+      'batchId': 9,
+      'fileCount': 4200,
+      'totalBytes': _kTiB,
+      'canPullResumable': true,
+      'truncated': true,
+      'message': '复制条目超过 2,048 项上限，已截断',
+    });
+    expect(ultraClip.canPullResumable, isTrue);
+    expect(ultraClip.truncated, isTrue);
+    final roundTrippedClip = YqClipboardSyncState.fromJson(ultraClip.toJson());
+    expect(roundTrippedClip, equals(ultraClip));
+    expect(roundTrippedClip.hashCode, equals(ultraClip.hashCode));
+    expect(
+      ultraClip.copyWith(canPullResumable: false).canPullResumable,
+      isFalse,
+    );
 
-      // 4. Byte formatting handles >= 1024 GiB cleanly as TB.
-      expect(formatYqBytes(0), '0 B');
-      expect(formatYqBytes(512), '512 B');
-      expect(formatYqBytes(1536), '1.5 KB');
-      expect(formatYqBytes(10 * 1024 * 1024), '10.0 MB');
-      expect(formatYqBytes(512 * _kGiB), '512.00 GB');
-      expect(formatYqBytes(_kTiB), '1.00 TB');
-      expect(formatYqBytes(_kTiB + 512 * _kGiB), '1.50 TB');
-    },
-  );
+    // 4. Byte formatting handles >= 1024 GiB cleanly as TB.
+    expect(formatYqBytes(0), '0 B');
+    expect(formatYqBytes(512), '512 B');
+    expect(formatYqBytes(1536), '1.5 KB');
+    expect(formatYqBytes(10 * 1024 * 1024), '10.0 MB');
+    expect(formatYqBytes(512 * _kGiB), '512.00 GB');
+    expect(formatYqBytes(_kTiB), '1.00 TB');
+    expect(formatYqBytes(_kTiB + 512 * _kGiB), '1.50 TB');
+  });
 
   testWidgets(
     'Pause -> Resume -> Failed Retry preserves doneBytes breakpoint in both side drawer and headlessFiles workbench',
@@ -412,16 +408,15 @@ void main() {
     'Zero layout overflow at 360x800 and 1280x800 in Light & Dark themes with COLOR_HSL_VIOLATIONS = 0',
     (WidgetTester tester) async {
       // Verify all newly introduced accent colors satisfy COLOR_HSL_VIOLATIONS = 0.
-      const newAccentColors = <Color>[
-        Color(0xFFFBBF24), // dark folder & pause amber
-        Color(0xFFD97706), // light folder & pause amber
-        Color(0xFF34D399), // dark resume emerald
-        Color(0xFF059669), // light resume emerald
-        Color(0xFF38BDF8), // dark retry sky
-        Color(0xFF0284C7), // light retry sky
-        Color(0x2E06B6D4), // resumable pill cyan bg
-        Color(0xFF67E8F9), // resumable pill cyan fg
-        Color(0x8810B981), // resumable pill emerald border
+      final newAccentColors = <Color>[
+        for (final p in [YqPalette.dark, YqPalette.light]) ...[
+          p.warnFg,
+          p.okFg,
+          p.navActiveFg,
+        ],
+        YqPalette.dark.navActiveBg,
+        YqPalette.dark.navActiveFg,
+        YqTheme.primary.withAlpha(153),
       ];
       for (final c in newAccentColors) {
         expect(

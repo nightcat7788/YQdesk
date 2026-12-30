@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 
-/// High-contrast semantic feedback banner (emerald = ok, red = error, amber = info).
+/// Semantic feedback banner using the active theme.
 class YqStatusBanner extends StatelessWidget {
   const YqStatusBanner({
     super.key,
@@ -68,7 +68,7 @@ class YqStatusBanner extends StatelessWidget {
           children: [
             Padding(
               padding: const EdgeInsets.only(top: 1),
-              child: Icon(icon, size: 18, color: border),
+              child: Icon(icon, size: 18, color: fg),
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -107,8 +107,7 @@ class YqStatusBanner extends StatelessWidget {
   }
 }
 
-/// Custom high-contrast checkbox row with unmistakable active state in both
-/// Warm Sandstone and Titanium Graphite themes.
+/// Checkbox row with a distinct active state in the light and dark themes.
 class YqCheckTile extends StatelessWidget {
   const YqCheckTile({
     super.key,
@@ -226,8 +225,7 @@ class YqSegmentedPills<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    const activeFill = YqTheme.actionFill;
+    // Reserve the solid fill for the main action, e.g. connecting.
 
     final children = options
         .map((opt) {
@@ -236,25 +234,12 @@ class YqSegmentedPills<T> extends StatelessWidget {
             duration: const Duration(milliseconds: 140),
             curve: Curves.easeOutCubic,
             decoration: BoxDecoration(
-              color: selected ? activeFill : Colors.transparent,
+              color: selected ? p.navActiveBg : Colors.transparent,
               borderRadius: BorderRadius.circular(9),
               border: Border.all(
-                color: selected
-                    ? (isDark
-                          ? const Color(0x55FDBA74)
-                          : const Color(0x2EFFFFFF))
-                    : Colors.transparent,
+                color: selected ? p.navActiveBorder : Colors.transparent,
                 width: 1.0,
               ),
-              boxShadow: selected
-                  ? [
-                      BoxShadow(
-                        color: p.cardShadow.withAlpha(isDark ? 90 : 32),
-                        blurRadius: 6,
-                        offset: const Offset(0, 2),
-                      ),
-                    ]
-                  : null,
             ),
             child: Material(
               color: Colors.transparent,
@@ -275,7 +260,7 @@ class YqSegmentedPills<T> extends StatelessWidget {
                         Icon(
                           opt.icon,
                           size: 15.5,
-                          color: selected ? Colors.white : p.textSecondary,
+                          color: selected ? p.navActiveFg : p.textSecondary,
                         ),
                         const SizedBox(width: 6),
                       ],
@@ -289,7 +274,7 @@ class YqSegmentedPills<T> extends StatelessWidget {
                             fontWeight: selected
                                 ? FontWeight.w700
                                 : FontWeight.w600,
-                            color: selected ? Colors.white : p.textPrimary,
+                            color: selected ? p.navActiveFg : p.textSecondary,
                           ),
                         ),
                       ),
@@ -387,9 +372,7 @@ class _YqHoverCardState extends State<YqHoverCard> {
         curve: Curves.easeOutCubic,
         decoration: BoxDecoration(
           color: useGlassGradient ? null : (_hovered ? hoverBg : baseBg),
-          gradient: useGlassGradient
-              ? YqTheme.glassCardGradient(isDark)
-              : null,
+          gradient: useGlassGradient ? YqTheme.glassCardGradient(isDark) : null,
           borderRadius: radius,
           border: Border.all(
             color: _hovered ? hoverBorder : baseBorder,

@@ -102,6 +102,12 @@ fn access_setup_survives_cancellation_directory_edits_and_both_explicit_choices(
         true
     );
     let pending = restart();
+    assert_eq!(
+        pending["localLanIp"],
+        yq_core::net_iface::local_lan_ipv4()
+            .map(|ip| ip.to_string())
+            .unwrap_or_default()
+    );
     assert_eq!(pending["serverUrl"], "");
     assert_eq!(pending["needsAccessSetup"], true);
     assert_eq!(pending["allowRemote"], false);
@@ -449,6 +455,18 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(connected, "VIEW loopback session must connect");
+    let trace = get_state()["connectionTrace"].clone();
+    assert_eq!(trace["attemptId"].as_str().unwrap().len(), 8);
+    let events = trace["events"].as_array().unwrap();
+    let stages: Vec<_> = events
+        .iter()
+        .map(|e| e["stage"].as_str().unwrap())
+        .collect();
+    assert!(stages.starts_with(&["started", "checking", "candidate"]));
+    assert!(stages.ends_with(&["authorized", "selected"]));
+    assert_eq!(events.last().unwrap()["route"], "lan");
+    assert!(!trace.to_string().contains(&ticket));
+    assert!(!trace.to_string().contains("127.0.0.1"));
 
     for cmd in [
         json!({ "op": "set_color_mode", "mode": "yuv444" }),
@@ -462,6 +480,17 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
         );
     }
 
+    assert_eq!(dispatch(&json!({"op":"disconnect_session"}))["ok"], true);
+    let after = get_state();
+    assert_eq!(after["connectionTrace"]["attemptId"], trace["attemptId"]);
+    assert_eq!(
+        after["connectionTrace"]["events"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["stage"],
+        "ended"
+    );
     unsafe { yq_ffi_shutdown() };
     let _ = stop_srv.send(());
     let _ = rt.block_on(srv);

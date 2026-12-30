@@ -1,0 +1,394 @@
+{
+  "binary_sha256": "bbcb66ac56d3930d150f844e49bc627ffb9174e2e34f915952692b26565e6d5a",
+  "logical_processors": 14,
+  "cases": [
+    "transport::impair::tests::a_packet_joined_behind_a_later_head_is_not_held_to_the_head",
+    "audio::sender::tests::a_quiet_poll_turns_around_without_an_extra_sleep"
+  ],
+  "runs": [
+    {
+      "load_workers": 0,
+      "rounds": 20,
+      "samples": [
+        {
+          "round": 1,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1185,
+          "max_us": 1188,
+          "audio_us": 10995
+        },
+        {
+          "round": 2,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1161,
+          "max_us": 1164,
+          "audio_us": 10802
+        },
+        {
+          "round": 3,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 28,
+          "max_us": 56,
+          "audio_us": 10482
+        },
+        {
+          "round": 4,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1186,
+          "max_us": 1189,
+          "audio_us": 10925
+        },
+        {
+          "round": 5,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1035,
+          "max_us": 1039,
+          "audio_us": 10441
+        },
+        {
+          "round": 6,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1090,
+          "max_us": 1091,
+          "audio_us": 10596
+        },
+        {
+          "round": 7,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1070,
+          "max_us": 1072,
+          "audio_us": 10768
+        },
+        {
+          "round": 8,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1207,
+          "max_us": 1208,
+          "audio_us": 10351
+        },
+        {
+          "round": 9,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1236,
+          "max_us": 1244,
+          "audio_us": 12014
+        },
+        {
+          "round": 10,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1176,
+          "max_us": 1179,
+          "audio_us": 11219
+        },
+        {
+          "round": 11,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1038,
+          "max_us": 1042,
+          "audio_us": 10384
+        },
+        {
+          "round": 12,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 967,
+          "max_us": 984,
+          "audio_us": 10859
+        },
+        {
+          "round": 13,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1148,
+          "max_us": 1154,
+          "audio_us": 10481
+        },
+        {
+          "round": 14,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1218,
+          "max_us": 1219,
+          "audio_us": 10814
+        },
+        {
+          "round": 15,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1203,
+          "max_us": 1204,
+          "audio_us": 11079
+        },
+        {
+          "round": 16,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 29,
+          "max_us": 29,
+          "audio_us": 10814
+        },
+        {
+          "round": 17,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1194,
+          "max_us": 1196,
+          "audio_us": 10524
+        },
+        {
+          "round": 18,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1286,
+          "max_us": 1289,
+          "audio_us": 10481
+        },
+        {
+          "round": 19,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 990,
+          "max_us": 992,
+          "audio_us": 11047
+        },
+        {
+          "round": 20,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1303,
+          "max_us": 1307,
+          "audio_us": 10563
+        }
+      ],
+      "failures": 0,
+      "duration_s": 1.766,
+      "compression_blocks": 0,
+      "median_p95_us": 1168.5,
+      "worst_us": 1307,
+      "worst_audio_us": 12014
+    },
+    {
+      "load_workers": 6,
+      "rounds": 20,
+      "samples": [
+        {
+          "round": 1,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1060,
+          "max_us": 1060,
+          "audio_us": 12862
+        },
+        {
+          "round": 2,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1244,
+          "max_us": 1247,
+          "audio_us": 10687
+        },
+        {
+          "round": 3,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1191,
+          "max_us": 1194,
+          "audio_us": 10621
+        },
+        {
+          "round": 4,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1018,
+          "max_us": 1018,
+          "audio_us": 11063
+        },
+        {
+          "round": 5,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 976,
+          "max_us": 977,
+          "audio_us": 10939
+        },
+        {
+          "round": 6,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1201,
+          "max_us": 1213,
+          "audio_us": 11056
+        },
+        {
+          "round": 7,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1266,
+          "max_us": 1267,
+          "audio_us": 12693
+        },
+        {
+          "round": 8,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1414,
+          "max_us": 1414,
+          "audio_us": 11219
+        },
+        {
+          "round": 9,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1276,
+          "max_us": 1277,
+          "audio_us": 10625
+        },
+        {
+          "round": 10,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1181,
+          "max_us": 1190,
+          "audio_us": 10626
+        },
+        {
+          "round": 11,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1145,
+          "max_us": 1145,
+          "audio_us": 10248
+        },
+        {
+          "round": 12,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1281,
+          "max_us": 1284,
+          "audio_us": 10511
+        },
+        {
+          "round": 13,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1302,
+          "max_us": 1315,
+          "audio_us": 10658
+        },
+        {
+          "round": 14,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1366,
+          "max_us": 1368,
+          "audio_us": 10338
+        },
+        {
+          "round": 15,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1267,
+          "max_us": 1280,
+          "audio_us": 10819
+        },
+        {
+          "round": 16,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1276,
+          "max_us": 1277,
+          "audio_us": 10435
+        },
+        {
+          "round": 17,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1357,
+          "max_us": 1369,
+          "audio_us": 12267
+        },
+        {
+          "round": 18,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1231,
+          "max_us": 1231,
+          "audio_us": 11194
+        },
+        {
+          "round": 19,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1161,
+          "max_us": 1161,
+          "audio_us": 10397
+        },
+        {
+          "round": 20,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1331,
+          "max_us": 1331,
+          "audio_us": 10556
+        }
+      ],
+      "failures": 0,
+      "duration_s": 1.765,
+      "compression_blocks": 28963,
+      "median_p95_us": 1255.0,
+      "worst_us": 1414,
+      "worst_audio_us": 12862
+    }
+  ]
+}

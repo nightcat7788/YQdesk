@@ -1,7 +1,51 @@
+import ApplicationServices
 import Cocoa
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
+  private var hostPermissions: FlutterMethodChannel?
+
+  private static func permissionCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    // Only the dedicated direct-distribution host is signed for use outside
+    // the App Sandbox. Never offer input consent in a sandboxed Flutter build.
+    let control = Bundle.main.object(forInfoDictionaryKey: "YQDesktopControl") as? Bool == true
+        && ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] == nil
+    if call.method == "status" {
+      let supported: Bool
+      if #available(macOS 12.3, *) {
+        supported = true
+      } else {
+        supported = false
+      }
+      result([
+        "supported": supported,
+        "control": control,
+        "screen": supported && CGPreflightScreenCaptureAccess(),
+        "input": control && AXIsProcessTrusted() && CGPreflightPostEventAccess()
+      ])
+      return
+    }
+    let pane: String
+    switch call.method {
+    case "screen":
+      if CGRequestScreenCaptureAccess() {
+        result(true)
+        return
+      }
+      pane = "Privacy_ScreenCapture"
+    case "input" where control:
+      pane = "Privacy_Accessibility"
+    default:
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else {
+      result(false)
+      return
+    }
+    result(NSWorkspace.shared.open(url))
+  }
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
@@ -10,6 +54,10 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     self.delegate = self
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    let channel = FlutterMethodChannel(name: "yqdesk/mac_host",
+                                       binaryMessenger: flutterViewController.engine.binaryMessenger)
+    channel.setMethodCallHandler(MainFlutterWindow.permissionCall)
+    hostPermissions = channel
 
     super.awakeFromNib()
   }

@@ -114,11 +114,12 @@ void main() {
       await tester.tap(find.byKey(const Key('nav_item_devices')));
       await tester.pumpAndSettle();
 
-      // Default Grid view shows both online & offline devices + OS/protocol chips.
+      // Default Grid view shows both online & offline devices + presence labels.
       expect(find.byKey(const Key('devices_grid_view')), findsOneWidget);
       expect(find.text('设计部渲染主机'), findsOneWidget);
       expect(find.text('CI 构建节点 Ubuntu'), findsOneWidget);
-      expect(find.text('QUIC · 低延迟就绪'), findsOneWidget);
+      expect(find.text('在线'), findsOneWidget);
+      expect(find.text('QUIC · 低延迟就绪'), findsNothing);
 
       // Filter by Online only.
       await tester.tap(find.byKey(const Key('devices_filter_online')));

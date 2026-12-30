@@ -680,7 +680,8 @@ impl ControllerClipboardCoordinator {
             match vhost_hint {
                 Some(h) => h,
                 None => {
-                    let cur = self.state.snapshot().session.clipboard_sync;
+                    let state = self.state.lock();
+                    let cur = &state.session.clipboard_sync;
                     if !cur.can_pull_resumable || cur.batch_id == 0 {
                         return Err("当前没有可断点续传拉取的远端剪贴板批次".to_owned());
                     }
@@ -1600,12 +1601,12 @@ impl ControllerClipboardHost {
     }
 
     #[cfg(windows)]
-    pub async fn start_windows_session(&mut self, session: &Arc<ControllerSession>) {
+    pub async fn start_windows_session(&mut self, session: &Arc<ControllerSession>, enabled: bool) {
         self.teardown_session();
         if session.permission() != permission::CONTROL {
             return;
         }
-        let (cb_tx, cb_rx) = watch::channel(true);
+        let (cb_tx, cb_rx) = watch::channel(enabled);
         let (out_tx, out_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
         let (wire_in_tx, wire_in_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
         let (in_tx, in_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
@@ -1638,7 +1639,7 @@ impl ControllerClipboardHost {
         ));
 
         let _ = session
-            .send_control(ControlMessage::SetClipboardSync { enabled: true })
+            .send_control(ControlMessage::SetClipboardSync { enabled })
             .await;
 
         let peer_sess = Arc::clone(session);

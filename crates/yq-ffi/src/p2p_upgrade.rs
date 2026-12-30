@@ -127,7 +127,18 @@ pub(crate) fn session_route(
     lan_cache: &LanDiscoveryCache,
     peer: &EndpointId,
 ) -> RouteKind {
-    selected.with_gnb_peer(|ip| crate::gnb_dial::is_selected_gnb_peer(state, lan_cache, peer, ip))
+    use crate::gnb_dial::{GnbSelection, gnb_selection};
+    if matches!(selected.kind, RouteKind::Lan | RouteKind::P2p)
+        && let Some(ip) = selected.remote_ip
+    {
+        match gnb_selection(state, lan_cache, peer, ip) {
+            GnbSelection::Verified => RouteKind::Gnb,
+            GnbSelection::Unverified => RouteKind::Unknown,
+            GnbSelection::OutsideMesh => selected.kind,
+        }
+    } else {
+        selected.kind
+    }
 }
 
 /// Stateful non-blocking scheduler driven by the controller session stats tick.
@@ -402,6 +413,31 @@ mod tests {
     use super::*;
 
     const SEC: u64 = 1_000_000_000;
+
+    #[test]
+    fn reassigned_overlay_is_neither_verified_gnb_nor_physical_lan() {
+        let peer = iroh::SecretKey::from_bytes(&[17; 32]).public();
+        let other = iroh::SecretKey::from_bytes(&[18; 32]).public();
+        let (state, _) = crate::gnb_dial::loopback::mesh(peer, "123456789");
+        let cache = LanDiscoveryCache::new();
+        let route = |ip: &str, id| {
+            session_route(
+                SelectedRoute {
+                    kind: RouteKind::Lan,
+                    remote_ip: Some(ip.parse().unwrap()),
+                },
+                &state,
+                &cache,
+                id,
+            )
+        };
+        assert_eq!(route("127.0.0.1", &peer), RouteKind::Gnb);
+        assert_eq!(route("::ffff:127.0.0.1", &other), RouteKind::Unknown);
+        assert_eq!(route("192.168.1.2", &other), RouteKind::Lan);
+        state.update(|s| s.network_route_mode = "standard".to_owned());
+        assert_eq!(route("127.0.0.1", &peer), RouteKind::Unknown);
+        assert_eq!(route("192.168.1.2", &peer), RouteKind::Lan);
+    }
 
     #[test]
     fn stale_tick_cannot_republish_an_old_mesh_after_a_room_reset() {

@@ -1,0 +1,195 @@
+{
+  "test": "impaired_stream::a_rate_cap_makes_late_frames_that_are_abandoned",
+  "config": "2 Mbit/s, 8 KiB x 300 input frames at 60 Hz, CUBIC, FEC off, Release",
+  "before": "RC1 week 3, Auto FEC guard only",
+  "after": "RC1 week 3, guard also enabled for plain streams, prior to the file priority fix",
+  "fin": "RC1 week 3, final build, only reduce plain stream rate after accounting for in-flight frames",
+  "samples": {
+    "before": [
+      {
+        "captured": 300,
+        "sent": 300,
+        "decoded": 31,
+        "late": 18,
+        "dropped_stale": 74,
+        "keyframe_requests": 6,
+        "p50_ms": 34.6,
+        "p99_ms": 1106.7,
+        "max_ms": 1118.1,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 300,
+        "decoded": 67,
+        "late": 15,
+        "dropped_stale": 56,
+        "keyframe_requests": 3,
+        "p50_ms": 34.3,
+        "p99_ms": 1134.9,
+        "max_ms": 1219.5,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 292,
+        "decoded": 38,
+        "late": 17,
+        "dropped_stale": 58,
+        "keyframe_requests": 5,
+        "p50_ms": 34.2,
+        "p99_ms": 1096.0,
+        "max_ms": 1230.2,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 300,
+        "decoded": 20,
+        "late": 22,
+        "dropped_stale": 76,
+        "keyframe_requests": 8,
+        "p50_ms": 68.7,
+        "p99_ms": 1210.6,
+        "max_ms": 1255.2,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 300,
+        "decoded": 25,
+        "late": 17,
+        "dropped_stale": 83,
+        "keyframe_requests": 6,
+        "p50_ms": 38.9,
+        "p99_ms": 941.8,
+        "max_ms": 976.0,
+        "bound_ms": 10000
+      }
+    ],
+    "after": [
+      {
+        "captured": 300,
+        "sent": 151,
+        "decoded": 65,
+        "late": 25,
+        "dropped_stale": 36,
+        "keyframe_requests": 8,
+        "p50_ms": 35.7,
+        "p99_ms": 383.3,
+        "max_ms": 516.2,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 148,
+        "decoded": 87,
+        "late": 19,
+        "dropped_stale": 28,
+        "keyframe_requests": 6,
+        "p50_ms": 36.1,
+        "p99_ms": 312.0,
+        "max_ms": 535.2,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 148,
+        "decoded": 92,
+        "late": 22,
+        "dropped_stale": 25,
+        "keyframe_requests": 6,
+        "p50_ms": 34.7,
+        "p99_ms": 353.1,
+        "max_ms": 489.2,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 154,
+        "decoded": 89,
+        "late": 21,
+        "dropped_stale": 26,
+        "keyframe_requests": 6,
+        "p50_ms": 34.7,
+        "p99_ms": 303.3,
+        "max_ms": 463.9,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 141,
+        "decoded": 64,
+        "late": 35,
+        "dropped_stale": 23,
+        "keyframe_requests": 8,
+        "p50_ms": 35.8,
+        "p99_ms": 479.9,
+        "max_ms": 615.1,
+        "bound_ms": 10000
+      }
+    ],
+    "fin": [
+      {
+        "captured": 300,
+        "sent": 162,
+        "decoded": 79,
+        "late": 20,
+        "dropped_stale": 47,
+        "keyframe_requests": 6,
+        "p50_ms": 34.5,
+        "p99_ms": 463.9,
+        "max_ms": 539.0,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 157,
+        "decoded": 71,
+        "late": 20,
+        "dropped_stale": 56,
+        "keyframe_requests": 6,
+        "p50_ms": 34.5,
+        "p99_ms": 495.0,
+        "max_ms": 540.7,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 157,
+        "decoded": 61,
+        "late": 25,
+        "dropped_stale": 50,
+        "keyframe_requests": 8,
+        "p50_ms": 34.6,
+        "p99_ms": 467.8,
+        "max_ms": 494.5,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 158,
+        "decoded": 69,
+        "late": 19,
+        "dropped_stale": 56,
+        "keyframe_requests": 6,
+        "p50_ms": 34.4,
+        "p99_ms": 401.7,
+        "max_ms": 477.7,
+        "bound_ms": 10000
+      },
+      {
+        "captured": 300,
+        "sent": 156,
+        "decoded": 60,
+        "late": 21,
+        "dropped_stale": 63,
+        "keyframe_requests": 8,
+        "p50_ms": 34.6,
+        "p99_ms": 489.8,
+        "max_ms": 505.3,
+        "bound_ms": 10000
+      }
+    ]
+  }
+}

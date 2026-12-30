@@ -51,7 +51,7 @@ Rect computeZoomedVideoRect(Rect baseRect, double scale, Offset pan) {
   return Rect.fromCenter(center: center, width: w, height: h);
 }
 
-/// Floating Titanium Graphite viewport zoom & 4-way pan capsule shown whenever
+/// Floating viewport zoom & 4-way pan capsule shown whenever
 /// the stream viewport is zoomed above `100%`.
 class YqViewportZoomBar extends StatelessWidget {
   const YqViewportZoomBar({
@@ -95,7 +95,7 @@ class YqViewportZoomBar extends StatelessWidget {
                 filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
                 child: Material(
                   key: const Key('stream_zoom_pill'),
-                  color: const Color(0xDF17181B),
+                  color: const Color(0xDF1B2027),
                   borderRadius: BorderRadius.circular(999),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
@@ -105,7 +105,7 @@ class YqViewportZoomBar extends StatelessWidget {
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(999),
                       border: Border.all(
-                        color: const Color(0x88EA580C),
+                        color: const Color(0x88476997),
                         width: 1.0,
                       ),
                     ),
@@ -130,7 +130,7 @@ class YqViewportZoomBar extends StatelessWidget {
                             child: Text(
                               pct,
                               style: YqTheme.monoStyle(
-                                color: const Color(0xFFF97316),
+                                color: YqTheme.primaryHover,
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w800,
                               ),
@@ -147,7 +147,7 @@ class YqViewportZoomBar extends StatelessWidget {
                           width: 1,
                           height: 14,
                           margin: const EdgeInsets.symmetric(horizontal: 4),
-                          color: const Color(0xFF2A2C32),
+                          color: YqPalette.dark.border,
                         ),
                         _ZoomIconButton(
                           key: const Key('stream_pan_left_btn'),
@@ -207,7 +207,7 @@ class _ZoomIconButton extends StatelessWidget {
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.all(4),
-          child: Icon(icon, size: 15, color: const Color(0xFFE4E4E7)),
+          child: Icon(icon, size: 15, color: const Color(0xFFDFE6EF)),
         ),
       ),
     );
@@ -234,9 +234,9 @@ class YqDropTargetSelector extends StatelessWidget {
       key: const Key('stream_drop_target_bar'),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
-        color: const Color(0xFF141518),
+        color: YqPalette.dark.cardSubtleBg,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF2A2C32)),
+        border: Border.all(color: YqPalette.dark.border),
       ),
       child: Wrap(
         spacing: 8,
@@ -250,13 +250,13 @@ class YqDropTargetSelector extends StatelessWidget {
               Icon(
                 Icons.file_upload_outlined,
                 size: 14,
-                color: Color(0xFFA1A1AA),
+                color: Color(0xFFB1BDCC),
               ),
               SizedBox(width: 5),
               Text(
                 '拖入落点',
                 style: TextStyle(
-                  color: Color(0xFFD4D4D8),
+                  color: Color(0xFFCDD6E2),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
@@ -283,23 +283,23 @@ class YqDropTargetSelector extends StatelessWidget {
                         ),
                         decoration: BoxDecoration(
                           color: active
-                              ? const Color(0x33EA580C)
-                              : const Color(0xFF1B1C20),
+                              ? const Color(0x33476997)
+                              : YqPalette.dark.cardBg,
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
                             color: active
-                                ? const Color(0xFFEA580C)
-                                : const Color(0xFF2A2C32),
+                                ? YqTheme.primary
+                                : YqPalette.dark.border,
                           ),
                         ),
                         child: Text(
                           target.shortLabel,
                           style: TextStyle(
                             color: !enabled
-                                ? const Color(0xFF52525B)
+                                ? const Color(0xFF737E8F)
                                 : (active
-                                      ? const Color(0xFFFDBA74)
-                                      : const Color(0xFFA1A1AA)),
+                                      ? YqPalette.dark.navActiveFg
+                                      : YqPalette.dark.textSecondary),
                             fontSize: 11,
                             fontWeight: active
                                 ? FontWeight.w700

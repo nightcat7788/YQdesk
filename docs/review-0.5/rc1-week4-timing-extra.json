@@ -1,0 +1,202 @@
+{
+  "binary_sha256": "36c0745bc3c969c52f69b5c56ca59a36ad48ce603fad1b82371de1346ebe38e0",
+  "logical_processors": 14,
+  "cases": [
+    "transport::impair::tests::a_packet_joined_behind_a_later_head_is_not_held_to_the_head",
+    "audio::sender::tests::a_quiet_poll_turns_around_without_an_extra_sleep"
+  ],
+  "runs": [
+    {
+      "load_workers": 8,
+      "rounds": 20,
+      "samples": [
+        {
+          "round": 1,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1313,
+          "max_us": 1333,
+          "audio_us": 17359
+        },
+        {
+          "round": 2,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1331,
+          "max_us": 1349,
+          "audio_us": 17899
+        },
+        {
+          "round": 3,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1246,
+          "max_us": 1263,
+          "audio_us": 15638
+        },
+        {
+          "round": 4,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1304,
+          "max_us": 1322,
+          "audio_us": 14199
+        },
+        {
+          "round": 5,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1222,
+          "max_us": 1243,
+          "audio_us": 16337
+        },
+        {
+          "round": 6,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1057,
+          "max_us": 1059,
+          "audio_us": 14078
+        },
+        {
+          "round": 7,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1300,
+          "max_us": 1300,
+          "audio_us": 18272
+        },
+        {
+          "round": 8,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 980,
+          "max_us": 981,
+          "audio_us": 16466
+        },
+        {
+          "round": 9,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1319,
+          "max_us": 1319,
+          "audio_us": 13788
+        },
+        {
+          "round": 10,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1196,
+          "max_us": 1197,
+          "audio_us": 14052
+        },
+        {
+          "round": 11,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1057,
+          "max_us": 1057,
+          "audio_us": 11430
+        },
+        {
+          "round": 12,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1111,
+          "max_us": 1126,
+          "audio_us": 12970
+        },
+        {
+          "round": 13,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1001,
+          "max_us": 1002,
+          "audio_us": 13592
+        },
+        {
+          "round": 14,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1298,
+          "max_us": 1301,
+          "audio_us": 15470
+        },
+        {
+          "round": 15,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1150,
+          "max_us": 1167,
+          "audio_us": 15406
+        },
+        {
+          "round": 16,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1202,
+          "max_us": 1203,
+          "audio_us": 13849
+        },
+        {
+          "round": 17,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1485,
+          "max_us": 1486,
+          "audio_us": 18246
+        },
+        {
+          "round": 18,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1099,
+          "max_us": 1117,
+          "audio_us": 15355
+        },
+        {
+          "round": 19,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1374,
+          "max_us": 1376,
+          "audio_us": 13664
+        },
+        {
+          "round": 20,
+          "passed": true,
+          "delivered": 60,
+          "early": 51,
+          "p95_us": 1111,
+          "max_us": 1116,
+          "audio_us": 17382
+        }
+      ],
+      "failures": 0,
+      "duration_s": 2.594,
+      "compression_blocks": 36243,
+      "median_p95_us": 1212.0,
+      "worst_us": 1486,
+      "worst_audio_us": 18272
+    }
+  ]
+}

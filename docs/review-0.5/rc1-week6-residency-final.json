@@ -1,0 +1,220 @@
+{
+  "week5": {
+    "sha256": "d98948eaa584eab832e41671111903e398c6f390fd078fb0a3f64ab7c5aed923",
+    "summary": {
+      "first_snapshot_ms": 1178.41,
+      "load_ms": 1050.25,
+      "bind_ms": 0.1,
+      "init_ms": 127.93,
+      "read_ms": 0.12,
+      "private_delta_mib": 2.61,
+      "rss_delta_mib": 7.81,
+      "threads_delta": 5,
+      "returned_snapshots": 1,
+      "changed_snapshots": 1,
+      "bytes_after_first": 6716,
+      "poll_total_us": 71664.2
+    },
+    "timeline": [
+      {
+        "seconds": 0,
+        "private_delta": 1699840,
+        "rss_delta": 6443008,
+        "threads_delta": 6
+      },
+      {
+        "seconds": 30,
+        "private_delta": 2846720,
+        "rss_delta": 7925760,
+        "threads_delta": 8
+      },
+      {
+        "seconds": 60,
+        "private_delta": 2740224,
+        "rss_delta": 7892992,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 90,
+        "private_delta": 2740224,
+        "rss_delta": 8028160,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 120,
+        "private_delta": 2740224,
+        "rss_delta": 8028160,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 150,
+        "private_delta": 2740224,
+        "rss_delta": 8060928,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 180,
+        "private_delta": 2740224,
+        "rss_delta": 8060928,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 210,
+        "private_delta": 2740224,
+        "rss_delta": 8060928,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 240,
+        "private_delta": 2740224,
+        "rss_delta": 8060928,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 270,
+        "private_delta": 2740224,
+        "rss_delta": 8060928,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 300,
+        "private_delta": 2740224,
+        "rss_delta": 8183808,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 330,
+        "private_delta": 2740224,
+        "rss_delta": 8187904,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 360,
+        "private_delta": 2740224,
+        "rss_delta": 8187904,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 390,
+        "private_delta": 2740224,
+        "rss_delta": 8187904,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 420,
+        "private_delta": 2740224,
+        "rss_delta": 8187904,
+        "threads_delta": 5
+      }
+    ]
+  },
+  "week6": {
+    "sha256": "55c32e92ba32c737397f12b0cace509f18074eb3eba35d42456312dd078e1fc2",
+    "summary": {
+      "first_snapshot_ms": 2016.7,
+      "load_ms": 1890.18,
+      "bind_ms": 0.11,
+      "init_ms": 126.29,
+      "read_ms": 0.13,
+      "private_delta_mib": 2.48,
+      "rss_delta_mib": 7.58,
+      "threads_delta": 5,
+      "returned_snapshots": 1,
+      "changed_snapshots": 1,
+      "bytes_after_first": 6716,
+      "poll_total_us": 73920.3
+    },
+    "timeline": [
+      {
+        "seconds": 0,
+        "private_delta": 1814528,
+        "rss_delta": 6406144,
+        "threads_delta": 6
+      },
+      {
+        "seconds": 30,
+        "private_delta": 1949696,
+        "rss_delta": 7118848,
+        "threads_delta": 8
+      },
+      {
+        "seconds": 60,
+        "private_delta": 2592768,
+        "rss_delta": 7712768,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 90,
+        "private_delta": 2592768,
+        "rss_delta": 7712768,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 120,
+        "private_delta": 2592768,
+        "rss_delta": 7712768,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 150,
+        "private_delta": 2592768,
+        "rss_delta": 7745536,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 180,
+        "private_delta": 2592768,
+        "rss_delta": 7745536,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 210,
+        "private_delta": 2592768,
+        "rss_delta": 7745536,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 240,
+        "private_delta": 2592768,
+        "rss_delta": 7745536,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 270,
+        "private_delta": 2596864,
+        "rss_delta": 7749632,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 300,
+        "private_delta": 2596864,
+        "rss_delta": 7942144,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 330,
+        "private_delta": 2596864,
+        "rss_delta": 7950336,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 360,
+        "private_delta": 2596864,
+        "rss_delta": 7950336,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 390,
+        "private_delta": 2596864,
+        "rss_delta": 7950336,
+        "threads_delta": 5
+      },
+      {
+        "seconds": 420,
+        "private_delta": 2596864,
+        "rss_delta": 7950336,
+        "threads_delta": 5
+      }
+    ]
+  }
+}

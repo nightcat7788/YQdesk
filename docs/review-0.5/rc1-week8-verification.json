@@ -1,0 +1,125 @@
+{
+  "build": "0.5.0+11",
+  "package": {
+    "YQdesk-windows-x64.zip": "011009dfb6464a46608d13a9e9a7e3f0e75ada39c0611d7747302fa834e569fa",
+    "YQdesk-Setup-0.5.0-x64.exe": "1df1dd743afeb92baab9d697484c9d91eebbfaf7e44da94430e9e884d45a964d"
+  },
+  "authenticode": "NotSigned",
+  "portable_entries": 33,
+  "embedded_files": 33,
+  "gnb_assets": 9,
+  "flutter": 284,
+  "rust": {
+    "suite": {
+      "passed": 1449,
+      "ignored": 49,
+      "failed": 0
+    },
+    "release": {
+      "passed": 362,
+      "ignored": 1,
+      "failed": 0
+    },
+    "media": {
+      "passed": 53,
+      "ignored": 0,
+      "failed": 0
+    },
+    "adapt_v2": {
+      "passed": 6,
+      "ignored": 0,
+      "failed": 0
+    },
+    "opus": {
+      "passed": 750,
+      "ignored": 2,
+      "failed": 0
+    },
+    "gpu": {
+      "passed": 12,
+      "ignored": 0,
+      "failed": 0
+    },
+    "encoder_error": {
+      "passed": 1,
+      "ignored": 0,
+      "failed": 0
+    },
+    "release_encoder_and_synthetic": {
+      "passed": 7,
+      "ignored": 0,
+      "failed": 0
+    },
+    "recovery_repeated": {
+      "passed": 30,
+      "ignored": 0,
+      "failed": 0
+    },
+    "gnb_repeated": {
+      "passed": 100,
+      "ignored": 0,
+      "failed": 0
+    },
+    "macos_repeated": {
+      "passed": 40,
+      "ignored": 0,
+      "failed": 0
+    },
+    "phase3": {
+      "passed": 130,
+      "ignored": 0,
+      "failed": 0
+    },
+    "parser": {
+      "passed": 10,
+      "ignored": 0,
+      "failed": 0
+    }
+  },
+  "first_workspace": {
+    "passed": 1448,
+    "failed": 1,
+    "ignored": 49,
+    "failing_test": "mac_first_unpause_cannot_capture_a_replacement_main_display"
+  },
+  "first_workspace_resolution": "Controller consumes feature messages into peer_features. Keep a separate session owner until the last queued message has arrived, as in the product. Unchanged 2 second timeout.",
+  "synthetic_4k": {
+    "sha256": "7f5f3a870567e8d058c18b02d3db55182d4675fb9d39ef84b424838e03313049",
+    "initial": {
+      "fps": 57.3,
+      "mbps": 78.2,
+      "generate_p50_us": 2220.0,
+      "generate_max_us": 4376.0,
+      "encode_p50_ms": 13.21,
+      "encode_p99_ms": 19.33,
+      "keyframes": 1.0,
+      "plain_fps": 59.4
+    },
+    "repeat": {
+      "fps": 60.2,
+      "mbps": 82.2,
+      "generate_p50_us": 2361.0,
+      "generate_max_us": 7184.0,
+      "encode_p50_ms": 13.01,
+      "encode_p99_ms": 15.95,
+      "keyframes": 1.0,
+      "plain_fps": 60.0
+    }
+  },
+  "additional_timing_failures": [
+    19,
+    0,
+    0
+  ],
+  "gpu_pair_failures": {
+    "gpu-pairs": {
+      "previous": 1,
+      "current": 1
+    },
+    "gpu-repeat": {
+      "previous": 1,
+      "current": 0
+    }
+  },
+  "notes": "Suites overlap. Supplemental stress and GPU A/B attempts are reported separately from cargo workspace. An initial GPU comparison aborted during Windows console output before any complete pair was recorded. macOS host uses fake native interfaces on Windows. No remote GNB or elevated installation."
+}

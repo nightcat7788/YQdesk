@@ -1964,3 +1964,66 @@ async fn expected_codec_ignores_stale_high_seq_frames_on_live_codec_switch_reset
         "delayed stale Yuv444 seq=50 after H264 seq=0 must not break sync_state for H264 P-frames 1..=3"
     );
 }
+
+#[tokio::test]
+async fn reordered_headers_recover_in_the_existing_decode_window() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&remote, 0, true).await;
+    assert_eq!(
+        wait_for_traces(&receiver, Duration::from_secs(1), Vec::new(), &[0]).await,
+        [0]
+    );
+    send(&remote, 2, false).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    send(&remote, 1, false).await;
+    assert_eq!(
+        wait_for_traces(&receiver, Duration::from_secs(1), Vec::new(), &[1, 2]).await,
+        [1, 2]
+    );
+    receiver.stop();
+    receiver.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_old_delta_deadline_cannot_undo_a_presented_keyframe() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_playback_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&remote, 0, true).await;
+    assert_eq!(
+        wait_for_traces(&receiver, Duration::from_secs(1), Vec::new(), &[0]).await,
+        [0]
+    );
+    let _stalled = remote.open_video(&header(1, false, 8)).await.unwrap();
+    send(&remote, 2, true).await;
+    assert_eq!(
+        wait_for_traces(&receiver, Duration::from_secs(1), Vec::new(), &[2]).await,
+        [2]
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while receiver.snapshot.borrow().report.late == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    send(&remote, 3, false).await;
+    assert_eq!(
+        wait_for_traces(&receiver, Duration::from_secs(1), Vec::new(), &[3]).await,
+        [3]
+    );
+    receiver.stop();
+    receiver.join().await.unwrap();
+}

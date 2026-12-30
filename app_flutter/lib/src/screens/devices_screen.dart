@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
-import '../models/gnb_network.dart';
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/dialogs.dart';
@@ -25,7 +25,12 @@ class DevicesScreen extends StatefulWidget {
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
 
-enum _DeviceFilter { all, online, offline, wol, lan }
+enum _DeviceFilter { all, online, offline, wol, lan, gnb }
+
+String _deviceCardName(YqDeviceItem device, {required bool isSelf}) {
+  final name = isSelf ? device.name : device.connectionName;
+  return name.isEmpty ? device.id : name;
+}
 
 class _DevicesScreenState extends State<DevicesScreen> {
   final TextEditingController _searchController = TextEditingController();
@@ -33,6 +38,9 @@ class _DevicesScreenState extends State<DevicesScreen> {
   bool _isGridView = true;
   _DeviceFilter _filter = _DeviceFilter.all;
   String? _selectedTag;
+  // Rows can change position as discovery or search updates. Never associate
+  // expanded diagnostics with the previous occupant of a list index.
+  (String, String, String)? _expanded;
 
   static final _idSpaces = RegExp(r'[\s\u2009\u00A0]+');
   static final _groupedId = RegExp(r'\b(\d{3})[\s-]+(\d{3})[\s-]+(\d{3})\b');
@@ -66,6 +74,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
         !keyboard.isAltPressed &&
         !keyboard.isShiftPressed) {
       _searchFocus.requestFocus();
+      Scrollable.ensureVisible(_searchFocus.context!, alignment: 0.15);
       _searchController.selection = TextSelection(
         baseOffset: 0,
         extentOffset: _searchController.text.length,
@@ -87,6 +96,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
 
   void _clearSearch({bool resetFilters = false}) {
     setState(() {
+      _expanded = null;
       _searchController.clear();
       if (resetFilters) {
         _filter = _DeviceFilter.all;
@@ -166,48 +176,23 @@ class _DevicesScreenState extends State<DevicesScreen> {
     }
   }
 
-  Future<void> _openPasswordConnectDialog(
-    YqDeviceItem device, {
+  Future<void> _openDevice(
+    DeviceAccess access,
+    String permission, {
     bool headlessTerminal = false,
     bool headlessFiles = false,
+    bool alwaysPrompt = false,
   }) async {
-    final target = device.effectiveTarget;
-    final res = await showDialog<YqCommandResult>(
-      context: context,
-      builder: (_) => YqPasswordConnectDialog(
-        device: device,
-        lanMode: device.isLan,
-        headlessTerminal: headlessTerminal,
-        headlessFiles: headlessFiles,
-        onConnect: (code, permission) => widget.bridge.connect(
-          target: target,
-          code: code,
-          permission: permission,
-          headlessTerminal: headlessTerminal,
-          headlessFiles: headlessFiles,
-        ),
-        onDirectConnect:
-            device.isLan &&
-                device.accountBound &&
-                !widget.bridge.state.requiresAccountPassword
-            ? () {
-                final directRes = widget.bridge.connect(
-                  target: target,
-                  code: '',
-                  permission: 'control',
-                  headlessTerminal: headlessTerminal,
-                  headlessFiles: headlessFiles,
-                );
-                if (!directRes.ok && directRes.message.isNotEmpty) {
-                  _showSnack(directRes.message);
-                }
-              }
-            : null,
-      ),
+    final res = await requestDeviceConnection(
+      context,
+      widget.bridge,
+      access,
+      permission: permission,
+      alwaysPrompt: alwaysPrompt,
+      headlessTerminal: headlessTerminal,
+      headlessFiles: headlessFiles,
     );
-    if (res != null && mounted && res.message.isNotEmpty) {
-      _showSnack(res.message);
-    }
+    if (res != null && !res.ok && mounted) _showSnack(res.message);
   }
 
   Future<void> _confirmUnbindDevice(YqDeviceItem device) async {
@@ -216,7 +201,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
       builder: (ctx) {
         final p = YqTheme.paletteOf(ctx);
         final label = device.name.isNotEmpty
-            ? device.name
+            ? _deviceCardName(device, isSelf: false)
             : formatGroupedDeviceId(device.id);
         return AlertDialog(
           key: const Key('device_unbind_confirm_dialog'),
@@ -240,7 +225,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
             FilledButton(
               key: const Key('device_unbind_confirm_btn'),
               style: FilledButton.styleFrom(
-                backgroundColor: p.errorBorder,
+                backgroundColor: YqTheme.dangerFill,
                 foregroundColor: Colors.white,
               ),
               onPressed: () => Navigator.of(ctx).pop(true),
@@ -332,33 +317,21 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Widget build(BuildContext context) {
     final state = widget.bridge.state;
     final p = YqTheme.paletteOf(context);
-    final selfId = state.deviceId.replaceAll(_idSpaces, '');
-    bool isSelfDevice(YqDeviceItem d) {
-      if (d.isSelf) return true;
-      final id = d.id.replaceAll(_idSpaces, '');
-      return selfId.isNotEmpty && id == selfId;
-    }
+    final directory = DeviceDirectory(state);
+    final isSelfDevice = directory.isSelf;
+    final resolve = directory.access;
 
-    final visibleDevices =
-        state.devices.where((d) {
-          final id = d.id.replaceAll(_idSpaces, '');
-          if (id == 'local') return false;
-          // When logged in, display ALL bound devices under the account
-          // (including this machine, online peers, and offline peers).
-          if (!state.account.loggedIn && isSelfDevice(d)) return false;
-          return true;
-        }).toList()..sort((a, b) {
-          if (a.online != b.online) return a.online ? -1 : 1;
-          final aSelf = isSelfDevice(a);
-          final bSelf = isSelfDevice(b);
-          if (aSelf != bSelf) return aSelf ? -1 : 1;
-          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-        });
+    final visibleDevices = state.devices
+        .where((d) {
+          if (d.id.replaceAll(_idSpaces, '') == 'local') return false;
+          return state.account.loggedIn || !isSelfDevice(d);
+        })
+        .toList(growable: false);
 
     final onlineCount = visibleDevices.where((d) => d.online).length;
     final offlineCount = visibleDevices.length - onlineCount;
     final wolCount = visibleDevices.where((d) => d.mac.isNotEmpty).length;
-    final lanCount = visibleDevices.where((d) => d.isLan).length;
+    final lanCount = visibleDevices.where((d) => resolve(d).lan).length;
     final availableTags = <String>{
       for (final d in visibleDevices)
         for (final t in d.tags)
@@ -369,37 +342,15 @@ class _DevicesScreenState extends State<DevicesScreen> {
     }
     final activeTag = _selectedTag;
 
-    final overlay = GnbNetwork(state);
-    final lanIps = <String, String>{
-      for (final lan in state.lanDevices)
-        if (lan.gnbIp.trim().isNotEmpty) ...{
-          lan.id: lan.gnbIp.trim(),
-          if (lan.shortId.isNotEmpty) lan.shortId: lan.gnbIp.trim(),
-        },
-    };
-    ({String ip, bool direct, int latencyMs}) resolveDeviceGnbInfo(
-      YqDeviceItem d,
-    ) {
-      if (isSelfDevice(d)) {
-        final selfGnbIp = d.gnbIp.trim().isNotEmpty
-            ? d.gnbIp.trim()
-            : ((state.gnb.running || state.gnb.enabled)
-                  ? state.gnb.virtualIp.trim()
-                  : '');
-        return (ip: selfGnbIp, direct: state.gnb.running, latencyMs: 0);
-      }
+    bool gnbAvailable(YqDeviceItem d) =>
+        resolve(d).canConnect && resolve(d).gnbReady;
 
-      final ip = d.gnbIp.trim().isNotEmpty
-          ? d.gnbIp.trim()
-          : lanIps[d.lanTarget] ?? lanIps[d.id] ?? '';
-      final node = overlay.at(ip);
-      final direct = node?.direct == true && d.gnbDirect != false;
-      return (
-        ip: ip,
-        direct: direct,
-        latencyMs: direct ? node?.peer?.latencyMs ?? 0 : 0,
-      );
-    }
+    final showGnbFilter =
+        _filter == _DeviceFilter.gnb ||
+        (state.gnb.running && state.networkRouteMode != 'standard');
+    final gnbCount = showGnbFilter
+        ? visibleDevices.where(gnbAvailable).length
+        : 0;
 
     // Treat a pasted 3-3-3 ID as one term. Its fragments must stay in order
     // even if other fields happen to contain the same groups of digits.
@@ -410,50 +361,107 @@ class _DevicesScreenState extends State<DevicesScreen> {
         .split(_idSpaces);
     final isFiltered =
         query.isNotEmpty || activeTag != null || _filter != _DeviceFilter.all;
-    final filtered = visibleDevices
-        .where((d) {
-          if (_filter == _DeviceFilter.online && !d.online) return false;
-          if (_filter == _DeviceFilter.offline && d.online) return false;
-          if (_filter == _DeviceFilter.wol && d.mac.isEmpty) return false;
-          if (_filter == _DeviceFilter.lan && !d.isLan) return false;
-          if (activeTag != null && !d.tags.any((t) => t.trim() == activeTag)) {
-            return false;
-          }
-          if (query.isEmpty) return true;
-          final fields = [
-            d.id.replaceAll(_idSpaces, ''),
-            d.name,
-            d.alias,
-            d.hostname,
-            d.platform,
-            d.lanAddr,
-            resolveDeviceGnbInfo(d).ip,
-            ...d.tags,
-          ].join(' ').toLowerCase();
-          return terms.every(fields.contains);
-        })
-        .toList(growable: false);
+    final filtered = !isFiltered
+        ? visibleDevices
+        : visibleDevices
+              .where((d) {
+                if (_filter == _DeviceFilter.online && !d.online) return false;
+                if (_filter == _DeviceFilter.offline && d.online) return false;
+                if (_filter == _DeviceFilter.wol && d.mac.isEmpty) return false;
+                if (_filter == _DeviceFilter.lan && !resolve(d).lan) {
+                  return false;
+                }
+                if (_filter == _DeviceFilter.gnb && !gnbAvailable(d)) {
+                  return false;
+                }
+                if (activeTag != null &&
+                    !d.tags.any((t) => t.trim() == activeTag)) {
+                  return false;
+                }
+                if (query.isEmpty) return true;
+                final self = isSelfDevice(d);
+                final fields = [
+                  d.id.replaceAll(_idSpaces, ''),
+                  _deviceCardName(d, isSelf: self),
+                  d.alias,
+                  d.hostname,
+                  DeviceAccess.platformLabel(d.platform),
+                  self ? state.localLanIp : d.lanAddr,
+                  resolve(d).gnbIp,
+                  ...d.tags,
+                ].join(' ').toLowerCase();
+                return terms.every(fields.contains);
+              })
+              .toList(growable: false);
+
+    filtered.sort((a, b) {
+      if (a.online != b.online) return a.online ? -1 : 1;
+      final aSelf = isSelfDevice(a);
+      final bSelf = isSelfDevice(b);
+      if (aSelf != bSelf) return aSelf ? -1 : 1;
+      if (a.controlled != b.controlled) return a.controlled ? -1 : 1;
+      if (a.online && resolve(a).lan != resolve(b).lan) {
+        return resolve(a).lan ? -1 : 1;
+      }
+      if (a.online && gnbAvailable(a) != gnbAvailable(b)) {
+        return gnbAvailable(a) ? -1 : 1;
+      }
+      final byName = _deviceCardName(a, isSelf: aSelf).toLowerCase().compareTo(
+        _deviceCardName(b, isSelf: bSelf).toLowerCase(),
+      );
+      return byName != 0 ? byName : a.id.compareTo(b.id);
+    });
 
     final isCompact = MediaQuery.sizeOf(context).width < 600;
+    final pagePadding = isCompact ? 12.0 : 20.0;
+    const maxWidth = 1080.0;
+    Widget filterChip(_DeviceFilter type, String label, int count) {
+      final all = type == _DeviceFilter.all;
+      return ChoiceChip(
+        key: Key('devices_filter_${type.name}'),
+        label: Text('$label ($count)'),
+        labelStyle: TextStyle(
+          fontSize: isCompact ? 12 : 13,
+          fontWeight: FontWeight.w600,
+          color: _filter == type && (!all || activeTag == null)
+              ? p.navActiveFg
+              : p.textSecondary,
+        ),
+        labelPadding: isCompact
+            ? const EdgeInsets.symmetric(horizontal: 2)
+            : null,
+        visualDensity: const VisualDensity(vertical: -1),
+        showCheckmark: false,
+        selectedColor: p.navActiveBg,
+        side: BorderSide(
+          color: _filter == type && (!all || activeTag == null)
+              ? p.navActiveBorder
+              : p.border,
+        ),
+        selected: _filter == type && (!all || activeTag == null),
+        onSelected: (_) => setState(() {
+          _expanded = null;
+          _filter = type;
+          if (all) _selectedTag = null;
+        }),
+      );
+    }
 
-    return SingleChildScrollView(
-      padding: EdgeInsets.all(isCompact ? 12 : 24),
+    final header = Padding(
+      padding: EdgeInsets.fromLTRB(pagePadding, pagePadding, pagePadding, 0),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1080),
+          constraints: const BoxConstraints(maxWidth: maxWidth),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               _buildHeader(context),
-              SizedBox(height: isCompact ? 10 : 16),
+              SizedBox(height: isCompact ? 6 : 10),
               YqWaterfallItem(
                 index: 0,
                 child: _buildAccountBanner(
                   context,
                   state.account,
-                  totalDevices: visibleDevices.length,
-                  onlineCount: onlineCount,
-                  offlineCount: offlineCount,
                   compact: isCompact,
                 ),
               ),
@@ -493,57 +501,30 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   ),
                 ),
               ],
-              SizedBox(height: isCompact ? 10 : 18),
+              SizedBox(height: isCompact ? 10 : 12),
               if (widget.bridge.isLoading)
                 _buildLoadingState(context)
               else if (visibleDevices.isEmpty)
                 _buildEmptyState(context, state.account)
               else ...[
                 _buildSearchBar(context, compact: isCompact),
-                const SizedBox(height: 10),
+                SizedBox(height: isCompact ? 6 : 10),
                 Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
+                  spacing: isCompact ? 6 : 8,
+                  runSpacing: isCompact ? 0 : 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    ChoiceChip(
-                      key: const Key('devices_filter_all'),
-                      label: Text('全部 (${visibleDevices.length})'),
-                      selected:
-                          _filter == _DeviceFilter.all && activeTag == null,
-                      onSelected: (_) => setState(() {
-                        _filter = _DeviceFilter.all;
-                        _selectedTag = null;
-                      }),
-                    ),
-                    ChoiceChip(
-                      key: const Key('devices_filter_online'),
-                      label: Text('在线 ($onlineCount)'),
-                      selected: _filter == _DeviceFilter.online,
-                      onSelected: (_) =>
-                          setState(() => _filter = _DeviceFilter.online),
-                    ),
-                    ChoiceChip(
-                      key: const Key('devices_filter_offline'),
-                      label: Text('离线 ($offlineCount)'),
-                      selected: _filter == _DeviceFilter.offline,
-                      onSelected: (_) =>
-                          setState(() => _filter = _DeviceFilter.offline),
-                    ),
-                    ChoiceChip(
-                      key: const Key('devices_filter_wol'),
-                      label: Text('支持 WOL ($wolCount)'),
-                      selected: _filter == _DeviceFilter.wol,
-                      onSelected: (_) =>
-                          setState(() => _filter = _DeviceFilter.wol),
-                    ),
-                    ChoiceChip(
-                      key: const Key('devices_filter_lan'),
-                      label: Text('局域网 ($lanCount)'),
-                      selected: _filter == _DeviceFilter.lan,
-                      onSelected: (_) =>
-                          setState(() => _filter = _DeviceFilter.lan),
-                    ),
+                    filterChip(_DeviceFilter.all, '全部', visibleDevices.length),
+                    filterChip(_DeviceFilter.online, '在线', onlineCount),
+                    if (!isCompact ||
+                        offlineCount > 0 ||
+                        _filter == _DeviceFilter.offline)
+                      filterChip(_DeviceFilter.offline, '离线', offlineCount),
+                    filterChip(_DeviceFilter.lan, '局域网', lanCount),
+                    if (showGnbFilter)
+                      filterChip(_DeviceFilter.gnb, 'GNB 可用', gnbCount),
+                    if (wolCount > 0 || _filter == _DeviceFilter.wol)
+                      filterChip(_DeviceFilter.wol, '支持 WOL', wolCount),
                     if (isFiltered && filtered.isNotEmpty)
                       Row(
                         mainAxisSize: MainAxisSize.min,
@@ -588,7 +569,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                           ),
                           const SizedBox(width: 4),
                           Text(
-                            '标签筛选：',
+                            '标签',
                             style: TextStyle(
                               color: p.textMuted,
                               fontSize: 12,
@@ -623,6 +604,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                           ),
                           selected: selected,
                           onSelected: (_) => setState(() {
+                            _expanded = null;
                             _selectedTag = selected ? null : tag;
                           }),
                         );
@@ -674,189 +656,115 @@ class _DevicesScreenState extends State<DevicesScreen> {
                         ),
                       ),
                     ),
-                  )
-                else if (_isGridView)
-                  LayoutBuilder(
-                    builder: (context, c) {
-                      final cols = c.maxWidth >= 720 ? 2 : 1;
-                      final spacing = isCompact ? 10.0 : 14.0;
-                      final cardW = math.max(
-                        1.0,
-                        (c.maxWidth - spacing * (cols - 1)) / cols,
-                      );
-                      return Wrap(
-                        key: const Key('devices_grid_view'),
-                        spacing: spacing,
-                        runSpacing: spacing,
-                        children: [
-                          for (var i = 0; i < filtered.length; i++)
-                            SizedBox(
-                              width: cardW,
-                              child: YqWaterfallItem(
-                                key: ValueKey<String>(
-                                  'dev_grid_wf_${filtered[i].id}',
-                                ),
-                                index: i,
-                                child: Builder(
-                                  builder: (_) {
-                                    final gnbInfo = resolveDeviceGnbInfo(
-                                      filtered[i],
-                                    );
-                                    return _DeviceWallCard(
-                                      device: filtered[i],
-                                      gnbIp: gnbInfo.ip,
-                                      gnbDirect: gnbInfo.direct,
-                                      gnbLatencyMs: gnbInfo.latencyMs,
-                                      onCopyGnbIp: gnbInfo.ip.isNotEmpty
-                                          ? () => _copyGnbIp(gnbInfo.ip)
-                                          : null,
-                                      isSelf: isSelfDevice(filtered[i]),
-                                      localDeviceHealth: state.deviceHealth,
-                                      isGrid: true,
-                                      compact: isCompact,
-                                      requirePassword:
-                                          state.requiresAccountPassword,
-                                      onConnect:
-                                          (
-                                            permission, {
-                                            bool headlessTerminal = false,
-                                            bool headlessFiles = false,
-                                          }) {
-                                            final device = filtered[i];
-                                            final res = widget.bridge.connect(
-                                              target: device.effectiveTarget,
-                                              code: '',
-                                              permission: permission,
-                                              headlessTerminal:
-                                                  headlessTerminal,
-                                              headlessFiles: headlessFiles,
-                                            );
-                                            if (!res.ok &&
-                                                res.message.isNotEmpty) {
-                                              _showSnack(res.message);
-                                            }
-                                          },
-                                      onEditTags: () =>
-                                          _openTagsDialog(filtered[i]),
-                                      onBindMac: () =>
-                                          _openWolBindDialog(filtered[i]),
-                                      onWake: () => _wakeDevice(filtered[i]),
-                                      onRename: () =>
-                                          _openRenameDialog(filtered[i]),
-                                      onPasswordConnect: () =>
-                                          _openPasswordConnectDialog(
-                                            filtered[i],
-                                          ),
-                                      onPasswordTerminalConnect: () =>
-                                          _openPasswordConnectDialog(
-                                            filtered[i],
-                                            headlessTerminal: true,
-                                          ),
-                                      onPasswordFilesConnect: () =>
-                                          _openPasswordConnectDialog(
-                                            filtered[i],
-                                            headlessFiles: true,
-                                          ),
-                                      onCopyId: () =>
-                                          _copyDeviceId(filtered[i].id),
-                                      onUnbindDevice: isSelfDevice(filtered[i])
-                                          ? _unbindLocalDevice
-                                          : () => _confirmUnbindDevice(
-                                              filtered[i],
-                                            ),
-                                    );
-                                  },
-                                ),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
-                  )
-                else
-                  Column(
-                    key: const Key('devices_list_view'),
-                    children: [
-                      for (var i = 0; i < filtered.length; i++)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 12),
-                          child: YqWaterfallItem(
-                            key: ValueKey<String>(
-                              'dev_list_wf_${filtered[i].id}',
-                            ),
-                            index: i,
-                            child: Builder(
-                              builder: (_) {
-                                final gnbInfo = resolveDeviceGnbInfo(
-                                  filtered[i],
-                                );
-                                return _DeviceWallCard(
-                                  device: filtered[i],
-                                  gnbIp: gnbInfo.ip,
-                                  gnbDirect: gnbInfo.direct,
-                                  gnbLatencyMs: gnbInfo.latencyMs,
-                                  onCopyGnbIp: gnbInfo.ip.isNotEmpty
-                                      ? () => _copyGnbIp(gnbInfo.ip)
-                                      : null,
-                                  isSelf: isSelfDevice(filtered[i]),
-                                  localDeviceHealth: state.deviceHealth,
-                                  isGrid: false,
-                                  compact: isCompact,
-                                  requirePassword:
-                                      state.requiresAccountPassword,
-                                  onConnect:
-                                      (
-                                        permission, {
-                                        bool headlessTerminal = false,
-                                        bool headlessFiles = false,
-                                      }) {
-                                        final device = filtered[i];
-                                        final res = widget.bridge.connect(
-                                          target: device.effectiveTarget,
-                                          code: '',
-                                          permission: permission,
-                                          headlessTerminal: headlessTerminal,
-                                          headlessFiles: headlessFiles,
-                                        );
-                                        if (!res.ok && res.message.isNotEmpty) {
-                                          _showSnack(res.message);
-                                        }
-                                      },
-                                  onEditTags: () =>
-                                      _openTagsDialog(filtered[i]),
-                                  onBindMac: () =>
-                                      _openWolBindDialog(filtered[i]),
-                                  onWake: () => _wakeDevice(filtered[i]),
-                                  onRename: () =>
-                                      _openRenameDialog(filtered[i]),
-                                  onPasswordConnect: () =>
-                                      _openPasswordConnectDialog(filtered[i]),
-                                  onPasswordTerminalConnect: () =>
-                                      _openPasswordConnectDialog(
-                                        filtered[i],
-                                        headlessTerminal: true,
-                                      ),
-                                  onPasswordFilesConnect: () =>
-                                      _openPasswordConnectDialog(
-                                        filtered[i],
-                                        headlessFiles: true,
-                                      ),
-                                  onCopyId: () => _copyDeviceId(filtered[i].id),
-                                  onUnbindDevice: isSelfDevice(filtered[i])
-                                      ? _unbindLocalDevice
-                                      : () => _confirmUnbindDevice(filtered[i]),
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                    ],
                   ),
               ],
             ],
           ),
         ),
       ),
+    );
+
+    Widget cardAt(int index, double width) {
+      final device = filtered[index];
+      final self = isSelfDevice(device);
+      final status = resolve(device);
+      final row = (state.account.username, device.id, device.effectiveTarget);
+      return _DeviceWallCard(
+        key: ValueKey(device.id),
+        access: status,
+        onCopyGnbIp: status.gnbIp.isEmpty
+            ? null
+            : () => _copyGnbIp(status.gnbIp),
+        localLanIp: state.localLanIp,
+        localDeviceHealth: state.deviceHealth,
+        isGrid: _isGridView,
+        wideList: !_isGridView && width >= 894,
+        expanded: _expanded == row,
+        toggle: () => setState(() => _expanded = _expanded == row ? null : row),
+        compact: isCompact,
+        onConnect:
+            (
+              permission, {
+              bool headlessTerminal = false,
+              bool headlessFiles = false,
+              bool alwaysPrompt = false,
+            }) => _openDevice(
+              status,
+              permission,
+              headlessTerminal: headlessTerminal,
+              headlessFiles: headlessFiles,
+              alwaysPrompt: alwaysPrompt,
+            ),
+        onEditTags: () => _openTagsDialog(device),
+        onBindMac: () => _openWolBindDialog(device),
+        onWake: () => _wakeDevice(device),
+        onRename: () => _openRenameDialog(device),
+        onCopyId: () => _copyDeviceId(device.id),
+        onUnbindDevice: self
+            ? _unbindLocalDevice
+            : () => _confirmUnbindDevice(device),
+      );
+    }
+
+    return CustomScrollView(
+      key: const Key('devices_scroll_view'),
+      slivers: [
+        SliverToBoxAdapter(child: header),
+        if (!widget.bridge.isLoading && filtered.isNotEmpty)
+          SliverLayoutBuilder(
+            builder: (context, constraints) {
+              final inset = math.max(
+                pagePadding,
+                (constraints.crossAxisExtent - maxWidth) / 2,
+              );
+              final width = math.max(
+                0.0,
+                constraints.crossAxisExtent - 2 * inset,
+              );
+              final gap = !_isGridView
+                  ? 6.0
+                  : isCompact
+                  ? 10.0
+                  : 14.0;
+              final twoColumns = _isGridView && width >= 720;
+              final cardWidth = twoColumns ? (width - gap) / 2 : width;
+              // One desktop row or a small group of stacked cards at a
+              // time. Let each group size itself for tags and large text.
+              final batchSize = !_isGridView
+                  ? 1
+                  : twoColumns
+                  ? 2
+                  : 3;
+              return SliverPadding(
+                padding: EdgeInsets.fromLTRB(inset, 0, inset, pagePadding),
+                sliver: SliverList.builder(
+                  key: Key(
+                    _isGridView ? 'devices_grid_view' : 'devices_list_view',
+                  ),
+                  itemCount: (filtered.length / batchSize).ceil(),
+                  itemBuilder: (context, batch) {
+                    final first = batch * batchSize;
+                    final end = math.min(first + batchSize, filtered.length);
+                    return Padding(
+                      padding: EdgeInsets.only(bottom: gap),
+                      child: Wrap(
+                        spacing: gap,
+                        runSpacing: gap,
+                        children: [
+                          for (var i = first; i < end; i++)
+                            SizedBox(
+                              width: cardWidth,
+                              child: cardAt(i, cardWidth),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              );
+            },
+          ),
+      ],
     );
   }
 
@@ -895,26 +803,35 @@ class _DevicesScreenState extends State<DevicesScreen> {
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '我的设备',
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: compact ? 19 : 22,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  if (constraints.maxWidth >= 840) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      '从账号和局域网中查找设备，远程连接或传输文件。',
-                      style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+              if (constraints.maxWidth >= 840)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.lan_outlined, color: p.okFg, size: 19),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        !widget.bridge.state.usesGnbRoute
+                            ? '仅使用局域网直连'
+                            : '局域网优先 · 跨网使用 GNB',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
                   ],
-                ],
-              ),
+                )
+              else
+                Text(
+                  '我的设备',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 19,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
               Wrap(
                 spacing: 8,
                 runSpacing: 6,
@@ -943,6 +860,10 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Widget _buildSearchBar(BuildContext context, {required bool compact}) {
     final p = YqTheme.paletteOf(context);
     final mac = Theme.of(context).platform == TargetPlatform.macOS;
+    final showShortcuts =
+        !compact &&
+        MediaQuery.sizeOf(context).width >= 980 &&
+        MediaQuery.textScalerOf(context).scale(12) <= 16;
     Widget viewButton(bool grid) {
       final selected = grid == _isGridView;
       return IconButton(
@@ -956,7 +877,10 @@ class _DevicesScreenState extends State<DevicesScreen> {
           minimumSize: Size.square(compact ? 40 : 36),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
-        onPressed: () => setState(() => _isGridView = grid),
+        onPressed: () => setState(() {
+          _expanded = null;
+          _isGridView = grid;
+        }),
         icon: Icon(
           grid ? Icons.grid_view_rounded : Icons.view_list_rounded,
           size: 19,
@@ -973,9 +897,9 @@ class _DevicesScreenState extends State<DevicesScreen> {
             focusNode: _searchFocus,
             textInputAction: TextInputAction.search,
             autocorrect: false,
-            onChanged: (_) => setState(() {}),
+            onChanged: (_) => setState(() => _expanded = null),
             decoration: InputDecoration(
-              hintText: compact ? '搜索设备' : '搜索名称、设备 ID、标签或 IP，空格可组合多个关键词',
+              hintText: compact ? '搜索设备' : '搜索设备名称、ID、标签或 IP',
               hintMaxLines: 1,
               prefixIcon: const Icon(Icons.search_rounded, size: 20),
               suffixIcon: _searchController.text.isNotEmpty
@@ -985,14 +909,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
                       onPressed: _clearSearch,
                       icon: const Icon(Icons.close_rounded, size: 18),
                     )
-                  : compact
+                  : !showShortcuts
                   ? null
                   : Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       child: Center(
                         widthFactor: 1,
                         child: Text(
-                          mac ? '⌘ F' : 'Ctrl + F',
+                          mac ? '⌘ F  ·  快连 ⌘ K' : 'Ctrl + F  ·  快连 Ctrl + K',
                           style: TextStyle(fontSize: 12, color: p.textMuted),
                         ),
                       ),
@@ -1055,14 +979,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Widget _buildAccountBanner(
     BuildContext context,
     YqAccountState account, {
-    int totalDevices = 0,
-    int onlineCount = 0,
-    int offlineCount = 0,
     bool compact = false,
   }) {
     final p = YqTheme.paletteOf(context);
     final initial = account.username.trim().isNotEmpty
-        ? account.username.trim().substring(0, 1).toUpperCase()
+        ? account.username.trim().characters.first.toUpperCase()
         : 'U';
 
     if (!account.loggedIn) {
@@ -1070,7 +991,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
         key: const Key('devices_account_banner'),
         padding: compact
             ? const EdgeInsets.symmetric(horizontal: 12, vertical: 10)
-            : const EdgeInsets.all(18),
+            : const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1084,15 +1005,15 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Container(
-                      width: compact ? 32 : 42,
-                      height: compact ? 32 : 42,
+                      width: 32,
+                      height: 32,
                       decoration: BoxDecoration(
-                        gradient: YqTheme.uuAccentGradient,
+                        color: p.navActiveBg,
                         borderRadius: BorderRadius.circular(compact ? 9 : 12),
                       ),
                       child: Icon(
                         Icons.cloud_sync_rounded,
-                        color: Colors.white,
+                        color: p.navActiveFg,
                         size: compact ? 18 : 22,
                       ),
                     ),
@@ -1172,14 +1093,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
     return YqSectionCard(
       key: const Key('devices_account_banner'),
       padding: compact
-          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 10)
-          : const EdgeInsets.all(18),
+          ? const EdgeInsets.symmetric(horizontal: 10, vertical: 3)
+          : const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Wrap(
-            spacing: 14,
-            runSpacing: 12,
+            spacing: compact ? 8 : 14,
+            runSpacing: compact ? 4 : 12,
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
@@ -1187,17 +1108,17 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    width: 42,
-                    height: 42,
-                    decoration: const BoxDecoration(
-                      gradient: YqTheme.uuAccentGradient,
+                    width: compact ? 30 : 34,
+                    height: compact ? 30 : 34,
+                    decoration: BoxDecoration(
+                      color: p.navActiveBg,
                       shape: BoxShape.circle,
                     ),
                     alignment: Alignment.center,
                     child: Text(
                       initial,
-                      style: const TextStyle(
-                        color: Colors.white,
+                      style: TextStyle(
+                        color: p.navActiveFg,
                         fontSize: 17,
                         fontWeight: FontWeight.w800,
                       ),
@@ -1215,6 +1136,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
                           children: [
                             Text(
                               account.username,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 color: p.textPrimary,
                                 fontSize: 15.5,
@@ -1234,14 +1157,16 @@ class _DevicesScreenState extends State<DevicesScreen> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '账号下共 $totalDevices 台设备（在线 $onlineCount · 离线 $offlineCount）${account.requirePassword ? ' · 本机已启用连接密码二次校验' : ''}',
-                          style: TextStyle(
-                            color: p.textSecondary,
-                            fontSize: 12.5,
+                        if (account.requirePassword) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            '本机已启用连接密码二次校验',
+                            style: TextStyle(
+                              color: p.textSecondary,
+                              fontSize: 12.5,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ),
@@ -1258,19 +1183,40 @@ class _DevicesScreenState extends State<DevicesScreen> {
                       icon: const Icon(Icons.link_rounded, size: 17),
                       label: const Text('一键绑定本机'),
                     )
-                  else
-                    OutlinedButton.icon(
+                  else if (compact)
+                    IconButton(
                       key: const Key('devices_unbind_local_btn'),
+                      tooltip: '解绑本机',
+                      onPressed: account.busy ? null : _unbindLocalDevice,
+                      icon: const Icon(Icons.link_off_rounded, size: 19),
+                    )
+                  else
+                    TextButton.icon(
+                      key: const Key('devices_unbind_local_btn'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: p.textSecondary,
+                      ),
                       onPressed: account.busy ? null : _unbindLocalDevice,
                       icon: const Icon(Icons.link_off_rounded, size: 17),
                       label: const Text('解绑本机'),
                     ),
-                  OutlinedButton.icon(
-                    key: const Key('devices_logout_btn'),
-                    onPressed: account.busy ? null : _logoutAccount,
-                    icon: const Icon(Icons.logout_rounded, size: 17),
-                    label: const Text('退出登录'),
-                  ),
+                  if (compact)
+                    IconButton(
+                      key: const Key('devices_logout_btn'),
+                      tooltip: '退出登录',
+                      onPressed: account.busy ? null : _logoutAccount,
+                      icon: const Icon(Icons.logout_rounded, size: 19),
+                    )
+                  else
+                    TextButton.icon(
+                      key: const Key('devices_logout_btn'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: p.textSecondary,
+                      ),
+                      onPressed: account.busy ? null : _logoutAccount,
+                      icon: const Icon(Icons.logout_rounded, size: 17),
+                      label: const Text('退出登录'),
+                    ),
                 ],
               ),
             ],
@@ -1438,51 +1384,45 @@ enum _DeviceCardMenuAction {
 
 class _DeviceWallCard extends StatelessWidget {
   const _DeviceWallCard({
-    required this.device,
-    this.gnbIp = '',
-    this.gnbDirect = true,
-    this.gnbLatencyMs = 0,
+    super.key,
+    required this.access,
     this.onCopyGnbIp,
-    this.isSelf = false,
+    required this.localLanIp,
     this.localDeviceHealth = '',
     required this.isGrid,
+    required this.wideList,
+    required this.expanded,
+    required this.toggle,
     this.compact = false,
-    this.requirePassword = false,
     required this.onConnect,
     required this.onEditTags,
     required this.onBindMac,
     required this.onWake,
     required this.onRename,
-    required this.onPasswordConnect,
-    required this.onPasswordTerminalConnect,
-    required this.onPasswordFilesConnect,
     required this.onCopyId,
     required this.onUnbindDevice,
   });
 
-  final YqDeviceItem device;
-  final String gnbIp;
-  final bool gnbDirect;
-  final int gnbLatencyMs;
+  final DeviceAccess access;
   final VoidCallback? onCopyGnbIp;
-  final bool isSelf;
+  final String localLanIp;
   final String localDeviceHealth;
   final bool isGrid;
+  final bool wideList;
+  final bool expanded;
+  final VoidCallback toggle;
   final bool compact;
-  final bool requirePassword;
   final void Function(
     String permission, {
     bool headlessTerminal,
     bool headlessFiles,
+    bool alwaysPrompt,
   })
   onConnect;
   final VoidCallback onEditTags;
   final VoidCallback onBindMac;
   final VoidCallback onWake;
   final VoidCallback onRename;
-  final VoidCallback onPasswordConnect;
-  final VoidCallback onPasswordTerminalConnect;
-  final VoidCallback onPasswordFilesConnect;
   final VoidCallback onCopyId;
   final VoidCallback onUnbindDevice;
 
@@ -1525,14 +1465,35 @@ class _DeviceWallCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final split = wideList && MediaQuery.textScalerOf(context).scale(14) <= 15;
+    final device = access.device;
+    final isSelf = access.isSelf;
+    final gnbDirect = access.gnbReady;
+    final gnbLatencyMs = access.latencyMs;
     final hasMac = device.mac.isNotEmpty;
-    final osLabel = device.platform.isNotEmpty ? device.platform : '桌面设备';
+    final osLabel = switch (device.platform.toLowerCase()) {
+      'windows' => 'Windows',
+      'macos' || 'macos-desktop' => 'macOS',
+      'android' => 'Android',
+      'ios' => 'iOS',
+      'linux' => 'Linux',
+      '' => '桌面设备',
+      _ => device.platform,
+    };
     final effectiveHealth = device.healthSummary.trim().isNotEmpty
         ? device.healthSummary.trim()
         : (isSelf ? localDeviceHealth.trim() : '');
-    final resolvedGnbIp = (gnbIp.isNotEmpty ? gnbIp : device.gnbIp).trim();
+    final resolvedGnbIp = access.gnbIp;
+    // Self is not a discovery result. This address is display-only and must
+    // never make the card a LAN target or contribute to the LAN filter.
+    final lanIp = isSelf ? localLanIp.trim() : (access.lan ? device.lanIp : '');
+    final showLanAsId =
+        !isSelf && device.id.startsWith('lan:') && lanIp.isNotEmpty;
+    final unverifiedGnb = resolvedGnbIp.isNotEmpty && !gnbDirect;
     final onlineDotColor = device.online ? YqTheme.emerald : p.borderStrong;
+    final isPureLan = access.lan && !device.accountBound;
+    final canOpen = access.canDesktop;
+    void openDesktop() => onConnect('control');
 
     final moreMenu = PopupMenuButton<_DeviceCardMenuAction>(
       key: Key('device_more_menu_${device.id}'),
@@ -1553,19 +1514,11 @@ class _DeviceWallCard extends StatelessWidget {
       onSelected: (action) {
         switch (action) {
           case _DeviceCardMenuAction.headlessFiles:
-            if ((device.isLan && !device.accountBound) || requirePassword) {
-              onPasswordFilesConnect();
-            } else {
-              onConnect('control', headlessFiles: true);
-            }
+            onConnect('control', headlessFiles: true);
           case _DeviceCardMenuAction.viewOnly:
-            if (device.isLan && !device.accountBound) {
-              onPasswordConnect();
-            } else {
-              onConnect('view');
-            }
+            onConnect('view');
           case _DeviceCardMenuAction.passwordConnect:
-            onPasswordConnect();
+            onConnect('control', alwaysPrompt: true);
           case _DeviceCardMenuAction.editTags:
             onEditTags();
           case _DeviceCardMenuAction.bindMac:
@@ -1579,7 +1532,7 @@ class _DeviceWallCard extends StatelessWidget {
         }
       },
       itemBuilder: (context) => [
-        if (!isSelf && device.online) ...[
+        if (access.canConnect)
           PopupMenuItem<_DeviceCardMenuAction>(
             key: Key('device_menu_headless_files_${device.id}'),
             value: _DeviceCardMenuAction.headlessFiles,
@@ -1589,6 +1542,7 @@ class _DeviceWallCard extends StatelessWidget {
               p.textPrimary,
             ),
           ),
+        if (canOpen) ...[
           PopupMenuItem<_DeviceCardMenuAction>(
             value: _DeviceCardMenuAction.viewOnly,
             child: _buildMenuRow(
@@ -1647,22 +1601,144 @@ class _DeviceWallCard extends StatelessWidget {
       ],
     );
 
-    final identityBlock = GestureDetector(
+    // Candidate addresses are informational until the session selects a path.
+    // Let the address wrap onto its own line at large text scales.
+    Widget addressLine({
+      Key? key,
+      required String label,
+      required String address,
+      required Color color,
+      int probeMs = 0,
+    }) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 5, bottom: 1),
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 3,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 64),
+              child: Text(
+                label,
+                key: key,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (address.isNotEmpty)
+              Text(
+                address,
+                style: YqTheme.monoStyle(
+                  color: p.textPrimary,
+                  fontSize: 12.2,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            if (probeMs > 0)
+              Text(
+                '${probeMs}ms',
+                style: TextStyle(color: p.textSecondary, fontSize: 11),
+              ),
+          ],
+        ),
+      );
+    }
+
+    final routeLines = <Widget>[
+      if (lanIp.isNotEmpty || access.lan)
+        addressLine(
+          key: isSelf ? null : Key('device_lan_badge_${device.id}'),
+          label: access.canConnect ? '局域网可用' : '局域网',
+          address: lanIp,
+          color: access.canConnect ? p.okFg : p.textSecondary,
+        ),
+      if (resolvedGnbIp.isNotEmpty)
+        Tooltip(
+          key: isSelf
+              ? Key('device_gnb_self_badge_${device.id}')
+              : unverifiedGnb
+              ? Key('device_gnb_punching_badge_${device.id}')
+              : null,
+          message:
+              '复制 GNB 虚拟地址 $resolvedGnbIp${!isSelf && gnbDirect && gnbLatencyMs > 0 ? ' · 节点探测 $gnbLatencyMs ms' : ''}',
+          child: InkWell(
+            key: Key('device_gnb_ip_chip_${device.id}'),
+            borderRadius: BorderRadius.circular(6),
+            onTap: onCopyGnbIp,
+            child: addressLine(
+              key: !isSelf && gnbDirect
+                  ? Key('device_gnb_badge_${device.id}')
+                  : null,
+              label: access.gnbLabel,
+              address: resolvedGnbIp,
+              color: unverifiedGnb
+                  ? p.warnFg
+                  : isSelf
+                  ? p.textSecondary
+                  : p.okFg,
+              probeMs: !isSelf && gnbDirect ? gnbLatencyMs : 0,
+            ),
+          ),
+        ),
+    ];
+    final hasDetails =
+        effectiveHealth.isNotEmpty || device.tags.isNotEmpty || hasMac;
+    final detailLines = <Widget>[
+      if (isGrid || expanded) ...[
+        if (hasMac)
+          _StatusChip(
+            key: Key('device_mac_badge_${device.id}'),
+            label: 'MAC ${device.mac}',
+            bg: p.cardSubtleBg,
+            border: p.border,
+            fg: p.textSecondary,
+            mono: true,
+          ),
+        if (effectiveHealth.isNotEmpty)
+          Tooltip(
+            key: Key('device_health_${device.id}'),
+            message: effectiveHealth,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 5),
+              child: Text(
+                effectiveHealth,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: p.textMuted, fontSize: 11.5),
+              ),
+            ),
+          ),
+        if (device.tags.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Wrap(
+            key: Key('device_tags_wrap_${device.id}'),
+            spacing: 5,
+            runSpacing: 4,
+            children: device.tags
+                .map(
+                  (tag) => YqDeviceTagCapsule(
+                    key: Key('device_tag_${device.id}_$tag'),
+                    tag: tag,
+                  ),
+                )
+                .toList(growable: false),
+          ),
+        ],
+      ],
+    ];
+
+    final identity = GestureDetector(
       key: Key('device_card_identity_${device.id}'),
       behavior: HitTestBehavior.opaque,
-      onDoubleTap: (!isSelf && device.online)
-          ? () {
-              final isPureLan = device.isLan && !device.accountBound;
-              if (isPureLan) {
-                onPasswordConnect();
-              } else {
-                onConnect('control', headlessTerminal: false);
-              }
-            }
-          : null,
+      onTap: canOpen && compact ? openDesktop : null,
+      onDoubleTap: canOpen && !compact ? openDesktop : null,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: isGrid ? MainAxisSize.max : MainAxisSize.min,
+        mainAxisSize: MainAxisSize.max,
         children: [
           Stack(
             clipBehavior: Clip.none,
@@ -1671,23 +1747,8 @@ class _DeviceWallCard extends StatelessWidget {
                 width: 42,
                 height: 42,
                 decoration: BoxDecoration(
-                  gradient: device.online
-                      ? LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: isDark
-                              ? const [Color(0xFF2B190E), Color(0xFF1F150E)]
-                              : const [Color(0xFFFFF3EB), Color(0xFFFDE6D4)],
-                        )
-                      : null,
-                  color: device.online ? null : p.cardSubtleBg,
+                  color: device.online ? p.navActiveBg : p.cardSubtleBg,
                   borderRadius: BorderRadius.circular(11),
-                  border: Border.all(
-                    color: device.online
-                        ? p.navActiveBorder.withAlpha(isDark ? 155 : 125)
-                        : p.border,
-                    width: 1.0,
-                  ),
                 ),
                 child: Icon(
                   _iconForPlatform(device.platform),
@@ -1705,15 +1766,6 @@ class _DeviceWallCard extends StatelessWidget {
                     shape: BoxShape.circle,
                     color: onlineDotColor,
                     border: Border.all(color: p.cardBg, width: 2.0),
-                    boxShadow: device.online
-                        ? [
-                            BoxShadow(
-                              color: YqTheme.emerald.withAlpha(180),
-                              blurRadius: 6,
-                              spreadRadius: 0.8,
-                            ),
-                          ]
-                        : null,
                   ),
                 ),
               ),
@@ -1730,10 +1782,12 @@ class _DeviceWallCard extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      device.name.isNotEmpty ? device.name : device.id,
+                      _deviceCardName(device, isSelf: isSelf),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: p.textPrimary,
-                        fontSize: 14.8,
+                        fontSize: compact ? 15 : 16,
                         fontWeight: FontWeight.w700,
                         letterSpacing: 0.1,
                       ),
@@ -1746,61 +1800,6 @@ class _DeviceWallCard extends StatelessWidget {
                         border: p.navActiveBorder.withAlpha(140),
                         fg: p.navActiveFg,
                       ),
-                    if (device.accountBound)
-                      _StatusChip(
-                        key: Key('device_account_badge_${device.id}'),
-                        label: '同账号',
-                        bg: p.cardSubtleBg,
-                        border: p.border,
-                        fg: p.textSecondary,
-                      ),
-                    if (device.isLan)
-                      _StatusChip(
-                        key: Key('device_lan_badge_${device.id}'),
-                        label: '局域网',
-                        bg: p.okBg,
-                        border: p.okBorder,
-                        fg: p.okFg,
-                      ),
-                    if (resolvedGnbIp.isNotEmpty && isSelf)
-                      Tooltip(
-                        message: gnbDirect
-                            ? '本机 OpenGNB 虚拟网卡已就绪：$resolvedGnbIp'
-                            : '本机 OpenGNB 已分配虚拟地址 $resolvedGnbIp（尚未就绪）',
-                        child: _StatusChip(
-                          key: Key('device_gnb_self_badge_${device.id}'),
-                          label: gnbDirect ? 'GNB 本机' : 'GNB 未就绪',
-                          bg: gnbDirect ? p.okBg : p.warnBg,
-                          border: gnbDirect ? p.okBorder : p.warnBorder,
-                          fg: gnbDirect ? p.okFg : p.warnFg,
-                          glowDot: gnbDirect,
-                        ),
-                      ),
-                    if (resolvedGnbIp.isNotEmpty && !isSelf && gnbDirect)
-                      Tooltip(
-                        message: gnbLatencyMs > 0
-                            ? 'OpenGNB 虚拟专网已打通：$resolvedGnbIp（$gnbLatencyMs ms）'
-                            : 'OpenGNB 虚拟专网直连：$resolvedGnbIp',
-                        child: _StatusChip(
-                          key: Key('device_gnb_badge_${device.id}'),
-                          label: 'GNB 直连',
-                          bg: p.okBg,
-                          border: p.okBorder,
-                          fg: p.okFg,
-                          glowDot: true,
-                        ),
-                      ),
-                    if (resolvedGnbIp.isNotEmpty && !isSelf && !gnbDirect)
-                      Tooltip(
-                        message: 'OpenGNB 已分配虚拟地址 $resolvedGnbIp，尚未确认打通',
-                        child: _StatusChip(
-                          key: Key('device_gnb_punching_badge_${device.id}'),
-                          label: 'GNB 已分配',
-                          bg: p.warnBg,
-                          border: p.warnBorder,
-                          fg: p.warnFg,
-                        ),
-                      ),
                     if (device.controlled)
                       _StatusChip(
                         label: '远控中',
@@ -1808,210 +1807,65 @@ class _DeviceWallCard extends StatelessWidget {
                         border: p.warnBorder,
                         fg: p.warnFg,
                       ),
-                  ],
-                ),
-                const SizedBox(height: 5),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    Text(
-                      device.isLan &&
-                              device.id.startsWith('lan:') &&
-                              device.lanIp.isNotEmpty
-                          ? device.lanIp
-                          : formatGroupedDeviceId(device.id),
-                      style: YqTheme.monoStyle(
-                        color: p.textSecondary,
-                        fontSize: 12.2,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (device.isLan &&
-                        !device.id.startsWith('lan:') &&
-                        device.lanIp.isNotEmpty)
+                    if (!isSelf && !device.controlled)
                       Text(
-                        device.lanIp,
-                        style: YqTheme.monoStyle(
-                          color: p.okFg,
-                          fontSize: 11.8,
+                        device.online
+                            ? '在线'
+                            : device.lastSeenUnixMs > 0
+                            ? _formatRelativeLastSeen(device.lastSeenUnixMs)
+                            : hasMac
+                            ? '离线待唤醒'
+                            : '离线',
+                        key: Key('device_presence_${device.id}'),
+                        style: TextStyle(
+                          color: device.online ? p.okFg : p.textMuted,
+                          fontSize: 12,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                    if (resolvedGnbIp.isNotEmpty)
-                      Tooltip(
-                        message: isSelf
-                            ? '本机 GNB 虚拟地址：$resolvedGnbIp（点击复制）'
-                            : (gnbDirect
-                                  ? 'OpenGNB 已打通：$resolvedGnbIp（点击复制）'
-                                  : 'OpenGNB 虚拟地址：$resolvedGnbIp · 尚未确认打通（点击复制）'),
-                        child: InkWell(
-                          key: Key('device_gnb_ip_chip_${device.id}'),
-                          borderRadius: BorderRadius.circular(999),
-                          onTap: onCopyGnbIp,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: gnbDirect ? p.okBg : p.warnBg,
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                color: (gnbDirect ? p.okBorder : p.warnBorder)
-                                    .withAlpha(180),
-                                width: 1.0,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (gnbDirect) ...[
-                                  Container(
-                                    width: 5,
-                                    height: 5,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: p.okBorder,
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: p.okBorder.withAlpha(160),
-                                          blurRadius: 5,
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
-                                Text(
-                                  'GNB',
-                                  style: TextStyle(
-                                    color: (gnbDirect ? p.okFg : p.warnFg)
-                                        .withAlpha(200),
-                                    fontSize: 9.8,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                Flexible(
-                                  child: Text(
-                                    resolvedGnbIp,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: YqTheme.monoStyle(
-                                      color: gnbDirect ? p.okFg : p.warnFg,
-                                      fontSize: 10.8,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                                if (!isSelf &&
-                                    gnbDirect &&
-                                    gnbLatencyMs > 0) ...[
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    '${gnbLatencyMs}ms',
-                                    style: YqTheme.monoStyle(
-                                      color: p.okFg.withAlpha(210),
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    Text(
-                      '· $osLabel ·',
-                      style: TextStyle(
-                        color: p.textMuted,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    Text(
-                      device.online
-                          ? 'QUIC · 低延迟就绪'
-                          : (device.lastSeenUnixMs > 0
-                                ? _formatRelativeLastSeen(device.lastSeenUnixMs)
-                                : hasMac
-                                ? '离线待唤醒'
-                                : '离线'),
-                      style: TextStyle(
-                        color: device.online ? p.okFg : p.textMuted,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        height: 1.7,
-                      ),
-                    ),
-                    if (hasMac)
-                      _StatusChip(
-                        key: Key('device_mac_badge_${device.id}'),
-                        label: 'MAC ${device.mac}',
-                        bg: p.cardSubtleBg,
-                        border: p.border,
-                        fg: p.textSecondary,
-                        mono: true,
-                      ),
                   ],
                 ),
-                if (effectiveHealth.isNotEmpty) ...[
-                  const SizedBox(height: 5),
-                  Container(
-                    key: Key('device_health_${device.id}'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 7,
-                      vertical: 2.5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: p.cardSubtleBg,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: p.border, width: 1.0),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.speed_rounded,
-                          size: 12.5,
-                          color: p.textMuted,
-                        ),
-                        const SizedBox(width: 4),
-                        Flexible(
-                          child: Text(
-                            effectiveHealth,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: YqTheme.monoStyle(
-                              color: p.textSecondary,
-                              fontSize: 10.8,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-                if (device.tags.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  Wrap(
-                    key: Key('device_tags_wrap_${device.id}'),
-                    spacing: 5,
+                const SizedBox(height: 4),
+                DefaultTextStyle.merge(
+                  style: TextStyle(color: p.textSecondary, fontSize: 12),
+                  child: Wrap(
+                    spacing: 8,
                     runSpacing: 4,
-                    children: device.tags
-                        .map(
-                          (tag) => YqDeviceTagCapsule(
-                            key: Key('device_tag_${device.id}_$tag'),
-                            tag: tag,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      if (!showLanAsId)
+                        Text(
+                          formatGroupedDeviceId(device.id),
+                          style: YqTheme.monoStyle(
+                            color: p.textSecondary,
+                            fontSize: 12.2,
+                            fontWeight: FontWeight.w600,
                           ),
-                        )
-                        .toList(growable: false),
+                        ),
+                      Text(osLabel),
+                      if (device.accountBound && !isSelf)
+                        Text(
+                          '同账号',
+                          key: Key('device_account_badge_${device.id}'),
+                        ),
+                    ],
                   ),
-                ],
+                ),
+                if (!split) ...routeLines,
+                if (device.online &&
+                    !isSelf &&
+                    access.desktopUnavailable != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 5),
+                    child: Text(
+                      access.desktopUnavailable!,
+                      style: TextStyle(
+                        color: access.canConnect ? p.textSecondary : p.warnFg,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                if (isGrid) ...detailLines,
               ],
             ),
           ),
@@ -2019,8 +1873,20 @@ class _DeviceWallCard extends StatelessWidget {
       ),
     );
 
+    final identityBlock = canOpen && !compact
+        ? MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: Tooltip(
+              message: isPureLan ? '双击输入验证码连接' : '双击打开远程桌面',
+              waitDuration: const Duration(milliseconds: 550),
+              child: identity,
+            ),
+          )
+        : identity;
+
     final outlinedStyle = OutlinedButton.styleFrom(
       visualDensity: VisualDensity.compact,
+      minimumSize: Size(0, compact ? 48 : 40),
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 9 : 12,
         vertical: compact ? 7 : 9,
@@ -2034,6 +1900,7 @@ class _DeviceWallCard extends StatelessWidget {
     );
     final filledStyle = FilledButton.styleFrom(
       visualDensity: VisualDensity.compact,
+      minimumSize: Size(0, compact ? 48 : 40),
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 9 : 12,
         vertical: compact ? 7 : 9,
@@ -2048,36 +1915,50 @@ class _DeviceWallCard extends StatelessWidget {
 
     Widget? primaryActions;
     if (!isSelf && device.online) {
-      final isPureLan = device.isLan && !device.accountBound;
-      final desktopBtn = FilledButton.icon(
-        key: Key('device_desktop_${device.id}'),
-        style: filledStyle,
-        onPressed: isPureLan
-            ? onPasswordConnect
-            : () => onConnect('control', headlessTerminal: false),
-        icon: Icon(
-          isPureLan ? Icons.password_rounded : Icons.desktop_windows_rounded,
-          size: 16,
-        ),
-        label: Text(
-          isPureLan ? '验证码连接' : '远程桌面',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-      );
+      // For a platform without desktop support, present the operations that
+      // still work. Authorization and target validation use the same path.
+      final filesOnly = !canOpen && access.canConnect;
+      final primaryBtn = filesOnly
+          ? FilledButton.icon(
+              key: Key('device_files_${device.id}'),
+              style: filledStyle,
+              onPressed: () => onConnect('control', headlessFiles: true),
+              icon: const Icon(Icons.folder_open_rounded, size: 16),
+              label: const Text(
+                '文件传输',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            )
+          : FilledButton.icon(
+              key: Key('device_desktop_${device.id}'),
+              style: filledStyle,
+              onPressed: canOpen ? openDesktop : null,
+              icon: Icon(
+                isPureLan
+                    ? Icons.password_rounded
+                    : Icons.desktop_windows_rounded,
+                size: 16,
+              ),
+              label: Text(
+                isPureLan ? '验证码连接' : '远程桌面',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            );
       final terminalBtn = OutlinedButton.icon(
         key: Key('device_terminal_${device.id}'),
         style: outlinedStyle,
-        onPressed: isPureLan
-            ? onPasswordTerminalConnect
-            : () => onConnect('control', headlessTerminal: true),
+        onPressed: access.canConnect
+            ? () => onConnect('control', headlessTerminal: true)
+            : null,
         icon: const Icon(Icons.terminal_rounded, size: 16),
         label: const Text('轻量终端', maxLines: 1, overflow: TextOverflow.ellipsis),
       );
-      primaryActions = isGrid
+      primaryActions = isGrid || compact
           ? Row(
               children: [
-                Expanded(child: desktopBtn),
+                Expanded(child: primaryBtn),
                 const SizedBox(width: 8),
                 Expanded(child: terminalBtn),
               ],
@@ -2085,7 +1966,7 @@ class _DeviceWallCard extends StatelessWidget {
           : Wrap(
               spacing: 8,
               runSpacing: 8,
-              children: [desktopBtn, terminalBtn],
+              children: [primaryBtn, terminalBtn],
             );
     } else if (!isSelf && hasMac) {
       final wolBtn = FilledButton.icon(
@@ -2113,57 +1994,87 @@ class _DeviceWallCard extends StatelessWidget {
       );
     }
 
+    final showToggle = !isGrid && hasDetails;
+    final toggleButton = showToggle
+        ? IconButton(
+            key: Key('device_details_${device.id}'),
+            tooltip: expanded ? '收起设备详情' : '查看设备详情',
+            onPressed: toggle,
+            icon: Icon(
+              expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+              color: p.textSecondary,
+              size: 20,
+            ),
+          )
+        : null;
+    final tools = compact && showToggle
+        ? Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [moreMenu, ?toggleButton],
+          )
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [?toggleButton, moreMenu],
+          );
+
     return YqHoverCard(
       key: Key('device_card_${device.id}'),
-      elevated: true,
-      borderRadius: 14,
+      elevated: isGrid,
+      borderRadius: isGrid ? 14 : 10,
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 12 : 16,
-        vertical: compact ? 12 : 14,
+        vertical: !isGrid
+            ? 9
+            : compact
+            ? 12
+            : 14,
       ),
-      child: isGrid
-          ? Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(child: identityBlock),
-                    const SizedBox(width: 6),
-                    moreMenu,
-                  ],
-                ),
-                if (primaryActions != null) ...[
-                  Divider(
-                    height: compact ? 14 : 18,
-                    color: p.border.withAlpha(185),
-                  ),
-                  primaryActions,
-                ],
-              ],
-            )
-          : Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Expanded(
-                  child: Wrap(
-                    spacing: 14,
-                    runSpacing: 10,
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 480),
-                        child: identityBlock,
-                      ),
-                      ?primaryActions,
-                    ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: split
+                ? CrossAxisAlignment.center
+                : CrossAxisAlignment.start,
+            children: [
+              Expanded(child: identityBlock),
+              const SizedBox(width: 6),
+              if (split) ...[
+                SizedBox(
+                  width: 248,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: routeLines,
                   ),
                 ),
-                const SizedBox(width: 8),
-                moreMenu,
-              ],
+                SizedBox(width: 244, child: primaryActions),
+                SizedBox(
+                  width: 96,
+                  child: Align(alignment: Alignment.centerRight, child: tools),
+                ),
+              ] else
+                tools,
+            ],
+          ),
+          if (!isGrid && expanded && hasDetails)
+            Padding(
+              key: Key('device_details_panel_${device.id}'),
+              padding: EdgeInsets.only(
+                left: compact ? 0 : 54,
+                top: 6,
+                bottom: 4,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: detailLines,
+              ),
             ),
+          if (!split && primaryActions != null) ...[
+            SizedBox(height: isGrid ? 12 : 6),
+            primaryActions,
+          ],
+        ],
+      ),
     );
   }
 
@@ -2185,7 +2096,6 @@ class _StatusChip extends StatelessWidget {
     required this.border,
     required this.fg,
     this.mono = false,
-    this.glowDot = false,
   });
 
   final String label;
@@ -2193,7 +2103,6 @@ class _StatusChip extends StatelessWidget {
   final Color border;
   final Color fg;
   final bool mono;
-  final bool glowDot;
 
   @override
   Widget build(BuildContext context) {
@@ -2217,26 +2126,7 @@ class _StatusChip extends StatelessWidget {
         borderRadius: BorderRadius.circular(999),
         border: Border.all(color: border.withAlpha(180), width: 1.0),
       ),
-      child: glowDot
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 5,
-                  height: 5,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: border,
-                    boxShadow: [
-                      BoxShadow(color: border.withAlpha(160), blurRadius: 5),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 4.5),
-                Flexible(child: textWidget),
-              ],
-            )
-          : textWidget,
+      child: textWidget,
     );
   }
 }

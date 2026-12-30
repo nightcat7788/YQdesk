@@ -177,6 +177,16 @@ impl Db {
             )
             .optional()?;
         if let Some(short_id) = existing {
+            // Refresh only the Mac desktop capability hint on upgrade or
+            // rollback. The first name, account, alias and ID remain stable.
+            // This hint never authorizes desktop access.
+            if matches!(platform, "macos" | "macos-desktop") {
+                conn.execute(
+                    "UPDATE devices SET platform = ?1 WHERE public_key = ?2
+                     AND platform IN ('macos', 'macos-desktop') AND platform != ?1",
+                    params![platform, public_key.as_slice()],
+                )?;
+            }
             return Ok((short_id, false));
         }
         let created = unix_ms() as i64;
@@ -1203,6 +1213,34 @@ mod tests {
 
     fn open_db(dir: &TempDir) -> Db {
         Db::open(&dir.path().join("yq.sqlite")).expect("open db")
+    }
+
+    #[test]
+    fn mac_host_upgrade_and_rollback_keep_registered_identity() {
+        let dir = TempDir::new().unwrap();
+        let db = open_db(&dir);
+        let key = [4u8; 32];
+        let (id, _) = db.register(&key, "Office", "macos").unwrap();
+        for (reported, expected) in [
+            ("macos-desktop", "macos-desktop"),
+            ("linux", "macos-desktop"),
+            ("macos", "macos"),
+        ] {
+            assert_eq!(
+                db.register(&key, "Guest", reported).unwrap(),
+                (id.clone(), false)
+            );
+            let platform: String = db
+                .lock()
+                .query_row(
+                    "SELECT platform FROM devices WHERE short_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(platform, expected);
+            assert_eq!(db.device_by_key(&key).unwrap().unwrap().name, "Office");
+        }
     }
 
     #[test]

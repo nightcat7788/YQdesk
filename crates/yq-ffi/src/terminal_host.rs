@@ -827,125 +827,140 @@ fn spawn_platform_shell() -> Result<(Child, String, bool, Option<String>), Strin
 // ===========================================================================
 
 /// Appends `chunk` to `buf`, truncating from the front on a valid UTF-8 char
-/// boundary so `buf.len() <= max_bytes`.
-pub fn append_terminal_output(buf: &mut String, chunk: &str, max_bytes: usize) {
-    if chunk.is_empty() {
-        return;
+/// boundary so `buf.len() <= max_bytes`. Return the number of UTF-16 code
+/// units removed from the old text for Dart's String.substring.
+pub fn append_terminal_output(buf: &mut String, chunk: &str, max_bytes: usize) -> usize {
+    // Discard the prefix before appending. A full scrollback must not double
+    // its capacity on the first byte past the cap. Never split UTF-8.
+    if chunk.len() >= max_bytes {
+        let removed = buf.encode_utf16().count();
+        buf.clear();
+        let start = chunk.ceil_char_boundary(chunk.len() - max_bytes);
+        buf.reserve_exact(chunk.len() - start);
+        buf.push_str(&chunk[start..]);
+        return removed;
+    }
+    let cut = buf.len().saturating_sub(max_bytes - chunk.len());
+    let cut = buf.ceil_char_boundary(cut);
+    let removed = buf[..cut].encode_utf16().count();
+    buf.drain(..cut);
+    if buf.capacity() < buf.len() + chunk.len() {
+        let target = max_bytes.min((buf.len() + chunk.len()).max(buf.capacity().saturating_mul(2)));
+        buf.reserve_exact(target - buf.len());
     }
     buf.push_str(chunk);
-    if buf.len() > max_bytes {
-        let mut drop_len = buf.len() - max_bytes;
-        while drop_len < buf.len() && !buf.is_char_boundary(drop_len) {
-            drop_len += 1;
-        }
-        buf.drain(..drop_len);
-    }
+    removed
 }
 
-/// Controller-side terminal view state synchronized into `AppState`.
-#[derive(Debug, Clone)]
+/// Keep the only copy of the transcript in AppState. The session task owns
+/// the id counter. Never republish an old 128 KiB buffer on every packet.
 pub struct ControllerTerminalState {
     next_term_id: u32,
-    snap: TerminalSnapshot,
-}
-
-impl Default for ControllerTerminalState {
-    fn default() -> Self {
-        Self {
-            next_term_id: 1,
-            snap: TerminalSnapshot::default(),
-        }
-    }
+    state: Arc<AppState>,
 }
 
 impl ControllerTerminalState {
+    pub fn new(state: Arc<AppState>) -> Self {
+        Self {
+            next_term_id: 1,
+            state,
+        }
+    }
+
     pub fn begin_open(&mut self) -> u32 {
         let id = self.next_term_id;
         self.next_term_id = self.next_term_id.wrapping_add(1).max(1);
-        self.snap.phase = "opening".to_owned();
-        self.snap.term_id = id;
-        self.snap.shell.clear();
-        self.snap.output.clear();
-        self.snap.output_seq = self.snap.output_seq.wrapping_add(1);
-        self.snap.exit_code = 0;
-        self.snap.error.clear();
+        let mut state = self.state.lock();
+        let terminal = &mut state.session.terminal;
+        *terminal = TerminalSnapshot {
+            phase: "opening".to_owned(),
+            term_id: id,
+            output_seq: terminal.output_seq.wrapping_add(1),
+            ..TerminalSnapshot::default()
+        };
         id
     }
 
     pub fn active_term_id(&self) -> Option<u32> {
-        if matches!(self.snap.phase.as_str(), "opening" | "open") && self.snap.term_id > 0 {
-            Some(self.snap.term_id)
-        } else {
-            None
+        let state = self.state.lock();
+        let terminal = &state.session.terminal;
+        (matches!(terminal.phase.as_str(), "opening" | "open") && terminal.term_id > 0)
+            .then_some(terminal.term_id)
+    }
+
+    // Filter delayed messages before taking mutable access. Even a rejected
+    // write through AppStateGuard::deref_mut would publish a full revision.
+    fn update_active(&self, id: u32, f: impl FnOnce(&mut TerminalSnapshot)) {
+        let mut s = self.state.lock();
+        if id != 0
+            && s.session.terminal.term_id == id
+            && matches!(s.session.terminal.phase.as_str(), "open" | "opening")
+        {
+            f(&mut s.session.terminal);
         }
     }
 
-    pub fn on_opened(&mut self, term_id: u32, shell: String) {
-        if self.snap.term_id != term_id {
-            return;
-        }
-        self.snap.phase = "open".to_owned();
-        self.snap.shell = shell;
-        self.snap.error.clear();
+    pub fn on_opened(&self, term_id: u32, shell: String) {
+        self.update_active(term_id, |t| {
+            t.phase = "open".to_owned();
+            t.shell = shell;
+            t.error.clear();
+        });
     }
 
-    pub fn on_refused(&mut self, term_id: u32, reason: String) {
-        if self.snap.term_id != term_id {
-            return;
-        }
-        self.snap.phase = "error".to_owned();
-        self.snap.error = reason;
+    pub fn on_refused(&self, term_id: u32, reason: String) {
+        self.update_active(term_id, |t| {
+            t.phase = "error".to_owned();
+            t.error = reason;
+        });
     }
 
-    pub fn on_data(&mut self, term_id: u32, data: &[u8]) {
-        if self.snap.term_id != term_id || data.is_empty() {
+    pub fn on_data(&self, term_id: u32, data: &[u8]) {
+        if data.is_empty() {
             return;
         }
         let text = String::from_utf8_lossy(data);
-        append_terminal_output(&mut self.snap.output, &text, TERMINAL_BUFFER_MAX_BYTES);
-        self.snap.output_seq = self.snap.output_seq.wrapping_add(1);
+        self.state.append_terminal(term_id, &text);
     }
 
-    pub fn on_exited(&mut self, term_id: u32, exit_code: i32) {
-        if self.snap.term_id != term_id {
-            return;
-        }
-        self.snap.phase = "exited".to_owned();
-        self.snap.exit_code = exit_code;
+    pub fn on_exited(&self, term_id: u32, exit_code: i32) {
+        self.update_active(term_id, |t| {
+            t.phase = "exited".to_owned();
+            t.exit_code = exit_code;
+        });
     }
 
-    pub fn clear(&mut self) {
-        self.snap.output.clear();
-        self.snap.output_seq = self.snap.output_seq.wrapping_add(1);
+    pub fn clear(&self) {
+        let mut s = self.state.lock();
+        let t = &mut s.session.terminal;
+        t.output = Arc::default();
+        t.output_seq = t.output_seq.wrapping_add(1);
     }
 
-    pub fn close(&mut self) -> Option<u32> {
+    pub fn close(&self) -> Option<u32> {
         let active = self.active_term_id();
-        self.snap.phase = "closed".to_owned();
-        self.snap.error.clear();
+        let mut s = self.state.lock();
+        s.session.terminal.phase = "closed".to_owned();
+        s.session.terminal.error.clear();
         active
     }
 
-    pub fn set_error(&mut self, msg: String) {
-        self.snap.phase = "error".to_owned();
-        self.snap.error = msg;
+    pub fn set_error(&self, msg: String) {
+        let mut s = self.state.lock();
+        s.session.terminal.phase = "error".to_owned();
+        s.session.terminal.error = msg;
     }
 
-    pub fn reset(&mut self) {
-        let seq = self.snap.output_seq.wrapping_add(1);
-        self.snap = TerminalSnapshot {
-            output_seq: seq,
+    pub fn reset(terminal: &mut TerminalSnapshot) {
+        *terminal = TerminalSnapshot {
+            output_seq: terminal.output_seq.wrapping_add(1),
             ..TerminalSnapshot::default()
         };
     }
 
-    pub fn snapshot(&self) -> TerminalSnapshot {
-        self.snap.clone()
-    }
-
-    pub fn sync_to_state(&self, state: &Arc<AppState>) {
-        let snap = self.snap.clone();
-        state.update(|s| s.session.terminal = snap);
+    #[cfg(test)]
+    fn snapshot(&self) -> TerminalSnapshot {
+        self.state.lock().session.terminal.clone()
     }
 }
 
@@ -980,8 +995,35 @@ mod tests {
     }
 
     #[test]
+    fn full_buffer_stays_bounded_and_late_output_cannot_reopen_a_closed_shell() {
+        let state = Arc::new(AppState::default());
+        let mut terminal = ControllerTerminalState::new(state.clone());
+        let id = terminal.begin_open();
+        terminal.on_opened(id, "test".into());
+        terminal.on_data(id, &vec![b'x'; TERMINAL_BUFFER_MAX_BYTES]);
+        let cap = state.lock().session.terminal.output.capacity();
+        for _ in 0..100 {
+            terminal.on_data(id, "测试".as_bytes());
+        }
+        assert_eq!(state.lock().session.terminal.output.capacity(), cap);
+        assert_eq!(terminal.close(), Some(id));
+        let revision = state.revision();
+        terminal.on_data(id, b"late");
+        terminal.on_opened(id, "stale".into());
+        assert_eq!(state.revision(), revision);
+        let id2 = terminal.begin_open();
+        assert_ne!(id, id2);
+        terminal.on_data(id, b"old");
+        assert!(terminal.snapshot().output.is_empty());
+        terminal.on_data(id2, b"current");
+        assert_eq!(terminal.snapshot().output.as_str(), "current");
+        terminal.clear();
+        assert_eq!(state.lock().session.terminal.output.capacity(), 0);
+    }
+
+    #[test]
     fn controller_terminal_buffer_truncates_on_utf8_char_boundary() {
-        let mut state = ControllerTerminalState::default();
+        let mut state = ControllerTerminalState::new(Arc::new(AppState::default()));
         let tid = state.begin_open();
         state.on_opened(tid, "powershell".to_owned());
         assert_eq!(state.snapshot().phase, "open");
@@ -1032,7 +1074,7 @@ mod tests {
         let chunks = split_utf8_chunks(payload.as_bytes(), TERMINAL_CHUNK_MAX);
         assert!(chunks.len() >= 3);
 
-        let mut term = ControllerTerminalState::default();
+        let mut term = ControllerTerminalState::new(Arc::new(AppState::default()));
         let tid = term.begin_open();
         term.on_opened(tid, "powershell".to_owned());
 
@@ -1048,7 +1090,7 @@ mod tests {
 
         let snap = term.snapshot();
         assert!(!snap.output.contains('\u{FFFD}'));
-        assert_eq!(snap.output, payload);
+        assert_eq!(snap.output.as_str(), payload);
     }
 
     #[tokio::test]

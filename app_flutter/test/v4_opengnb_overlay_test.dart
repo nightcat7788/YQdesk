@@ -163,7 +163,7 @@ void main() {
   );
 
   testWidgets(
-    'SettingsScreen > 网络 OpenGNB card covers 3 modes, room validation, busy guard, P2P peer list, and DevicesScreen GNB 直连 badge linkage',
+    'SettingsScreen > 网络 OpenGNB card covers 3 modes, room validation, busy guard, P2P peer list, and DevicesScreen GNB 可用 badge linkage',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock();
       addTearDown(bridge.dispose);
@@ -195,7 +195,7 @@ void main() {
       expect(doctorCardTop, greaterThan(gnbCardTop));
 
       // 1. Default idle state: WinTun ready, account mode zero-config box, default indexAddr.
-      expect(find.text('OpenGNB 内网直连 (P2P 虚拟专网)'), findsOneWidget);
+      expect(find.text('GNB 组网'), findsOneWidget);
       expect(find.text('WinTun 签名驱动就绪'), findsOneWidget);
       expect(
         tester
@@ -369,7 +369,7 @@ void main() {
         equals(const {'op': 'gnb_refresh'}),
       );
 
-      // 6. Navigate to 我的设备 -> online peer renders emerald GNB 直连 badge while keeping QUIC · 低延迟就绪.
+      // 6. Navigate to 我的设备 -> online peer renders emerald GNB 可用 badge with a separate presence label.
       await tester.tap(find.byKey(const Key('nav_item_devices')));
       await tester.pumpAndSettle();
 
@@ -377,8 +377,9 @@ void main() {
         find.byKey(const Key('device_gnb_badge_619204831')),
         findsOneWidget,
       );
-      expect(find.text('GNB 直连'), findsOneWidget);
-      expect(find.text('QUIC · 低延迟就绪'), findsOneWidget);
+      expect(find.text('GNB 可用'), findsOneWidget);
+      expect(find.text('在线'), findsOneWidget);
+      expect(find.text('QUIC · 低延迟就绪'), findsNothing);
       expect(
         find.byKey(const Key('device_gnb_badge_738491205')),
         findsNothing,
@@ -411,21 +412,22 @@ void main() {
         findsOneWidget,
       );
 
-      // Turning off OpenGNB clears gnbIp and removes GNB 直连 badge.
+      // Turning off OpenGNB clears gnbIp and removes GNB 可用 badge.
       bridge.saveAndToggleGnb(enabled: false, mode: 'room');
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('device_gnb_badge_619204831')),
         findsNothing,
       );
-      expect(find.text('GNB 直连'), findsNothing);
-      expect(find.text('QUIC · 低延迟就绪'), findsOneWidget);
+      expect(find.text('GNB 可用'), findsNothing);
+      expect(find.text('在线'), findsOneWidget);
+      expect(find.text('QUIC · 低延迟就绪'), findsNothing);
     },
   );
 
   for (final themeMode in [ThemeMode.light, ThemeMode.dark]) {
     testWidgets(
-      'OpenGNB settings card and DevicesScreen GNB 直连 badge have zero layout overflow at 360x800 and 1280x800 in ${themeMode.name} theme',
+      'OpenGNB settings card and DevicesScreen GNB 可用 badge have zero layout overflow at 360x800 and 1280x800 in ${themeMode.name} theme',
       (WidgetTester tester) async {
         final bridge = YqFfiBridge.mock();
         addTearDown(bridge.dispose);
@@ -562,7 +564,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
 
-          // 5. Switch to 我的设备 and verify GNB 直连 badge overflow-free in Grid & List views.
+          // 5. Switch to 我的设备 and verify GNB 可用 badge overflow-free in Grid & List views.
           if (size.width < 760) {
             await tester.tap(
               find.descendant(
@@ -575,12 +577,12 @@ void main() {
           }
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
-          expect(find.text('GNB 直连'), findsOneWidget);
+          expect(find.text('GNB 可用'), findsOneWidget);
 
           await tester.tap(find.byKey(const Key('devices_view_list_btn')));
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
-          expect(find.text('GNB 直连'), findsOneWidget);
+          expect(find.text('GNB 可用'), findsOneWidget);
         }
         addTearDown(tester.view.reset);
       },

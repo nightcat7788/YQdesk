@@ -10,11 +10,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $pubspec = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../app_flutter/pubspec.yaml')
-if ($pubspec -notmatch '(?m)^version:\s*(\d+\.\d+\.\d+)\+') { throw 'Missing release version' }
-$version = $Matches[1]
+if ($pubspec -notmatch '(?m)^version:\s*(([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+)\s*$') { throw 'Missing build version' }
+$build = $Matches[1]
+$version = $Matches[2]
 $setup = Get-Item -LiteralPath (Join-Path $OutputDir "YQdesk-Setup-$version-x64.exe")
 $zip = Get-Item -LiteralPath (Join-Path $OutputDir 'YQdesk-windows-x64.zip')
-if ($setup.VersionInfo.ProductVersion.Trim() -ne $version) { throw 'Incorrect installer version' }
+foreach ($file in $setup, (Get-Item -LiteralPath (Join-Path $FlutterReleaseDir 'yqdesk_flutter.exe'))) {
+    $info = $file.VersionInfo
+    if ($info.ProductVersion.Trim() -cne $build -or $info.FileVersion.Trim() -cne $build -or
+        $info.FileVersionRaw.ToString() -cne $build.Replace('+','.') -or
+        $info.ProductVersionRaw.ToString() -cne $build.Replace('+','.')) {
+        throw "Expected YQdesk $build in $($file.Name)"
+    }
+}
 $sums = @(Get-Content -LiteralPath (Join-Path $OutputDir 'SHA256SUMS.txt'))
 if ($sums.Count -ne 2) { throw 'Expected checksums for the installer and portable package' }
 foreach ($file in $zip, $setup) {
@@ -97,7 +105,7 @@ try {
             $reader.Dispose()
         }
     }
-    Write-Host "Verified installer version, checksums and $($archive.Entries.Count) portable package entries."
+    Write-Host "Verified YQdesk $build installer and runner versions, checksums and $($archive.Entries.Count) portable package entries."
 } finally {
     $archive.Dispose()
 }

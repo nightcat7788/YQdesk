@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../input/scancode_map.dart';
 import '../models/yq_state.dart';
+import '../theme/yq_theme.dart';
 
 /// Dialog for recording, managing, and replaying Shortcut Macros.
 ///
@@ -181,6 +182,7 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     final readOnly = widget.session.readOnly;
     final canReplay =
         !readOnly && widget.session.phase == YqSessionPhase.connected;
@@ -193,7 +195,7 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
             constraints: const BoxConstraints(maxWidth: 480),
             child: Material(
               key: const Key('macro_recorder_dialog'),
-              color: const Color(0xF717181B),
+              color: p.sidebarBg.withAlpha(247),
               borderRadius: BorderRadius.circular(18),
               elevation: 20,
               child: Container(
@@ -201,9 +203,7 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(18),
                   border: Border.all(
-                    color: _recording
-                        ? const Color(0xFFEF4444)
-                        : const Color(0xFF2A2C32),
+                    color: _recording ? p.errorFg : p.border,
                     width: 1.3,
                   ),
                 ),
@@ -213,17 +213,17 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                   children: [
                     Row(
                       children: [
-                        const Icon(
+                        Icon(
                           Icons.fiber_smart_record_rounded,
                           size: 19,
-                          color: Color(0xFFF97316),
+                          color: p.navActiveFg,
                         ),
                         const SizedBox(width: 8),
-                        const Expanded(
+                        Expanded(
                           child: Text(
                             '快捷键宏录制与回放',
                             style: TextStyle(
-                              color: Colors.white,
+                              color: p.textPrimary,
                               fontSize: 15,
                               fontWeight: FontWeight.w800,
                             ),
@@ -236,19 +236,19 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                             widget.onTextInputFocusChanged(false);
                             widget.onClose();
                           },
-                          icon: const Icon(
+                          icon: Icon(
                             Icons.close_rounded,
                             size: 18,
-                            color: Color(0xFFA1A1AA),
+                            color: p.textSecondary,
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 6),
-                    const Text(
+                    Text(
                       '录制期间本地拦截物理按键（不透传远端），停止时自动补全未松开的修饰键。',
                       style: TextStyle(
-                        color: Color(0xFFA1A1AA),
+                        color: p.textSecondary,
                         fontSize: 12,
                         height: 1.4,
                       ),
@@ -260,12 +260,10 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                       child: Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF141518),
+                          color: p.cardSubtleBg,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
-                            color: _recording
-                                ? const Color(0xFFEF4444)
-                                : const Color(0xFF2A2C32),
+                            color: _recording ? p.errorFg : p.border,
                           ),
                         ),
                         child: Column(
@@ -285,8 +283,8 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                             : '已捕获 ${_recordedSteps.length} 个按键事件'),
                                   style: TextStyle(
                                     color: _recording
-                                        ? const Color(0xFFFCA5A5)
-                                        : const Color(0xFFF4F4F5),
+                                        ? p.errorFg
+                                        : p.textPrimary,
                                     fontSize: 12.5,
                                     fontWeight: FontWeight.w600,
                                   ),
@@ -295,7 +293,7 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                   FilledButton.icon(
                                     key: const Key('macro_record_start_btn'),
                                     style: FilledButton.styleFrom(
-                                      backgroundColor: const Color(0xFFEA580C),
+                                      backgroundColor: YqTheme.actionFill,
                                       foregroundColor: Colors.white,
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 12,
@@ -316,7 +314,7 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                   FilledButton.icon(
                                     key: const Key('macro_record_stop_btn'),
                                     style: FilledButton.styleFrom(
-                                      backgroundColor: const Color(0xFFDC2626),
+                                      backgroundColor: YqTheme.dangerFill,
                                       foregroundColor: Colors.white,
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 12,
@@ -349,23 +347,25 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                         ),
                                         decoration: BoxDecoration(
                                           color: s.down
-                                              ? const Color(0xFF2B190E)
-                                              : const Color(0xFF1B1C20),
+                                              ? p.navActiveBg
+                                              : p.cardBg,
                                           borderRadius: BorderRadius.circular(
                                             6,
                                           ),
                                           border: Border.all(
                                             color: s.down
-                                                ? const Color(0xFFEA580C)
-                                                : const Color(0xFF2A2C32),
+                                                ? p.navActiveBorder
+                                                : p.border,
                                           ),
                                         ),
                                         child: Text(
                                           s.label.isNotEmpty
                                               ? s.label
                                               : '0x${s.scancode.toRadixString(16)}${s.down ? "↓" : "↑"}',
-                                          style: const TextStyle(
-                                            color: Colors.white,
+                                          style: TextStyle(
+                                            color: s.down
+                                                ? p.navActiveFg
+                                                : p.textSecondary,
                                             fontSize: 11,
                                             fontWeight: FontWeight.w600,
                                           ),
@@ -387,20 +387,20 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                             key: const Key('macro_name_field'),
                             controller: _nameController,
                             focusNode: _nameFocusNode,
-                            style: const TextStyle(
-                              color: Colors.white,
+                            style: TextStyle(
+                              color: p.textPrimary,
                               fontSize: 12.5,
                             ),
-                            decoration: const InputDecoration(
+                            decoration: InputDecoration(
                               isDense: true,
                               filled: true,
-                              fillColor: Color(0xFF141518),
+                              fillColor: p.cardSubtleBg,
                               hintText: '宏名称（如：一键任务管理器）',
                               hintStyle: TextStyle(
-                                color: Color(0xFF71717A),
+                                color: p.textMuted,
                                 fontSize: 12,
                               ),
-                              contentPadding: EdgeInsets.symmetric(
+                              contentPadding: const EdgeInsets.symmetric(
                                 horizontal: 10,
                                 vertical: 9,
                               ),
@@ -411,7 +411,7 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                         FilledButton(
                           key: const Key('macro_save_btn'),
                           style: FilledButton.styleFrom(
-                            backgroundColor: const Color(0xFFEA580C),
+                            backgroundColor: YqTheme.actionFill,
                             foregroundColor: Colors.white,
                           ),
                           onPressed: _recordedSteps.isEmpty
@@ -422,10 +422,10 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                       ],
                     ),
                     const SizedBox(height: 14),
-                    const Text(
+                    Text(
                       '已保存的快捷键宏',
                       style: TextStyle(
-                        color: Color(0xFFD4D4D8),
+                        color: p.textSecondary,
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
                       ),
@@ -436,16 +436,13 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                         padding: const EdgeInsets.symmetric(vertical: 16),
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          color: const Color(0xFF141518),
+                          color: p.cardSubtleBg,
                           borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: const Color(0xFF2A2C32)),
+                          border: Border.all(color: p.border),
                         ),
-                        child: const Text(
+                        child: Text(
                           '暂无已保存的快捷键宏',
-                          style: TextStyle(
-                            color: Color(0xFF71717A),
-                            fontSize: 12,
-                          ),
+                          style: TextStyle(color: p.textMuted, fontSize: 12),
                         ),
                       )
                     else
@@ -464,11 +461,9 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                 vertical: 8,
                               ),
                               decoration: BoxDecoration(
-                                color: const Color(0xFF1B1C20),
+                                color: p.cardBg,
                                 borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: const Color(0xFF2A2C32),
-                                ),
+                                border: Border.all(color: p.border),
                               ),
                               child: Row(
                                 children: [
@@ -481,16 +476,16 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                           macro.name,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            color: Colors.white,
+                                          style: TextStyle(
+                                            color: p.textPrimary,
                                             fontSize: 13,
                                             fontWeight: FontWeight.w700,
                                           ),
                                         ),
                                         Text(
                                           '${macro.steps.length} 步序列',
-                                          style: const TextStyle(
-                                            color: Color(0xFFA1A1AA),
+                                          style: TextStyle(
+                                            color: p.textSecondary,
                                             fontSize: 11,
                                           ),
                                         ),
@@ -500,7 +495,7 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                   FilledButton.icon(
                                     key: Key('macro_replay_${macro.id}'),
                                     style: FilledButton.styleFrom(
-                                      backgroundColor: const Color(0xFFEA580C),
+                                      backgroundColor: YqTheme.actionFill,
                                       foregroundColor: Colors.white,
                                       padding: const EdgeInsets.symmetric(
                                         horizontal: 10,
@@ -531,10 +526,10 @@ class _YqMacroRecorderDialogState extends State<YqMacroRecorderDialog> {
                                     ),
                                     onPressed: () =>
                                         widget.onDeleteMacro(macro.id),
-                                    icon: const Icon(
+                                    icon: Icon(
                                       Icons.delete_outline_rounded,
                                       size: 16,
-                                      color: Color(0xFFF87171),
+                                      color: p.errorFg,
                                     ),
                                   ),
                                 ],

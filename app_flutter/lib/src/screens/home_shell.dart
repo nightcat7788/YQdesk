@@ -31,11 +31,13 @@ class HomeShell extends StatefulWidget {
     required this.bridge,
     required this.themeMode,
     required this.onThemeModeChanged,
+    this.initialRepair,
   });
 
   final YqFfiBridge bridge;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
+  final YqRepairDestination? initialRepair;
 
   @override
   State<HomeShell> createState() => _HomeShellState();
@@ -51,8 +53,41 @@ class _HomeShellState extends State<HomeShell> {
   void initState() {
     super.initState();
     final state = widget.bridge.state;
-    if (state.gnb.supported && state.networkRouteMode == 'gnb_first') {
-      _currentTab = YqNavTab.gnb;
+    final repair = widget.initialRepair;
+    _currentTab = switch (repair) {
+      YqRepairDestination.devices => YqNavTab.devices,
+      YqRepairDestination.nearby => YqNavTab.assist,
+      YqRepairDestination.gnb || YqRepairDestination.refresh => YqNavTab.gnb,
+      YqRepairDestination.configure ||
+      YqRepairDestination.route => YqNavTab.settings,
+      null =>
+        state.gnb.supported && state.networkRouteMode == 'gnb_first'
+            ? YqNavTab.gnb
+            : YqNavTab.assist,
+    };
+    if (_currentTab == YqNavTab.settings) {
+      _settingsSection = YqSettingsSection.network;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _settingsKey.currentState?.showGnbSection(
+            route: repair == YqRepairDestination.route,
+          );
+        }
+      });
+    }
+    if (repair == YqRepairDestination.refresh) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _currentTab != YqNavTab.gnb) return;
+        final state = widget.bridge.state;
+        if (state.session.isActive || state.gnb.busy || !state.usesGnbRoute) {
+          return;
+        }
+        final result = widget.bridge.refreshGnb();
+        if (!result.ok && mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('刷新失败，请检查组网状态后重试')));
+        }
+      });
     }
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
   }
@@ -240,11 +275,11 @@ class _HomeShellState extends State<HomeShell> {
                   radius: 1.25,
                   colors: isDark
                       ? const [
-                          Color(0x14EA580C),
-                          Color(0x06C2410C),
+                          Color(0x14476997),
+                          Color(0x0634547E),
                           Colors.transparent,
                         ]
-                      : const [Color(0x0AEA580C), Colors.transparent],
+                      : const [Color(0x09476997), Colors.transparent],
                   stops: isDark ? const [0.0, 0.44, 1.0] : const [0.0, 1.0],
                 ),
               ),
@@ -336,12 +371,13 @@ class _HomeShellState extends State<HomeShell> {
           ],
         ),
         actions: [
-          IconButton(
-            key: const Key('global_quick_connect_btn'),
-            tooltip: '搜索并连接设备',
-            onPressed: _openQuickConnectPalette,
-            icon: const Icon(Icons.search_rounded, size: 22),
-          ),
+          if (_currentTab != YqNavTab.devices)
+            IconButton(
+              key: const Key('global_quick_connect_btn'),
+              tooltip: '搜索并连接设备',
+              onPressed: _openQuickConnectPalette,
+              icon: const Icon(Icons.search_rounded, size: 22),
+            ),
           Padding(
             padding: const EdgeInsets.only(right: 4),
             child: _MobileThemeToggleButton(
@@ -422,15 +458,13 @@ class _DesktopSidebar extends StatelessWidget {
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
-            colors: isDark
-                ? const [Color(0xFF1A1B1F), Color(0xFF151619)]
-                : const [Color(0xFFFCFBF9), Color(0xFFF6F4EE)],
+            colors: [p.sidebarBg, p.cardSubtleBg],
           ),
           borderRadius: radius,
           border: Border.all(color: p.border, width: 1.0),
           boxShadow: [
             BoxShadow(
-              color: p.cardShadow.withAlpha(isDark ? 95 : 22),
+              color: p.cardShadow,
               blurRadius: isDark ? 20 : 14,
               offset: const Offset(0, 6),
             ),
@@ -649,76 +683,77 @@ class _DesktopPrecisionTopBarState extends State<_DesktopPrecisionTopBar> {
             ),
             const SizedBox(width: 10),
           ],
-          MouseRegion(
-            cursor: SystemMouseCursors.click,
-            onEnter: (_) => setState(() => _hovered = true),
-            onExit: (_) => setState(() => _hovered = false),
-            child: Material(
-              color: _hovered ? p.cardHoverBg : p.cardSubtleBg,
-              borderRadius: BorderRadius.circular(10),
-              child: InkWell(
-                key: const Key('global_quick_connect_btn'),
+          if (widget.currentTab != YqNavTab.devices)
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              onEnter: (_) => setState(() => _hovered = true),
+              onExit: (_) => setState(() => _hovered = false),
+              child: Material(
+                color: _hovered ? p.cardHoverBg : p.cardSubtleBg,
                 borderRadius: BorderRadius.circular(10),
-                hoverColor: Colors.transparent,
-                onTap: widget.onOpenQuickConnect,
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 140),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 11,
-                    vertical: 8,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: _hovered
-                          ? p.navActiveBorder.withAlpha(180)
-                          : p.borderStrong,
-                      width: 1.0,
+                child: InkWell(
+                  key: const Key('global_quick_connect_btn'),
+                  borderRadius: BorderRadius.circular(10),
+                  hoverColor: Colors.transparent,
+                  onTap: widget.onOpenQuickConnect,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 140),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 8,
                     ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.search_rounded,
-                        size: 14.5,
-                        color: _hovered ? p.navActiveFg : p.textSecondary,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: _hovered
+                            ? p.navActiveBorder.withAlpha(180)
+                            : p.borderStrong,
+                        width: 1.0,
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '搜索并连接设备',
-                        style: TextStyle(
-                          color: _hovered ? p.textPrimary : p.textSecondary,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.search_rounded,
+                          size: 14.5,
+                          color: _hovered ? p.navActiveFg : p.textSecondary,
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5.5,
-                          vertical: 1.5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: p.cardBg,
-                          borderRadius: BorderRadius.circular(5),
-                          border: Border.all(color: p.border),
-                        ),
-                        child: Text(
-                          shortcut,
-                          style: YqTheme.monoStyle(
-                            color: p.textMuted,
-                            fontSize: 10.2,
-                            fontWeight: FontWeight.w700,
+                        const SizedBox(width: 6),
+                        Text(
+                          '搜索并连接设备',
+                          style: TextStyle(
+                            color: _hovered ? p.textPrimary : p.textSecondary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5.5,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.cardBg,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(color: p.border),
+                          ),
+                          child: Text(
+                            shortcut,
+                            style: YqTheme.monoStyle(
+                              color: p.textMuted,
+                              fontSize: 10.2,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -1125,7 +1160,7 @@ class _AccountSidebarCardState extends State<_AccountSidebarCard> {
                                         shape: BoxShape.circle,
                                         color: account.thisDeviceBound
                                             ? YqTheme.emerald
-                                            : const Color(0xFFF59E0B),
+                                            : const Color(0xFFD1AB73),
                                         boxShadow: account.thisDeviceBound
                                             ? [
                                                 BoxShadow(
@@ -1271,7 +1306,7 @@ class _MobileAccountActionButton extends StatelessWidget {
                             shape: BoxShape.circle,
                             color: account.thisDeviceBound
                                 ? YqTheme.emerald
-                                : const Color(0xFFF59E0B),
+                                : const Color(0xFFD1AB73),
                             border: Border.all(color: p.cardBg, width: 1),
                           ),
                         ),
@@ -1321,7 +1356,7 @@ class _FooterStatusPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final dotColor = online ? YqTheme.emerald : const Color(0xFFF59E0B);
+    final dotColor = online ? YqTheme.emerald : const Color(0xFFD1AB73);
     final specular = YqTheme.glassSpecularHighlight(isDark);
 
     return Container(
@@ -1362,7 +1397,7 @@ class _FooterStatusPill extends StatelessWidget {
                         color: dotColor,
                         boxShadow: [
                           BoxShadow(
-                            color: dotColor.withAlpha(online ? 160 : 95),
+                            color: dotColor.withAlpha(online ? 60 : 30),
                             blurRadius: 6,
                           ),
                         ],
@@ -1433,7 +1468,7 @@ class _BeingControlledStrip extends StatelessWidget {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              '当前本机正在被远程协助控制中',
+              '本机有远程协助会话正在进行',
               style: TextStyle(
                 color: p.warnFg,
                 fontSize: 13.5,
@@ -1443,7 +1478,7 @@ class _BeingControlledStrip extends StatelessWidget {
           ),
           FilledButton(
             style: FilledButton.styleFrom(
-              backgroundColor: p.errorBorder,
+              backgroundColor: YqTheme.dangerFill,
               foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             ),

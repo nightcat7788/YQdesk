@@ -177,6 +177,7 @@ async fn live_direct_path_matches_the_mesh_peer_and_both_session_identities() {
     let (dial, accepted) = tokio::join!(
         dial_resolved_target(
             &state,
+            &cache,
             &client,
             Some(&client),
             &target,
@@ -188,6 +189,7 @@ async fn live_direct_path_matches_the_mesh_peer_and_both_session_identities() {
             permission::VIEW,
             None,
             None,
+            our_features(),
             || {}
         ),
         accept_controller(&host, ZERO_TOKEN, offer(), false),
@@ -212,6 +214,144 @@ async fn live_direct_path_matches_the_mesh_peer_and_both_session_identities() {
 }
 
 #[tokio::test]
+async fn a_signed_scan_after_the_probe_window_recovers_an_obsolete_directory_port() {
+    let host = node(SecretKey::generate(), true, None).await;
+    let client = node(SecretKey::generate(), false, None).await;
+    let (state, target) = mesh(host.addr.id, "123456789");
+    let cache = LanDiscoveryCache::new();
+    let stale = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let seed = EndpointAddr::from_parts(
+        host.addr.id,
+        [TransportAddr::Ip(stale.local_addr().unwrap())],
+    );
+    let authorizations = std::sync::atomic::AtomicUsize::new(0);
+    let (dial, accepted) = tokio::time::timeout(GNB_DIRECT_DIAL_TIMEOUT, async {
+        tokio::join!(
+            dial_resolved_target(
+                &state,
+                &cache,
+                &client,
+                Some(&client),
+                &target,
+                Some(seed),
+                None,
+                None,
+                None,
+                caps(),
+                permission::VIEW,
+                None,
+                None,
+                our_features(),
+                || {
+                    authorizations.fetch_add(1, Ordering::SeqCst);
+                },
+            ),
+            async {
+                // Confirm that actual QUIC traffic went to the original
+                // endpoint before simulating a delayed signed scan result.
+                let mut packet = [0u8; 2048];
+                stale.recv_from(&mut packet).await.unwrap();
+                tokio::time::sleep(2 * GNB_ON_DEMAND_PROBE_WINDOW).await;
+                let addr = *host.addr.ip_addrs().next().unwrap();
+                assert!(cache.upsert_gnb_batch(
+                    cache.gnb_epoch(),
+                    vec![LanDevice {
+                        id_b64: txt_id(&host.addr.id),
+                        addr,
+                        addrs: vec![addr],
+                        name: String::new(),
+                        platform: String::new(),
+                        short_id: "123456789".into(),
+                    }],
+                    Some(&client.addr.id),
+                    Instant::now(),
+                    unix_ms_now(),
+                ));
+                accept_controller(&host, ZERO_TOKEN, offer(), false).await
+            },
+        )
+    })
+    .await
+    .expect("a newer signed port must be dialed inside the original budget");
+    let session = dial.unwrap();
+    assert_eq!(session.remote_id(), host.addr.id);
+    assert_eq!(authorizations.load(Ordering::SeqCst), 1);
+    let AcceptOutcome::Session(peer) = accepted.unwrap() else {
+        panic!("expected a single authenticated session");
+    };
+    assert_eq!(peer.remote_id(), client.addr.id);
+    peer.close().await;
+    tokio::join!(client.endpoint.close(), host.endpoint.close());
+}
+
+#[tokio::test]
+async fn slow_cached_gnb_keeps_its_full_quic_budget_and_prompts_only_once() {
+    let host = node(SecretKey::generate(), true, None).await;
+    let client = node(SecretKey::generate(), false, None).await;
+    let (state, target) = mesh(host.addr.id, "123456789");
+    let cache = LanDiscoveryCache::new();
+    let addr = *host.addr.ip_addrs().next().unwrap();
+    assert!(cache.upsert_gnb_batch(
+        cache.gnb_epoch(),
+        vec![LanDevice {
+            id_b64: txt_id(&host.addr.id),
+            addr,
+            addrs: vec![addr],
+            name: String::new(),
+            platform: String::new(),
+            short_id: "123456789".into(),
+        }],
+        Some(&client.addr.id),
+        Instant::now(),
+        unix_ms_now(),
+    ));
+    let authorizations = std::sync::atomic::AtomicUsize::new(0);
+    let started = Instant::now();
+    let (dial, accepted) = tokio::time::timeout(GNB_DIRECT_DIAL_TIMEOUT, async {
+        tokio::join!(
+            dial_resolved_target(
+                &state,
+                &cache,
+                &client,
+                Some(&client),
+                &target,
+                Some(EndpointAddr::new(host.addr.id)),
+                None,
+                None,
+                None,
+                caps(),
+                permission::VIEW,
+                None,
+                None,
+                our_features(),
+                || {
+                    authorizations.fetch_add(1, Ordering::SeqCst);
+                },
+            ),
+            async {
+                // A still-valid cached socket responds after the old
+                // 1.25 s cutoff, with no other authenticated socket.
+                tokio::time::sleep(Duration::from_millis(1400)).await;
+                accept_controller(&host, ZERO_TOKEN, offer(), false).await
+            },
+        )
+    })
+    .await
+    .expect("the initial dial must survive a silent refresh");
+    assert!(started.elapsed() >= Duration::from_millis(1400));
+    let session = dial.unwrap();
+    assert_eq!(session.remote_id(), host.addr.id);
+    assert_eq!(authorizations.load(Ordering::SeqCst), 1);
+    let AcceptOutcome::Session(peer) = accepted.unwrap() else {
+        panic!("expected a single authenticated session");
+    };
+    peer.close().await;
+    tokio::join!(client.endpoint.close(), host.endpoint.close());
+}
+
+#[tokio::test]
 async fn unreachable_mesh_recovers_to_a_selected_local_relay_for_the_same_peer() {
     let net = LocalDirectory::start().await;
     let target_addr = net
@@ -224,28 +364,45 @@ async fn unreachable_mesh_recovers_to_a_selected_local_relay_for_the_same_peer()
         .expect("published host");
     assert_eq!(target_addr.id, net.controlled.addr.id);
     assert_eq!(target_addr.ip_addrs().count(), 0);
-    let (state, target) = mesh(target_addr.id, &net.short_id);
+
     let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     blackhole.set_nonblocking(true).unwrap();
     let dead = blackhole.local_addr().unwrap();
     let candidate = EndpointAddr::from_parts(target_addr.id, [TransportAddr::Ip(dead)]);
     let t0 = Instant::now();
     let (dial, accepted) = tokio::join!(
-        dial_resolved_target(
-            &state,
-            &net.relay,
-            Some(&net.direct),
-            &target,
-            Some(target_addr),
-            Some(candidate),
-            None,
-            Some(&net.handle),
-            caps(),
-            permission::VIEW,
-            None,
-            None,
-            || {}
-        ),
+        async {
+            // Deliberately exercise the old transport outside the app dialer.
+            match dial_path(
+                &net.direct,
+                &candidate,
+                None,
+                caps(),
+                permission::VIEW,
+                None,
+                None,
+                our_features(),
+                || {},
+            )
+            .await
+            {
+                Err(e) if e.is_transient() => {
+                    dial_path(
+                        &net.relay,
+                        &target_addr,
+                        None,
+                        caps(),
+                        permission::VIEW,
+                        None,
+                        None,
+                        our_features(),
+                        || {},
+                    )
+                    .await
+                }
+                result => result,
+            }
+        },
         accept_controller(&net.controlled, ZERO_TOKEN, offer(), false),
     );
     let elapsed = t0.elapsed();
@@ -289,6 +446,7 @@ async fn changed_directory_or_probe_identity_stops_before_either_dial() {
     for (directory, probe) in [(chosen, other), (other, chosen)] {
         let err = dial_resolved_target(
             &state,
+            &LanDiscoveryCache::new(),
             &client,
             Some(&client),
             &target,
@@ -300,6 +458,7 @@ async fn changed_directory_or_probe_identity_stops_before_either_dial() {
             permission::VIEW,
             None,
             None,
+            our_features(),
             || panic!("unexpected authorization"),
         )
         .await
@@ -318,16 +477,26 @@ async fn changed_directory_or_probe_identity_stops_before_either_dial() {
 async fn direct_authorization_rejection_never_retries_via_relay() {
     let host = node(SecretKey::generate(), true, None).await;
     let client = node(SecretKey::generate(), false, None).await;
+    let state = AppState::default();
+    let cache = LanDiscoveryCache::new();
+    let (_, target) = mesh(host.addr.id, "123456789");
     let (dial, accepted) = tokio::join!(
-        dial_gnb_first_or_fallback(
+        dial_resolved_target(
+            &state,
+            &cache,
+            &client,
             Some(&client),
-            Some(&host.addr),
+            &target,
+            Some(host.addr.clone()),
+            None,
+            None,
+            None,
             caps(),
             permission::VIEW,
             None,
             None,
+            our_features(),
             || {},
-            || async { panic!("authorization failure must not trigger fallback") }
         ),
         accept_controller(&host, [1; 32], offer(), false),
     );
@@ -339,5 +508,247 @@ async fn direct_authorization_rejection_never_retries_via_relay() {
         dial,
         Err(ConnectError::Rejected(RejectReason::BadToken))
     ));
+    tokio::join!(client.endpoint.close(), host.endpoint.close());
+}
+
+#[tokio::test]
+async fn app_rejects_relay_only_and_public_addresses_for_directory_lan_and_ticket() {
+    let client = node(SecretKey::generate(), false, None).await;
+    let peer = SecretKey::generate().public();
+    let public: SocketAddr = "203.0.113.1:9000".parse().unwrap();
+    let addr = EndpointAddr::from_parts(
+        peer,
+        [
+            TransportAddr::Ip(public),
+            TransportAddr::Ip("[::ffff:8.8.8.8]:443".parse().unwrap()),
+            TransportAddr::Relay("https://127.0.0.1:9".parse().unwrap()),
+        ],
+    );
+    let ticket =
+        yq_core::ticket::new_ticket(addr.clone(), [42; 32], yq_core::ticket::TICKET_TTL).unwrap();
+    let targets = [
+        mesh(peer, "123456789").1,
+        ResolvedTarget::Ticket(ticket),
+        ResolvedTarget::Lan {
+            device: LanDevice {
+                id_b64: txt_id(&peer),
+                addr: public,
+                addrs: vec![public],
+                name: String::new(),
+                platform: String::new(),
+                short_id: String::new(),
+            },
+            code: None,
+        },
+    ];
+    let state = AppState::default();
+    let cache = LanDiscoveryCache::new();
+    for target in &targets {
+        state.update(|s| {
+            s.connection_trace = Some(crate::connection_trace::ConnectionTrace::start())
+        });
+        let err = dial_resolved_target(
+            &state,
+            &cache,
+            &client,
+            None,
+            target,
+            Some(addr.clone()),
+            None,
+            None,
+            None,
+            caps(),
+            permission::VIEW,
+            None,
+            None,
+            our_features(),
+            || panic!("unexpected authorization"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("局域网") && err.contains("GNB 未运行"),
+            "{err}"
+        );
+        let trace = serde_json::to_value(&state.lock().connection_trace).unwrap();
+        assert_eq!(trace["events"][1]["reason"], "no_lan_address");
+        assert_eq!(trace["events"][2]["reason"], "gnb_not_running");
+        assert_eq!(trace["events"].as_array().unwrap().len(), 3);
+        assert!(!trace.to_string().contains("203.0.113"));
+    }
+    assert!(crate::intranet::advertised(&state, addr).addrs.is_empty());
+    client.endpoint.close().await;
+}
+
+#[tokio::test]
+async fn app_does_not_use_a_live_relay_when_the_mesh_times_out() {
+    let net = LocalDirectory::start().await;
+    let peer = net.controlled.addr.id;
+    let (state, target) = mesh(peer, &net.short_id);
+    let cache = LanDiscoveryCache::new();
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut advertised = refresh_peer(peer, &net.handle, &net.short_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(advertised.relay_urls().count(), 1);
+    advertised
+        .addrs
+        .insert(TransportAddr::Ip(blackhole.local_addr().unwrap()));
+    let start = Instant::now();
+    let dial = dial_resolved_target(
+        &state,
+        &cache,
+        &net.relay,
+        Some(&net.direct),
+        &target,
+        Some(advertised),
+        None,
+        None,
+        Some(&net.handle),
+        caps(),
+        permission::VIEW,
+        None,
+        None,
+        our_features(),
+        || panic!("unexpected authorization"),
+    );
+    tokio::select! {
+        result = dial => {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("GNB 连接失败"), "{err}");
+        }
+        _ = net.controlled.endpoint.accept() => panic!("a relay session bypassed policy"),
+        _ = tokio::time::sleep(Duration::from_secs(6)) => panic!("unbounded fallback"),
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(2300) && elapsed < Duration::from_secs(6));
+    net.close().await;
+}
+
+#[tokio::test]
+async fn silent_lan_yields_to_a_current_gnb_socket_before_a_second_full_timeout() {
+    let host = node(SecretKey::generate(), true, None).await;
+    let key = SecretKey::generate();
+    let client = node(key.clone(), false, None).await;
+    let overlay = node(key, false, None).await;
+    let authorizations = std::sync::atomic::AtomicUsize::new(0);
+    let (state, target) = mesh(host.addr.id, "123456789");
+    let cache = LanDiscoveryCache::new();
+    state.update(|s| s.connection_trace = Some(crate::connection_trace::ConnectionTrace::start()));
+    let silent_lan = tokio::net::UdpSocket::bind("127.0.0.3:0").await.unwrap();
+    let mut candidates = host.addr.clone();
+    candidates
+        .addrs
+        .insert(TransportAddr::Ip(silent_lan.local_addr().unwrap()));
+    let mut packet = [0; 2048];
+    let started = Instant::now();
+    let (dial, accepted, first_packet) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            dial_resolved_target(
+                &state,
+                &cache,
+                &client,
+                Some(&overlay),
+                &target,
+                Some(candidates),
+                None,
+                None,
+                None,
+                caps(),
+                permission::VIEW,
+                None,
+                None,
+                our_features(),
+                || {
+                    authorizations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                },
+            ),
+            accept_controller(&host, ZERO_TOKEN, offer(), false),
+            silent_lan.recv_from(&mut packet),
+        )
+    })
+    .await
+    .expect("silent LAN exhausted the full single-route deadline");
+    eprintln!(
+        "silent_lan_to_gnb ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(
+        first_packet.unwrap().1,
+        *client.addr.ip_addrs().next().unwrap()
+    );
+    assert!(started.elapsed() >= LAN_WITH_BACKUP_TIMEOUT);
+    let trace = serde_json::to_value(&state.lock().connection_trace).unwrap();
+    assert_eq!(trace["events"][1]["route"], "lan");
+    assert_eq!(trace["events"][2]["reason"], "lan_failed");
+    assert_eq!(trace["events"][3]["stage"], "candidate");
+    assert_eq!(trace["events"][3]["route"], "gnb");
+    assert_eq!(authorizations.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(matches!(accepted.unwrap(), AcceptOutcome::Session(_)));
+    let session = dial.unwrap();
+    assert_eq!(session.remote_id(), host.addr.id);
+    let (_, selected) = session.connection_snapshot(None);
+    assert_eq!(
+        crate::p2p_upgrade::session_route(selected, &state, &cache, &session.remote_id()),
+        RouteKind::Gnb,
+    );
+    tokio::join!(
+        client.endpoint.close(),
+        overlay.endpoint.close(),
+        host.endpoint.close()
+    );
+}
+
+#[tokio::test]
+async fn app_prefers_lan_for_a_ticket_even_when_gnb_and_relay_are_advertised() {
+    let host = node(SecretKey::generate(), true, None).await;
+    let client = node(SecretKey::generate(), false, None).await;
+    let (state, _) = mesh(host.addr.id, "123456789");
+    state.update(|s| {
+        let mut leases = s.gnb.lease_peers.to_vec();
+        leases[0].virtual_ip = "127.0.0.3".into();
+        s.gnb.lease_peers = leases.into();
+    });
+    let cache = LanDiscoveryCache::new();
+    let mut mixed = host.addr.clone();
+    mixed
+        .addrs
+        .insert(TransportAddr::Ip("127.0.0.3:1234".parse().unwrap()));
+    mixed
+        .addrs
+        .insert(TransportAddr::Relay("https://127.0.0.1:9".parse().unwrap()));
+    let token = [17; 32];
+    let target = ResolvedTarget::Ticket(
+        yq_core::ticket::new_ticket(mixed, token, yq_core::ticket::TICKET_TTL).unwrap(),
+    );
+    let (dial, accepted) = tokio::join!(
+        dial_resolved_target(
+            &state,
+            &cache,
+            &client,
+            Some(&client),
+            &target,
+            None,
+            None,
+            None,
+            None,
+            caps(),
+            permission::VIEW,
+            None,
+            None,
+            our_features(),
+            || {}
+        ),
+        accept_controller(&host, token, offer(), false),
+    );
+    assert!(matches!(accepted.unwrap(), AcceptOutcome::Session(_)));
+    let session = dial.unwrap();
+    let (_, selected) = session.connection_snapshot(None);
+    assert_eq!(
+        crate::p2p_upgrade::session_route(selected, &state, &cache, &session.remote_id()),
+        RouteKind::Lan
+    );
     tokio::join!(client.endpoint.close(), host.endpoint.close());
 }

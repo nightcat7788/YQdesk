@@ -2,7 +2,7 @@
 //! JSON command dispatcher (`yq_ffi_init`, `yq_ffi_shutdown`,
 //! `yq_ffi_get_state_json`, `yq_ffi_dispatch_json`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,12 +12,12 @@ use yq_core::gamepad::{GamepadSnapshot, MAX_GAMEPADS};
 use yq_core::protocol::{ColorMode, QualityTier};
 use yq_core::settings::{AuthStateFile, parse_share_text};
 
-use crate::account_host::{AccountHost, sync_account_state_from_disk};
+use crate::account_host::AccountHost;
 use crate::auth_store::{
     FfiAuthState, SecuritySettings, default_data_dir, generate_fixed_password, generate_temp_code,
-    list_trusted_devices, load_or_create_node_key, load_security, recent_device_snapshots,
-    save_alias, save_direct_physical_nic, save_lan_discovery, save_network,
-    save_network_route_mode, save_overlay_show, save_security, set_fixed_password, untrust,
+    list_trusted_devices, load_or_create_node_key, recent_device_snapshots, save_alias,
+    save_direct_physical_nic, save_lan_discovery, save_network, save_network_route_mode,
+    save_overlay_show, save_security, security_from_settings, set_fixed_password, untrust,
 };
 use crate::controlled_host::{
     ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_full,
@@ -29,7 +29,6 @@ use crate::gnb_host::GnbHost;
 use crate::port_forward_host;
 use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host;
-use crate::relay_resolver;
 use crate::service_host::{
     ServiceAction, ServiceCoordinator, is_status_fresh, query_scm_service_status,
     read_service_status,
@@ -37,13 +36,20 @@ use crate::service_host::{
 use crate::share_host::ShareHost;
 use crate::state::{
     AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, KeymapPresetSnapshot,
-    SecuritySnapshot, ShareTextResponse, ShortcutMacroSnapshot, format_auth_summary,
+    SecuritySnapshot, ShareTextResponse, ShortcutMacroSnapshot, UiFormat, format_auth_summary,
     local_host_name, mode_to_refresh, normalize_share_whitespace, refresh_to_mode, unix_ms_now,
 };
 use crate::video_surface::VideoSurfaceBridge;
 use crate::wol_host;
 
 const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
+
+// Capture, codecs and blocking jobs run separately. Keep more than one
+// scheduler lane for simultaneous video, input and file traffic when
+// supported. The agent also serves the Windows session and owner IPC.
+pub(crate) fn io_workers(cpus: usize, service_agent: bool) -> usize {
+    cpus.clamp(1, if service_agent { 4 } else { 3 })
+}
 
 struct FfiRuntime {
     data_dir: PathBuf,
@@ -81,48 +87,34 @@ fn init_tracing_once() {
         .try_init();
 }
 
-/// Idempotently initializes the background runtime, settings, node identity,
-/// and controlled standby host.
-pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
-    let mut slot = lock_global();
-    if slot.is_some() {
-        return Ok(());
-    }
-    init_tracing_once();
+struct StartupInputs {
+    state: Arc<AppState>,
+    node_key: yq_core::transport::keys::NodeKey,
+    limiter: RateLimiterState,
+    allow_remote: bool,
+}
 
-    let data_dir = match data_dir_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => default_data_dir(),
-    };
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
-
+/// Keep ordered recovery, migration and device probes on the calling thread.
+/// Only the data required by the live runtime survives this initialization.
+fn load_startup_inputs(data_dir: &Path) -> Result<StartupInputs, String> {
     #[cfg(windows)]
     {
-        let _ = yq_platform_windows::audio_mute::recover_stale_mute(&data_dir);
-        let _ = yq_platform_windows::virtual_display::recover_stale_display(&data_dir);
-        let _ = yq_platform_windows::window_fit::recover_stale_window_fit(&data_dir);
+        let _ = yq_platform_windows::audio_mute::recover_stale_mute(data_dir);
+        let _ = yq_platform_windows::virtual_display::recover_stale_display(data_dir);
+        let _ = yq_platform_windows::window_fit::recover_stale_window_fit(data_dir);
     }
 
-    let node_key = load_or_create_node_key(&data_dir)?;
-    let endpoint_id = node_key.key.public();
+    let node_key = load_or_create_node_key(data_dir)?;
 
-    let settings = crate::auth_store::load_or_seed_builtin_settings(&data_dir);
-    let security = load_security(&data_dir);
-    let trusted_list = list_trusted_devices(&data_dir);
+    let (settings, account) = crate::auth_store::load_startup_settings(data_dir);
+    let security = security_from_settings(data_dir, &settings);
+    let trusted_list = list_trusted_devices(data_dir);
     let recent_list = recent_device_snapshots(&settings);
 
-    let limiter_entries = AuthStateFile::open(&data_dir)
+    let limiter_entries = AuthStateFile::open(data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
     let limiter = RateLimiterState::restore(limiter_entries, RateLimitConfig::default());
-    let (temp_code, temp_record) = generate_temp_code()?;
-    let auth_state = Arc::new(FfiAuthState::new(
-        temp_record,
-        temp_code,
-        limiter,
-        endpoint_id,
-        unix_ms_now(),
-    ));
 
     let device_name = if settings.device_alias.trim().is_empty() {
         local_host_name()
@@ -138,10 +130,17 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         .to_owned();
 
     let state = Arc::new(AppState::default());
+    // The remaining projections borrow specific fields. Transfer ownership
+    // of strings retained by the snapshot instead of duplicating them.
+    preset_host::sync_presets_and_macros(&settings, &state);
+    let local_lan_ip = yq_core::net_iface::local_lan_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
     state.update(|s| {
+        s.local_lan_ip = local_lan_ip;
+        s.account = account;
         s.device_name = device_name;
         s.device_id = device_id;
-        s.device_code = auth_state.current_code();
         s.device_health = crate::service_ipc::collect_local_health();
         s.allow_remote = settings.allow_remote.unwrap_or(false);
         s.needs_access_setup = settings.allow_remote.is_none();
@@ -152,16 +151,16 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
             security.dual,
             security.refresh.clone(),
         );
-        s.server_url = settings.server_url.clone();
-        s.registration_code = settings.registration_code.clone();
+        s.server_url = settings.server_url;
+        s.registration_code = settings.registration_code;
         s.lan_discovery = settings.lan_discovery;
         s.direct_physical_nic = settings.direct_physical_nic;
         s.network_route_mode =
             yq_core::settings::normalize_network_route_mode(&settings.network_route_mode)
                 .to_owned();
-        s.machine_alias = settings.device_alias.clone();
+        s.machine_alias = settings.device_alias;
         s.overlay_show = settings.overlay_show;
-        s.theme_mode = settings.theme_mode.clone();
+        s.theme_mode = settings.theme_mode;
         s.default_color_mode = if settings.default_color_mode.eq_ignore_ascii_case("yuv444") {
             "yuv444".to_owned()
         } else {
@@ -186,18 +185,82 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         };
         s.recent_devices = recent_list;
     });
-    sync_account_state_from_disk(&data_dir, &state);
     wol_host::sync_wol_state(&state, &settings.wol_bindings);
-    port_forward_host::sync_port_forwards_from_disk(&data_dir, &state);
-    preset_host::sync_presets_and_macros_from_disk(&data_dir, &state);
+    port_forward_host::sync_port_forwards(&settings.port_forwards, &state);
     crate::vdisplay_host::refresh_local_vdd(&state);
-    crate::skill_host::refresh_ai_skill_state(&state, &data_dir);
+    crate::skill_host::refresh_ai_skill_state(&state, data_dir);
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("yq-ffi-rt")
-        .build()
-        .map_err(|e| format!("创建后台 Tokio 运行时失败：{e}"))?;
+    Ok(StartupInputs {
+        state,
+        node_key,
+        limiter,
+        allow_remote: settings.allow_remote == Some(true),
+    })
+}
+
+/// Idempotently initializes the background runtime, settings, node identity,
+/// and controlled standby host.
+pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
+    let mut slot = lock_global();
+    if slot.is_some() {
+        return Ok(());
+    }
+    init_tracing_once();
+
+    let data_dir = match data_dir_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => default_data_dir(),
+    };
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+
+    let workers = io_workers(
+        std::thread::available_parallelism().map_or(2, usize::from),
+        false,
+    );
+    // Deriving the temporary credential is independent of the filesystem
+    // and platform probes. A scoped worker cannot outlive a failed init or
+    // the DLL. Fall back to serial startup on one CPU or thread exhaustion.
+    let (inputs, rt, (temp_code, temp_record)) = std::thread::scope(|scope| {
+        let pending = if workers > 1 {
+            std::thread::Builder::new()
+                .name("yq-ffi-start".into())
+                .spawn_scoped(scope, generate_temp_code)
+                .ok()
+        } else {
+            None
+        };
+        let inputs = load_startup_inputs(&data_dir)?;
+        // Start only the empty scheduler while the credential is derived.
+        // No listener, task or service action runs before both succeed.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .thread_name("yq-ffi-rt")
+            .build()
+            .map_err(|e| format!("创建后台 Tokio 运行时失败：{e}"))?;
+        let credential = match pending {
+            Some(task) => task
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            None => generate_temp_code(),
+        }?;
+        Ok::<_, String>((inputs, rt, credential))
+    })?;
+    let StartupInputs {
+        state,
+        node_key,
+        limiter,
+        allow_remote,
+    } = inputs;
+    let auth_state = Arc::new(FfiAuthState::new(
+        temp_record,
+        temp_code,
+        limiter,
+        node_key.key.public(),
+        unix_ms_now(),
+    ));
+    state.update(|s| s.device_code = auth_state.current_code());
+
     let rt_handle = rt.handle().clone();
 
     #[cfg(test)]
@@ -221,7 +284,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         Arc::clone(&state),
         Arc::clone(&controlling_short_id),
         ControlledHostOptions {
-            initial_allow_remote: !initial_delegated && settings.allow_remote == Some(true),
+            initial_allow_remote: !initial_delegated && allow_remote,
             spawn_overlay: true,
             service_delegated_rx: delegated_rx,
             is_service_agent: false,
@@ -255,12 +318,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         Arc::clone(&auth_state),
         Arc::clone(&state),
     );
-    let doctor = DoctorHost::new(
-        rt_handle.clone(),
-        data_dir.clone(),
-        node_key.key.clone(),
-        Arc::clone(&state),
-    );
+    let doctor = DoctorHost::new(rt_handle.clone(), Arc::clone(&state));
     let gnb = GnbHost::new(
         rt_handle.clone(),
         data_dir.clone(),
@@ -319,9 +377,18 @@ pub fn shutdown() {
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(rt) = maybe_rt {
-        if let Some(host_task) = rt_arc.controlled.take_host_task() {
+        let incoming = rt_arc.controlled.take_host_task();
+        let outgoing = rt_arc.controller.take_task();
+        // Both sides own QUIC endpoints. Give them the same shared shutdown
+        // budget so a late disconnect does not abort an outgoing session.
+        if incoming.is_some() || outgoing.is_some() {
             rt.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    for task in [incoming, outgoing].into_iter().flatten() {
+                        let _ = task.await;
+                    }
+                })
+                .await;
             });
         }
         rt.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
@@ -330,11 +397,15 @@ pub fn shutdown() {
 
 /// Returns the current aggregated application state as a JSON string.
 pub fn get_state_json() -> String {
-    let snap = match current_runtime() {
-        Some(rt) => rt.state.snapshot(),
-        None => AppStateSnapshot::default(),
-    };
-    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned())
+    get_state_json_since(0).1.unwrap_or_else(|| "{}".to_owned())
+}
+
+pub(crate) fn get_ui_json_since(last: u64, format: UiFormat) -> (u64, Option<String>) {
+    match current_runtime() {
+        Some(rt) if format == UiFormat::Hud => rt.state.ui_json_since(last),
+        Some(rt) => rt.state.poll_ui(last, format),
+        None => get_state_json_since(last),
+    }
 }
 
 /// Returns `(current_revision, Some(json))` only when the state revision has
@@ -344,8 +415,9 @@ pub fn get_state_json_since(last_revision: u64) -> (u64, Option<String>) {
     match current_runtime() {
         Some(rt) => {
             let (rev, maybe_snap) = rt.state.snapshot_since(last_revision);
-            let json = maybe_snap
-                .map(|snap| serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned()));
+            let json = maybe_snap.map(|snap| {
+                serde_json::to_string(snap.as_ref()).unwrap_or_else(|_| "{}".to_owned())
+            });
             (rev, json)
         }
         None => {
@@ -889,6 +961,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 } else {
                     saved.clone()
                 };
+                rt.lan_cache.clear_directory_base();
                 rt.state.update(|s| {
                     s.machine_alias = saved;
                     s.device_name = effective_name;
@@ -904,7 +977,6 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             registration_code,
         } => match save_network(&rt.data_dir, &server_url, &registration_code) {
             Ok(()) => {
-                relay_resolver::invalidate_relay_cache();
                 let trimmed = server_url.trim().to_owned();
                 let status_msg = if trimmed.is_empty() {
                     "已清除服务器配置，当前使用局域网直连或连接票据".to_owned()
@@ -961,7 +1033,6 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                     rt.state.update(|s| {
                         s.direct_physical_nic = enabled;
                     });
-                    relay_resolver::invalidate_relay_cache();
                     rt.controlled.reload_presence();
                     let msg = if enabled {
                         "已开启物理网卡穿透代理直连，新会话将优先绕过 TUN 虚拟路由"
@@ -981,21 +1052,14 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                     rt.state.update(|s| {
                         s.network_route_mode = normalized.clone();
                     });
+                    rt.service.notify_account_sync();
                     rt.lan_cache
                         .sync_to_state(&rt.data_dir, &rt.state, &rt.controlling_short_id);
                     rt.lan_cache.trigger_refresh();
-                    relay_resolver::invalidate_relay_cache();
                     rt.controlled.reload_presence();
                     let msg = match normalized.as_str() {
-                        "standard" => {
-                            "已切换为「标准直连+中继」模式：严格跳过 GNB 探测，直走 QUIC/中继"
-                        }
-                        "gnb_first" => {
-                            "已切换为「GNB 专网优先」模式：优先 2.5s 零中继直拨并启用中继→GNB 热切"
-                        }
-                        _ => {
-                            "已切换为「自动推荐」模式：未开 GNB 零开销直连，开启 GNB 后自动优先直拨"
-                        }
+                        "standard" => "仅使用局域网直连",
+                        _ => "同一局域网优先直连，跨网使用 GNB",
                     };
                     DispatchResponse::ok_msg(msg).to_json()
                 }
@@ -1752,6 +1816,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn io_pools_respect_small_machines_and_bound_idle_workers() {
+        for cpus in 1..=3 {
+            assert_eq!(io_workers(cpus, false), cpus);
+            assert_eq!(io_workers(cpus, true), cpus);
+        }
+        for cpus in [4, 14, 32, 128] {
+            assert_eq!(io_workers(cpus, false), 3);
+            assert_eq!(io_workers(cpus, true), 4);
+        }
+    }
+
+    #[test]
     fn parses_network_doctor_run_command_variants() {
         assert!(matches!(
             parse_command_json(r#"{"op":"network_doctor_run"}"#),
@@ -1918,6 +1994,76 @@ mod tests {
             json_val["lanDevices"][0]["gnbIp"],
             serde_json::json!("10.199.0.2")
         );
+    }
+
+    #[test]
+    fn first_state_has_credentials_and_persisted_controls_before_init_returns() {
+        use yq_core::settings::{
+            KeymapPreset, SavedPortForwardRule, SettingsFile, SettingsStore, ShortcutMacro,
+        };
+
+        let _guard = crate::tests::TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        shutdown();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = SettingsFile {
+            device_alias: "first-snapshot".into(),
+            allow_remote: Some(false),
+            allow_terminal: false,
+            account_auto_trust: false,
+            account_require_password: true,
+            keymap_presets: vec![KeymapPreset {
+                id: "custom-map".into(),
+                name: "Custom".into(),
+                ..Default::default()
+            }],
+            active_keymap_id: "custom-map".into(),
+            shortcut_macros: vec![ShortcutMacro {
+                id: "custom-macro".into(),
+                ..Default::default()
+            }],
+            port_forwards: vec![SavedPortForwardRule {
+                id: "saved-rule".into(),
+                local_port: 45001,
+                remote_port: 45002,
+                enabled: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let store = SettingsStore::open(dir.path()).unwrap();
+        store.save(&settings).unwrap();
+        init(dir.path().to_str()).unwrap();
+        let live = current_runtime().unwrap();
+        let first = live.state.snapshot();
+        let workers = live
+            .runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .metrics()
+            .num_workers();
+        shutdown();
+        assert_eq!(
+            workers,
+            io_workers(
+                std::thread::available_parallelism().map_or(2, usize::from),
+                false
+            )
+        );
+
+        assert_eq!(first.device_code.len(), crate::auth_store::TEMP_CODE_LEN);
+        assert_eq!(first.machine_alias, settings.device_alias);
+        assert!(!first.needs_access_setup && !first.allow_remote);
+        assert!(!first.security.allow_terminal);
+        assert!(!first.security.account_auto_trust && first.security.account_require_password);
+        assert_eq!(first.active_keymap_id, "custom-map");
+        assert_eq!(first.shortcut_macros[0].id, "custom-macro");
+        assert_eq!(first.port_forwards[0].id, "saved-rule");
+        assert_eq!(first.port_forwards[0].bound_port, 0);
+        assert_eq!(store.load().unwrap().allow_remote, Some(false));
     }
 
     #[test]

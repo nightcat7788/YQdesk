@@ -1,7 +1,7 @@
 //! Incoming unidirectional stream dispatcher for [`ControllerSession`].
 //!
 //! Separated from `controller.rs` to keep every module under the 2,000-line
-//! ceiling without changing routing behavior or read bounds.
+//! ceiling while retaining the original per-stream read bounds.
 
 use super::*;
 
@@ -55,20 +55,20 @@ pub(super) async fn uni_dispatcher_within(
     clipboard_timeout: Duration,
 ) {
     let clipboard_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_CLIPBOARDS));
-    loop {
-        let mut recv = match conn.accept_uni().await {
-            Ok(recv) => recv,
-            // The connection is finished; no more streams will come.
-            Err(_) => return,
-        };
+    // Quinn exposes streams in ID order. The first packet of an earlier
+    // stream can still be in retransmission while many later frames are
+    // complete. Keep pending reads in this task so disconnect cancels them
+    // together. Poll in accept order to avoid scrambling ready LAN frames.
+    const MAX_PENDING_HEADERS: usize = 32;
+    let route = async |mut recv: RecvStream| {
         let mut kind = [0u8; 1];
         match tokio::time::timeout(header_timeout, recv.read_exact(&mut kind)).await {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => continue,
+            Ok(Err(_)) => return true,
             Err(_) => {
                 warn!("a stream never delivered its kind byte; skipping it");
                 let _ = recv.stop(0u32.into());
-                continue;
+                return true;
             }
         }
         if kind[0] == StreamKind::Video as u8 {
@@ -77,12 +77,12 @@ pub(super) async fn uni_dispatcher_within(
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     warn!("a video stream ended before its frame header");
-                    continue;
+                    return true;
                 }
                 Err(_) => {
                     warn!("a video stream stalled before its frame header; skipping it");
                     let _ = recv.stop(0u32.into());
-                    continue;
+                    return true;
                 }
             }
             let header = match FrameHeader::decode(&bytes) {
@@ -90,7 +90,7 @@ pub(super) async fn uni_dispatcher_within(
                 Err(e) => {
                     warn!(error = %e, "a video stream carried an undecodable frame header");
                     let _ = recv.stop(0u32.into());
-                    continue;
+                    return true;
                 }
             };
             if let Err(reason) = header.validate_video_bounds() {
@@ -103,7 +103,7 @@ pub(super) async fn uni_dispatcher_within(
                     "refusing a video frame with invalid header bounds"
                 );
                 let _ = recv.stop(0u32.into());
-                continue;
+                return true;
             }
             match tokio::time::timeout(header_timeout, frame_tx.send(FrameStream { header, recv }))
                 .await
@@ -112,7 +112,7 @@ pub(super) async fn uni_dispatcher_within(
                 Ok(Err(e)) => {
                     let mut stream = e.0;
                     let _ = stream.recv.stop(0u32.into());
-                    return;
+                    return false;
                 }
                 Err(_) => {
                     warn!("video frame queue stayed full past header timeout; dropping stream");
@@ -124,12 +124,12 @@ pub(super) async fn uni_dispatcher_within(
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     warn!("a video shard stream ended before its frame header");
-                    continue;
+                    return true;
                 }
                 Err(_) => {
                     warn!("a video shard stream stalled before its frame header; skipping it");
                     let _ = recv.stop(0u32.into());
-                    continue;
+                    return true;
                 }
             }
             let mut shard_bytes = [0u8; SHARD_HEADER_LEN];
@@ -137,12 +137,12 @@ pub(super) async fn uni_dispatcher_within(
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     warn!("a video shard stream ended before its shard header");
-                    continue;
+                    return true;
                 }
                 Err(_) => {
                     warn!("a video shard stream stalled before its shard header; skipping it");
                     let _ = recv.stop(0u32.into());
-                    continue;
+                    return true;
                 }
             }
             let frame = match FrameHeader::decode(&frame_bytes) {
@@ -150,7 +150,7 @@ pub(super) async fn uni_dispatcher_within(
                 Err(e) => {
                     warn!(error = %e, "a video shard stream carried an undecodable frame header");
                     let _ = recv.stop(0u32.into());
-                    continue;
+                    return true;
                 }
             };
             let shard = ShardHeader::decode(&shard_bytes);
@@ -164,7 +164,7 @@ pub(super) async fn uni_dispatcher_within(
                     "refusing a video shard stream with invalid or inconsistent headers"
                 );
                 let _ = recv.stop(0u32.into());
-                continue;
+                return true;
             }
             match tokio::time::timeout(
                 header_timeout,
@@ -176,7 +176,7 @@ pub(super) async fn uni_dispatcher_within(
                 Ok(Err(e)) => {
                     let mut stream = e.0;
                     let _ = stream.recv.stop(0u32.into());
-                    return;
+                    return false;
                 }
                 Err(_) => {
                     warn!("video shard queue stayed full past header timeout; dropping stream");
@@ -186,7 +186,7 @@ pub(super) async fn uni_dispatcher_within(
             let Ok(permit) = Arc::clone(&clipboard_slots).try_acquire_owned() else {
                 warn!("too many in-flight clipboard streams; stopping excess stream");
                 let _ = recv.stop(0u32.into());
-                continue;
+                return true;
             };
             let clipboard_tx = clipboard_tx.clone();
             tokio::spawn(async move {
@@ -223,5 +223,78 @@ pub(super) async fn uni_dispatcher_within(
             debug!(kind = kind[0], "stopping a stream of an unknown kind");
             let _ = recv.stop(0u32.into());
         }
+        true
+    };
+
+    let mut pending = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            (index, keep_routing) = next_routed(&mut pending), if !pending.is_empty() => {
+                drop(pending.remove(index));
+                if !keep_routing {
+                    return;
+                }
+            }
+            stream = conn.accept_uni(), if pending.len() < MAX_PENDING_HEADERS => {
+                let Ok(stream) = stream else { return };
+                pending.push(Box::pin(route(stream)));
+            }
+        }
+    }
+}
+
+async fn next_routed<F: Future<Output = bool>>(
+    pending: &mut [std::pin::Pin<Box<F>>],
+) -> (usize, bool) {
+    use std::task::Poll;
+    std::future::poll_fn(|cx| {
+        for (index, stream) in pending.iter_mut().enumerate() {
+            if let Poll::Ready(keep_routing) = stream.as_mut().poll(cx) {
+                return Poll::Ready((index, keep_routing));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn later_video_bypasses_unfinished_headers_before_their_original_deadline() {
+        let (conn, _mine, _peer, remote) = super::super::tests::loopback_pair().await;
+        let (frame_tx, mut frames) = mpsc::channel(4);
+        let (shard_tx, _shards) = mpsc::channel(4);
+        let (clipboard_tx, _clipboards) = mpsc::channel(4);
+        let (file_tx, _files) = mpsc::channel(4);
+        let dispatch = tokio::spawn(uni_dispatcher(
+            conn,
+            frame_tx,
+            shard_tx,
+            clipboard_tx,
+            file_tx,
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let mut partial = remote.open_uni().await.unwrap();
+        partial
+            .write_all(&[StreamKind::Video as u8, 0])
+            .await
+            .unwrap();
+        let mut shard = remote.open_uni().await.unwrap();
+        shard
+            .write_all(&[StreamKind::VideoShard as u8])
+            .await
+            .unwrap();
+        super::super::tests::push_video(&remote, 42).await;
+        let frame = tokio::time::timeout(Duration::from_millis(500), frames.recv())
+            .await
+            .expect("complete frame blocked by earlier stream")
+            .unwrap();
+        assert_eq!(frame.header.seq, 42);
+        drop((partial, shard));
+        dispatch.abort();
     }
 }

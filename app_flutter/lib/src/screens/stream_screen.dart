@@ -18,6 +18,7 @@ import '../widgets/keymap_overlay.dart';
 import '../widgets/macro_recorder_dialog.dart';
 import '../widgets/mobile_snug_workspace.dart';
 import '../widgets/port_forward_drawer.dart';
+import '../widgets/session_repair.dart';
 import '../widgets/stream_hud.dart';
 import '../widgets/stream_viewport_controls.dart';
 import '../widgets/terminal_panel.dart';
@@ -28,7 +29,9 @@ import '../widgets/virtual_keybar.dart';
 /// normalized mouse/wheel/keyboard scancode forwarding, focus-loss input
 /// release, floating dark capsule HUD, and 4-state session UI.
 class StreamScreen extends StatefulWidget {
-  const StreamScreen({super.key, required this.bridge});
+  const StreamScreen({super.key, required this.bridge, this.onRepair});
+
+  final ValueChanged<YqRepairDestination>? onRepair;
 
   final YqFfiBridge bridge;
 
@@ -47,11 +50,6 @@ class _StreamScreenState extends State<StreamScreen>
   );
 
   final FocusNode _canvasFocusNode = FocusNode(debugLabel: 'StreamCanvasFocus');
-  final TextEditingController _errorRetryCodeController =
-      TextEditingController();
-  final FocusNode _errorRetryFocusNode = FocusNode(
-    debugLabel: 'StreamErrorRetryCodeFocus',
-  );
   final YqVirtualKeybarController _keybarController =
       YqVirtualKeybarController();
   final Set<(int, bool)> _activeDownKeys = <(int, bool)>{};
@@ -75,6 +73,8 @@ class _StreamScreenState extends State<StreamScreen>
   AppLifecycleListener? _appLifecycleListener;
   Timer? _toastTimer;
   int? _textureId;
+  Record? _stageInputs;
+  Widget? _videoStage;
   bool _isFullscreen = false;
   bool _isBorderless = false;
   double _viewportScale = 1.0;
@@ -88,10 +88,12 @@ class _StreamScreenState extends State<StreamScreen>
   bool _isMacroRecorderOpen = false;
   bool _isPortForwardDrawerOpen = false;
   bool _hudTextFocused = false;
+  bool _hudExpanded = false;
   bool _wasHeadlessWorkbench = false;
 
   String? _toastMessage;
   bool _toastIsWarning = false;
+  bool _toastReadOnly = false;
   bool _toastOfferOpenFiles = false;
   String _lastSeenNotice = '';
   bool _lastRemoteCursorLocked = false;
@@ -108,7 +110,7 @@ class _StreamScreenState extends State<StreamScreen>
     _canvasFocusNode.addListener(_handleCanvasFocusChanged);
     final initialSession = widget.bridge.state.session;
     _lastSessionPhase = initialSession.phase;
-    _lastSeenNotice = initialSession.notice;
+    _lastSeenNotice = initialSession.readOnly ? '' : initialSession.notice;
     _lastRemoteCursorLocked =
         initialSession.phase == YqSessionPhase.connected &&
         initialSession.remoteCursorLocked;
@@ -152,6 +154,12 @@ class _StreamScreenState extends State<StreamScreen>
         _lastSessionPhase != YqSessionPhase.connected;
     _lastSessionPhase = session.phase;
     final isHeadless = session.headlessTerminal || session.headlessFiles;
+    if (isHeadless ||
+        session.relativeMouse ||
+        (session.phase != YqSessionPhase.connected &&
+            session.phase != YqSessionPhase.reconnecting)) {
+      _hudExpanded = false;
+    }
     if ((_wasHeadlessWorkbench && !isHeadless) ||
         (becameConnected && !isHeadless)) {
       if (!_hasAnyTextOverlayOpen) {
@@ -281,11 +289,13 @@ class _StreamScreenState extends State<StreamScreen>
     String message, {
     bool isWarning = false,
     bool offerOpenFiles = false,
+    bool readOnlyNotice = false,
   }) {
     _toastTimer?.cancel();
     setState(() {
       _toastMessage = message;
       _toastIsWarning = isWarning;
+      _toastReadOnly = readOnlyNotice;
       _toastOfferOpenFiles = offerOpenFiles;
     });
     _toastTimer = Timer(const Duration(seconds: 4), () {
@@ -384,8 +394,6 @@ class _StreamScreenState extends State<StreamScreen>
       unawaited(widget.bridge.videoTexture.setBorderless(false));
     }
     unawaited(widget.bridge.videoTexture.disposeTexture());
-    _errorRetryCodeController.dispose();
-    _errorRetryFocusNode.dispose();
     _canvasFocusNode.dispose();
     super.dispose();
   }
@@ -432,7 +440,9 @@ class _StreamScreenState extends State<StreamScreen>
 
   void _cycleMobileViewportZoom() {
     const mobileSteps = <double>[1.0, 1.5, 2.0];
-    final idx = mobileSteps.indexWhere((v) => (v - _viewportScale).abs() < 0.05);
+    final idx = mobileSteps.indexWhere(
+      (v) => (v - _viewportScale).abs() < 0.05,
+    );
     final next = mobileSteps[(idx + 1) % mobileSteps.length];
     _setViewportScale(next);
   }
@@ -554,7 +564,6 @@ class _StreamScreenState extends State<StreamScreen>
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.escape &&
         widget.bridge.state.session.phase == YqSessionPhase.error) {
-      _errorRetryCodeController.clear();
       widget.bridge.disconnectSession();
       return true;
     }
@@ -1049,25 +1058,49 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _syncNoticeToast(YqSessionState session) {
-    final notice = session.notice;
+    final readOnlyDesktop =
+        session.phase == YqSessionPhase.connected &&
+        session.readOnly &&
+        !session.headlessFiles &&
+        !session.headlessTerminal;
+    if (!readOnlyDesktop && _toastReadOnly) {
+      _toastTimer?.cancel();
+      _toastReadOnly = false;
+      _toastMessage = null;
+      _lastSeenNotice = '';
+    }
+    final notice = readOnlyDesktop && session.notice.isEmpty
+        ? '当前会话仅允许观看，无法操作远端键鼠。'
+        : session.notice;
     if (notice.isNotEmpty &&
         notice != _lastSeenNotice &&
         session.phase == YqSessionPhase.connected) {
       _lastSeenNotice = notice;
-      if (notice.contains('隐私屏') ||
+      final permissionNotice =
+          readOnlyDesktop &&
+          (notice.contains('辅助功能') ||
+              notice.contains('仅观看') ||
+              notice.contains('仅允许观看'));
+      if (permissionNotice ||
+          notice.contains('隐私屏') ||
           notice.contains('画质') ||
           notice.contains('虚拟') ||
           notice.contains('副屏') ||
           notice.contains('分辨率')) {
         final isWarning =
+            permissionNotice ||
             notice.contains('未安装') ||
             notice.contains('无法') ||
             notice.contains('失败') ||
             notice.contains('不支持') ||
             notice.contains('回退');
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            _showToast(notice, isWarning: isWarning);
+          if (mounted && _lastSeenNotice == notice) {
+            _showToast(
+              notice,
+              isWarning: isWarning,
+              readOnlyNotice: permissionNotice,
+            );
           }
         });
       }
@@ -1102,8 +1135,7 @@ class _StreamScreenState extends State<StreamScreen>
       _lastRemoteCursorLocked = false;
       return;
     }
-    final becameLocked =
-        !_lastRemoteCursorLocked && session.remoteCursorLocked;
+    final becameLocked = !_lastRemoteCursorLocked && session.remoteCursorLocked;
     _lastRemoteCursorLocked = session.remoteCursorLocked;
     if (becameLocked && !session.relativeMouse && !session.readOnly) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1306,6 +1338,13 @@ class _StreamScreenState extends State<StreamScreen>
   @override
   Widget build(BuildContext context) {
     final session = widget.bridge.state.session;
+    if (session.phase == YqSessionPhase.error) {
+      return SessionRepair(
+        key: ValueKey(widget.bridge.state.connectionTrace?.attemptId),
+        bridge: widget.bridge,
+        onRepair: widget.onRepair,
+      );
+    }
     _syncNoticeToast(session);
     _syncRemoteCursorLockHint(session);
     final isNarrow = MediaQuery.sizeOf(context).width < 760.0;
@@ -1317,7 +1356,7 @@ class _StreamScreenState extends State<StreamScreen>
         (session.phase == YqSessionPhase.connected ||
             session.phase == YqSessionPhase.reconnecting)) {
       return Scaffold(
-        backgroundColor: const Color(0xFF111214),
+        backgroundColor: YqTheme.uuDeepSurface,
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -1338,7 +1377,7 @@ class _StreamScreenState extends State<StreamScreen>
               _buildReconnectingOverlay(session),
             if (session.clipboardSync.isVisible)
               _buildClipboardSyncCapsule(session),
-            if (_toastMessage != null) _buildToastBanner(),
+            ..._sessionNotices(session),
           ],
         ),
       );
@@ -1348,7 +1387,7 @@ class _StreamScreenState extends State<StreamScreen>
         (session.phase == YqSessionPhase.connected ||
             session.phase == YqSessionPhase.reconnecting)) {
       return Scaffold(
-        backgroundColor: const Color(0xFF111214),
+        backgroundColor: YqTheme.uuDeepSurface,
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -1377,18 +1416,18 @@ class _StreamScreenState extends State<StreamScreen>
               _buildReconnectingOverlay(session),
             if (session.clipboardSync.isVisible)
               _buildClipboardSyncCapsule(session),
-            if (_toastMessage != null) _buildToastBanner(),
+            ..._sessionNotices(session),
           ],
         ),
       );
     }
 
     return Scaffold(
-      backgroundColor: const Color(0xFF111214),
+      backgroundColor: YqTheme.uuDeepSurface,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          _buildVideoStage(context, session),
+          _buildVideoStage(session),
           if (_imeComposingText.isNotEmpty &&
               !session.readOnly &&
               session.phase == YqSessionPhase.connected)
@@ -1458,8 +1497,6 @@ class _StreamScreenState extends State<StreamScreen>
             ),
           if (session.phase == YqSessionPhase.reconnecting)
             _buildReconnectingOverlay(session),
-          if (session.phase == YqSessionPhase.error)
-            _buildErrorOverlay(session),
           if (session.clipboardSync.isVisible)
             _buildClipboardSyncCapsule(session),
           if (isNarrow &&
@@ -1502,7 +1539,7 @@ class _StreamScreenState extends State<StreamScreen>
               onZoomIn: () => _stepViewportScale(1),
               onPanStep: _panViewport,
             ),
-          if (_toastMessage != null) _buildToastBanner(),
+          ..._sessionNotices(session),
           if (session.phase == YqSessionPhase.connected ||
               session.phase == YqSessionPhase.reconnecting)
             IgnorePointer(
@@ -1511,6 +1548,8 @@ class _StreamScreenState extends State<StreamScreen>
               child: YqStreamHud(
                 key: const Key('stream_hud'),
                 session: session,
+                onExpansionChanged: (value) =>
+                    setState(() => _hudExpanded = value),
                 isFullscreen: _isFullscreen,
                 isBorderless: _isBorderless,
                 viewportScale: _viewportScale,
@@ -1633,7 +1672,7 @@ class _StreamScreenState extends State<StreamScreen>
               (session.phase == YqSessionPhase.connected ||
                   session.phase == YqSessionPhase.reconnecting))
             ColoredBox(
-              color: const Color(0x88111214),
+              color: const Color(0x8815191F),
               child: YqMacroRecorderDialog(
                 session: session,
                 macros: widget.bridge.state.shortcutMacros,
@@ -1767,10 +1806,7 @@ class _StreamScreenState extends State<StreamScreen>
       layoutBuilder: (currentChild, previousChildren) {
         return Stack(
           fit: StackFit.expand,
-          children: [
-            ...previousChildren,
-            ?currentChild,
-          ],
+          children: [...previousChildren, ?currentChild],
         );
       },
       transitionBuilder: (child, animation) {
@@ -1799,17 +1835,36 @@ class _StreamScreenState extends State<StreamScreen>
     );
   }
 
+  List<Widget> _sessionNotices(YqSessionState session) => [
+    if (session.phase == YqSessionPhase.connected)
+      _RouteNotice(
+        key: ObjectKey(widget.bridge),
+        route: session.activeRoute,
+        firstFrame: session.headlessFiles || session.headlessTerminal
+            ? null
+            : widget.bridge.state.connectionTrace?.firstFrameSubmitted,
+        aboveToast: _toastMessage != null && !_toastReadOnly,
+        shownInHud: _hudExpanded,
+      ),
+    if (_toastMessage != null) _buildToastBanner(),
+  ];
+
   Widget _buildToastBanner() {
     final bottomInset = MediaQuery.sizeOf(context).width < 600.0 ? 64.0 : 24.0;
     return Align(
-      alignment: Alignment.bottomCenter,
+      alignment: _toastReadOnly ? Alignment.topCenter : Alignment.bottomCenter,
       child: Padding(
-        padding: EdgeInsets.only(bottom: bottomInset, left: 16, right: 16),
+        padding: EdgeInsets.only(
+          top: _toastReadOnly ? MediaQuery.paddingOf(context).top + 16 : 0,
+          bottom: _toastReadOnly ? 0 : bottomInset,
+          left: 16,
+          right: 16,
+        ),
         child: Material(
           key: const Key('stream_toast_banner'),
           color: _toastIsWarning
-              ? const Color(0xF02B1F0C)
-              : const Color(0xF017181B),
+              ? const Color(0xF039332A)
+              : const Color(0xF01B2027),
           borderRadius: BorderRadius.circular(12),
           elevation: 12,
           child: Container(
@@ -1818,8 +1873,8 @@ class _StreamScreenState extends State<StreamScreen>
               borderRadius: BorderRadius.circular(12),
               border: Border.all(
                 color: _toastIsWarning
-                    ? const Color(0xFFF59E0B)
-                    : const Color(0xFFEA580C),
+                    ? const Color(0xFFD1AB73)
+                    : YqTheme.primary,
                 width: 1.2,
               ),
             ),
@@ -1832,8 +1887,8 @@ class _StreamScreenState extends State<StreamScreen>
                       : Icons.check_circle_outline_rounded,
                   size: 17,
                   color: _toastIsWarning
-                      ? const Color(0xFFFBBF24)
-                      : const Color(0xFFF97316),
+                      ? YqPalette.dark.warnFg
+                      : YqTheme.primaryHover,
                 ),
                 const SizedBox(width: 8),
                 Flexible(
@@ -1851,7 +1906,7 @@ class _StreamScreenState extends State<StreamScreen>
                   TextButton(
                     key: const Key('stream_toast_open_files_btn'),
                     style: TextButton.styleFrom(
-                      foregroundColor: const Color(0xFFFDBA74),
+                      foregroundColor: YqPalette.dark.navActiveFg,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
                         vertical: 4,
@@ -1875,7 +1930,7 @@ class _StreamScreenState extends State<StreamScreen>
                     child: Icon(
                       Icons.close_rounded,
                       size: 15,
-                      color: Color(0xFFA1A1AA),
+                      color: Color(0xFFB1BDCC),
                     ),
                   ),
                 ),
@@ -1896,30 +1951,30 @@ class _StreamScreenState extends State<StreamScreen>
     final isSyncing = sync.isSyncing;
 
     final surfaceColor = isError
-        ? const Color(0xCC291015)
+        ? const Color(0xCC402B30)
         : isConfirm
-        ? const Color(0xCC1C170C)
+        ? const Color(0xCC39332A)
         : isVirtualReady
-        ? const Color(0xCC0A2118)
-        : const Color(0xDC17181B);
+        ? const Color(0xCC203732)
+        : const Color(0xDC1B2027);
     final borderColor = isError
-        ? const Color(0xFFEF4444)
+        ? const Color(0xFFA65F63)
         : isConfirm
-        ? const Color(0xFFF59E0B)
+        ? const Color(0xFFD1AB73)
         : isVirtualReady
-        ? const Color(0xFF10B981)
+        ? YqTheme.emerald
         : isReady
-        ? const Color(0xFF10B981)
-        : const Color(0xFFEA580C);
+        ? YqTheme.emerald
+        : YqTheme.primary;
     final accentColor = isError
-        ? const Color(0xFFF87171)
+        ? YqPalette.dark.errorFg
         : isConfirm
-        ? const Color(0xFFFBBF24)
+        ? YqPalette.dark.warnFg
         : isVirtualReady
-        ? const Color(0xFF34D399)
+        ? YqTheme.emeraldBright
         : isReady
-        ? const Color(0xFF34D399)
-        : const Color(0xFFF97316);
+        ? YqTheme.emeraldBright
+        : YqTheme.primaryHover;
 
     final headline = _clipboardSyncHeadline(sync);
     final subline = _clipboardSyncSubline(sync);
@@ -1968,8 +2023,8 @@ class _StreamScreenState extends State<StreamScreen>
                             Icons.close_rounded,
                             size: 16,
                             color: isError
-                                ? const Color(0xFFFCA5A5)
-                                : const Color(0xFFA1A1AA),
+                                ? YqPalette.dark.errorFg
+                                : YqPalette.dark.textSecondary,
                           ),
                         ),
                       )
@@ -1979,8 +2034,8 @@ class _StreamScreenState extends State<StreamScreen>
                     ? FilledButton.tonal(
                         key: const Key('clipboard_sync_confirm_btn'),
                         style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0x33F59E0B),
-                          foregroundColor: const Color(0xFFFDE68A),
+                          backgroundColor: const Color(0x33D1AB73),
+                          foregroundColor: YqPalette.dark.warnFg,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 11,
                             vertical: 6,
@@ -1990,7 +2045,7 @@ class _StreamScreenState extends State<StreamScreen>
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(999),
                             side: const BorderSide(
-                              color: Color(0x88F59E0B),
+                              color: Color(0x88D1AB73),
                               width: 1,
                             ),
                           ),
@@ -2010,8 +2065,8 @@ class _StreamScreenState extends State<StreamScreen>
                     ? TextButton(
                         key: const Key('clipboard_sync_cancel_btn'),
                         style: TextButton.styleFrom(
-                          foregroundColor: const Color(0xFFD4D4D8),
-                          backgroundColor: const Color(0x26A1A1AA),
+                          foregroundColor: const Color(0xFFCDD6E2),
+                          backgroundColor: const Color(0x26B1BDCC),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
@@ -2037,8 +2092,8 @@ class _StreamScreenState extends State<StreamScreen>
                     ? FilledButton.tonalIcon(
                         key: const Key('clipboard_sync_resumable_pull_btn'),
                         style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFF2B190E),
-                          foregroundColor: const Color(0xFFFDBA74),
+                          backgroundColor: YqPalette.dark.navActiveBg,
+                          foregroundColor: YqPalette.dark.navActiveFg,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
@@ -2048,13 +2103,12 @@ class _StreamScreenState extends State<StreamScreen>
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(999),
                             side: const BorderSide(
-                              color: Color(0x99EA580C),
+                              color: Color(0x99476997),
                               width: 1,
                             ),
                           ),
                         ),
-                        onPressed: () =>
-                            widget.bridge.clipboardPullResumable(),
+                        onPressed: () => widget.bridge.clipboardPullResumable(),
                         icon: const Icon(Icons.downloading_rounded, size: 14),
                         label: const Text(
                           '断点续传拉取',
@@ -2070,8 +2124,8 @@ class _StreamScreenState extends State<StreamScreen>
                     ? TextButton.icon(
                         key: const Key('clipboard_sync_open_loc_btn'),
                         style: TextButton.styleFrom(
-                          foregroundColor: const Color(0xFF6EE7B7),
-                          backgroundColor: const Color(0x2210B981),
+                          foregroundColor: YqTheme.emeraldBright,
+                          backgroundColor: const Color(0x2265A795),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
@@ -2081,14 +2135,13 @@ class _StreamScreenState extends State<StreamScreen>
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(999),
                             side: const BorderSide(
-                              color: Color(0x6610B981),
+                              color: Color(0x6665A795),
                               width: 1,
                             ),
                           ),
                         ),
-                        onPressed: () => widget.bridge.fileOpenLocation(
-                          sync.primaryPath,
-                        ),
+                        onPressed: () =>
+                            widget.bridge.fileOpenLocation(sync.primaryPath),
                         icon: const Icon(Icons.folder_open_rounded, size: 14),
                         label: const Text(
                           '打开位置',
@@ -2109,9 +2162,7 @@ class _StreamScreenState extends State<StreamScreen>
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: isError
-                            ? const Color(0xFFFECACA)
-                            : Colors.white,
+                        color: isError ? const Color(0xFFEDB9B9) : Colors.white,
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
                         height: 1.3,
@@ -2124,7 +2175,7 @@ class _StreamScreenState extends State<StreamScreen>
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: YqTheme.monoStyle(
-                          color: const Color(0xFFA1A1AA),
+                          color: YqPalette.dark.textSecondary,
                           fontSize: 10.8,
                           fontWeight: FontWeight.w500,
                         ),
@@ -2225,7 +2276,7 @@ class _StreamScreenState extends State<StreamScreen>
                                     ),
                                     value: sync.progress.clamp(0.0, 1.0),
                                     minHeight: 3.5,
-                                    backgroundColor: const Color(0xFF23252B),
+                                    backgroundColor: YqPalette.dark.cardHoverBg,
                                     valueColor: AlwaysStoppedAnimation<Color>(
                                       accentColor,
                                     ),
@@ -2264,13 +2315,11 @@ class _StreamScreenState extends State<StreamScreen>
             CircularProgressIndicator(
               value: ringValue,
               strokeWidth: 2.2,
-              backgroundColor: const Color(0x33EA580C),
+              backgroundColor: const Color(0x33476997),
               valueColor: AlwaysStoppedAnimation<Color>(accentColor),
             ),
             Icon(
-              sync.kind == 'image'
-                  ? Icons.image_outlined
-                  : Icons.sync_rounded,
+              sync.kind == 'image' ? Icons.image_outlined : Icons.sync_rounded,
               size: 12.5,
               color: accentColor,
             ),
@@ -2312,13 +2361,9 @@ class _StreamScreenState extends State<StreamScreen>
           ? ' · ${_formatClipboardBytes(sync.totalBytes)}'
           : '';
       if (sync.direction == 'local_to_remote') {
-        return count > 0
-            ? '本机文件已挂入远端剪贴板（$count 项$sizeSuffix）'
-            : '本机文件已挂入远端剪贴板';
+        return count > 0 ? '本机文件已挂入远端剪贴板（$count 项$sizeSuffix）' : '本机文件已挂入远端剪贴板';
       }
-      return count > 0
-          ? '远端文件已挂入剪贴板（$count 项$sizeSuffix）'
-          : '远端文件已挂入剪贴板';
+      return count > 0 ? '远端文件已挂入剪贴板（$count 项$sizeSuffix）' : '远端文件已挂入剪贴板';
     }
     if (sync.isSyncing) {
       if (raw.isNotEmpty) return raw;
@@ -2418,9 +2463,30 @@ class _StreamScreenState extends State<StreamScreen>
 
   static String _formatClipboardBytes(int bytes) => formatYqBytes(bytes);
 
-  Widget _buildVideoStage(BuildContext context, YqSessionState session) {
-    return LayoutBuilder(
+  Widget _buildVideoStage(YqSessionState session) {
+    // Texture receives frames natively. Statistics and transfer progress need
+    // not reconstruct the focus, pointer and texture subtree on each tick.
+    final inputs = (
+      widget.bridge,
+      widget.bridge.nativeRawMouseActive,
+      _textureId,
+      _viewportScale,
+      _viewportPan,
+      session.width,
+      session.height,
+      session.peerLabel,
+      session.phase,
+      session.touchMode,
+      session.readOnly,
+      session.relativeMouse,
+      session.cursorShape,
+    );
+    if (_stageInputs == inputs) return _videoStage!;
+    _stageInputs = inputs;
+    return _videoStage = LayoutBuilder(
       builder: (context, constraints) {
+        // Keep responding to window resizes without retaining an old snapshot.
+        final session = widget.bridge.state.session;
         final canvasSize = Size(constraints.maxWidth, constraints.maxHeight);
         final baseRect = _computeVideoRect(canvasSize, session);
         final videoRect = computeZoomedVideoRect(
@@ -2496,9 +2562,9 @@ class _StreamScreenState extends State<StreamScreen>
         gradient: const LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [Color(0xFF111214), Color(0xFF17181B)],
+          colors: [YqTheme.uuDeepSurface, YqTheme.uuPanelSurface],
         ),
-        border: Border.all(color: const Color(0xFF2A2C32)),
+        border: Border.all(color: YqPalette.dark.border),
       ),
       child: Center(
         child: Column(
@@ -2507,7 +2573,7 @@ class _StreamScreenState extends State<StreamScreen>
             const Icon(
               Icons.desktop_windows_rounded,
               size: 46,
-              color: Color(0xFFF97316),
+              color: YqTheme.primaryHover,
             ),
             const SizedBox(height: 12),
             Text(
@@ -2525,7 +2591,7 @@ class _StreamScreenState extends State<StreamScreen>
               _textureId == null
                   ? '等待 DXGI 硬件纹理就绪（当前为离线/软件占位画布）'
                   : '已挂载零拷贝 DXGI 纹理 #$_textureId，等待首帧渲染...',
-              style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
+              style: const TextStyle(color: Color(0xFFB1BDCC), fontSize: 12.5),
             ),
           ],
         ),
@@ -2549,9 +2615,9 @@ class _StreamScreenState extends State<StreamScreen>
           constraints: const BoxConstraints(maxWidth: 260),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            color: const Color(0xEE17181B),
+            color: const Color(0xEE1B2027),
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: const Color(0xFFEA580C), width: 1.2),
+            border: Border.all(color: YqTheme.primary, width: 1.2),
             boxShadow: const [
               BoxShadow(
                 color: Color(0x66000000),
@@ -2566,13 +2632,13 @@ class _StreamScreenState extends State<StreamScreen>
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                 decoration: BoxDecoration(
-                  color: const Color(0x33EA580C),
+                  color: const Color(0x33476997),
                   borderRadius: BorderRadius.circular(4),
                 ),
                 child: const Text(
                   '拼',
                   style: TextStyle(
-                    color: Color(0xFFF97316),
+                    color: YqTheme.primaryHover,
                     fontSize: 10.5,
                     fontWeight: FontWeight.w800,
                   ),
@@ -2585,11 +2651,11 @@ class _StreamScreenState extends State<StreamScreen>
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    color: Color(0xFFF4F4F5),
+                    color: Color(0xFFE9EEF5),
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
                     decoration: TextDecoration.underline,
-                    decorationColor: Color(0xFFEA580C),
+                    decorationColor: YqTheme.primary,
                   ),
                 ),
               ),
@@ -2610,9 +2676,9 @@ class _StreamScreenState extends State<StreamScreen>
           key: const Key('reconnecting_banner'),
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
           decoration: BoxDecoration(
-            color: const Color(0xEC1B1C20),
+            color: const Color(0xEC212730),
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFFF59E0B), width: 1.2),
+            border: Border.all(color: const Color(0xFFD1AB73), width: 1.2),
             boxShadow: const [
               BoxShadow(color: Color(0x66000000), blurRadius: 16),
             ],
@@ -2625,7 +2691,7 @@ class _StreamScreenState extends State<StreamScreen>
                 height: 16,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: Color(0xFFF59E0B),
+                  color: Color(0xFFD1AB73),
                 ),
               ),
               const SizedBox(width: 10),
@@ -2664,148 +2730,154 @@ class _StreamScreenState extends State<StreamScreen>
       ),
     );
   }
+}
 
-  void _submitErrorRetryCode() {
-    final code = _errorRetryCodeController.text.trim();
-    if (code.isEmpty) {
-      _errorRetryFocusNode.requestFocus();
-      return;
-    }
-    _errorRetryCodeController.clear();
-    widget.bridge.retryLastConnectWithCode(code);
+/// Lives for one connected interval, including transitions between the
+/// desktop, terminal and file views. Reconnecting starts a new interval.
+class _RouteNotice extends StatefulWidget {
+  const _RouteNotice({
+    super.key,
+    required this.route,
+    required this.firstFrame,
+    required this.aboveToast,
+    required this.shownInHud,
+  });
+
+  final YqSessionRoute route;
+  final bool? firstFrame;
+  final bool aboveToast;
+  final bool shownInHud;
+
+  @override
+  State<_RouteNotice> createState() => _RouteNoticeState();
+}
+
+class _RouteNoticeState extends State<_RouteNotice> {
+  YqSessionRoute? _announced;
+  String? _message;
+  Timer? _settle;
+  Timer? _hide;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncRoute();
   }
 
-  Widget _buildErrorOverlay(YqSessionState session) {
-    final errText = session.error.isNotEmpty ? session.error : '连接超时或被远端拒绝';
-    final needsAuthCode =
-        (errText.contains('验证码') || errText.contains('密码')) &&
-        widget.bridge.lastConnectTarget.trim().isNotEmpty;
+  @override
+  void didUpdateWidget(_RouteNotice oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.shownInHud) _message = null;
+    if (oldWidget.route != widget.route) _syncRoute();
+  }
 
-    return Container(
-      color: const Color(0xDF111214),
-      padding: const EdgeInsets.all(16),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: const Color(0xFF1B1416),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: const Color(0xFFDC2626), width: 1.4),
+  void _syncRoute() {
+    _settle?.cancel();
+    if (widget.route == YqSessionRoute.unknown || widget.route == _announced) {
+      return;
+    }
+    if (_announced == null) {
+      _announce();
+    } else {
+      // A path can oscillate briefly while QUIC changes interfaces.
+      _settle = Timer(
+        const Duration(milliseconds: 400),
+        () => setState(_announce),
+      );
+    }
+  }
+
+  void _announce() {
+    final label = widget.route.connectionLabel;
+    _message = _announced == null ? '已连接 · $label' : '已切换至 $label';
+    _announced = widget.route;
+    _hide?.cancel();
+    if (widget.shownInHud) {
+      _message = null;
+      return;
+    }
+    _hide = Timer(
+      const Duration(seconds: 3),
+      () => setState(() => _message = null),
+    );
+  }
+
+  @override
+  void dispose() {
+    _settle?.cancel();
+    _hide?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_message == null || widget.route != _announced) {
+      return const SizedBox.shrink();
+    }
+    final narrow = MediaQuery.sizeOf(context).width < 760;
+    return IgnorePointer(
+      key: const Key('session_route_notice'),
+      child: SafeArea(
+        top: false,
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              12,
+              0,
+              12,
+              (narrow ? 68.0 : 24.0) + (widget.aboveToast ? 64 : 0),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.error_outline_rounded,
-                  size: 40,
-                  color: Color(0xFFF87171),
+            child: Material(
+              color: const Color(0xF01B2027),
+              elevation: 6,
+              shape: const StadiumBorder(
+                side: BorderSide(color: Colors.white24),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
                 ),
-                const SizedBox(height: 12),
-                const Text(
-                  '远程连接已中断',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  errText,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: Color(0xFFFCA5A5),
-                    fontSize: 13.5,
-                    height: 1.45,
-                  ),
-                ),
-                if (needsAuthCode) ...[
-                  const SizedBox(height: 16),
-                  TextField(
-                    key: const Key('stream_error_retry_code_input'),
-                    controller: _errorRetryCodeController,
-                    focusNode: _errorRetryFocusNode,
-                    autofocus: true,
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _submitErrorRetryCode(),
-                    style: const TextStyle(
-                      color: Color(0xFFF4F4F5),
-                      fontSize: 13.5,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.check_circle_rounded,
+                      size: 16,
+                      color: widget.route.badgeColor,
                     ),
-                    decoration: InputDecoration(
-                      hintText: '输入对方临时验证码或固定访问密码',
-                      hintStyle: const TextStyle(
-                        color: Color(0xFF9A9BA3),
-                        fontSize: 13,
-                      ),
-                      prefixIcon: const Icon(
-                        Icons.key_rounded,
-                        size: 18,
-                        color: Color(0xFFEA580C),
-                      ),
-                      filled: true,
-                      fillColor: const Color(0xFF111214),
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 12,
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: Color(0xFF282A30)),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(
-                          color: Color(0xFFEA580C),
-                          width: 1.4,
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              _message!,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (widget.firstFrame != null)
+                              Text(
+                                widget.firstFrame! ? '首帧已提交' : '等待首帧确认',
+                                key: const Key('session_frame_status'),
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 8,
-                    alignment: WrapAlignment.center,
-                    children: [
-                      OutlinedButton.icon(
-                        key: const Key('stream_error_back_home_btn'),
-                        onPressed: () {
-                          _errorRetryCodeController.clear();
-                          widget.bridge.disconnectSession();
-                        },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFFF4F4F5),
-                          side: const BorderSide(color: Color(0xFF343740)),
-                        ),
-                        icon: const Icon(Icons.arrow_back_rounded, size: 17),
-                        label: const Text('返回主界面'),
-                      ),
-                      FilledButton.icon(
-                        key: const Key('stream_error_retry_connect_btn'),
-                        onPressed: _submitErrorRetryCode,
-                        style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0xFFEA580C),
-                          foregroundColor: Colors.white,
-                        ),
-                        icon: const Icon(Icons.bolt_rounded, size: 17),
-                        label: const Text('验证并重连'),
-                      ),
-                    ],
-                  ),
-                ] else ...[
-                  const SizedBox(height: 18),
-                  FilledButton.icon(
-                    key: const Key('stream_error_back_home_btn'),
-                    onPressed: widget.bridge.disconnectSession,
-                    icon: const Icon(Icons.arrow_back_rounded, size: 17),
-                    label: const Text('返回主界面'),
-                  ),
-                ],
-              ],
+                  ],
+                ),
+              ),
             ),
           ),
         ),

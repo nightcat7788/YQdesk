@@ -16,6 +16,10 @@ mod clipboard_host;
 mod clipboard_resumable;
 #[cfg(windows)]
 mod clipboard_stream_host;
+mod connection_trace;
+pub use connection_trace::FailureReason;
+pub use doctor_host::run_headless_doctor;
+pub use state::friendly_connect_error;
 mod controlled_host;
 mod controller_host;
 #[cfg(windows)]
@@ -29,10 +33,17 @@ mod gamepad_host;
 mod gnb_dial;
 pub mod gnb_host;
 mod input_sink;
+mod intranet;
+mod mac_desktop;
+#[cfg(target_os = "macos")]
+mod mac_host;
+pub use gnb_dial::checked_reply as checked_directory_target;
+pub use intranet::{HeadlessTarget, connect_headless_diagnosed, connect_headless_intranet};
 mod p2p_upgrade;
 mod port_forward_host;
 mod presence_host;
 mod preset_host;
+#[cfg(test)]
 mod relay_resolver;
 mod runtime;
 pub mod service_host;
@@ -70,7 +81,7 @@ pub use service_ipc::{
 pub use state::{GnbPeerSnapshot, GnbSnapshot};
 pub use video_surface::{YqDxgiSurface, YqFrameReadyCallback};
 
-use crate::state::DispatchResponse;
+use crate::state::{DispatchResponse, UiFormat};
 use crate::video_surface::VideoSurfaceBridge;
 
 /// Converts a Rust string to a heap-allocated C string. Interior NUL bytes
@@ -211,6 +222,70 @@ pub unsafe extern "C" fn yq_ffi_get_state_json_since(
         Ok(ptr) => ptr,
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+/// Optional polling ABI. Returns either a complete snapshot, a {"hud": ...}
+/// patch relative to a previously returned revision, or null for no change.
+/// Start at revision zero and reset to zero if a patch cannot be applied.
+/// Free non-null results with yq_ffi_free_string.
+///
+/// # Safety
+/// A non-null out_revision must point to a writable u64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_get_ui_json_since(
+    last_revision: u64,
+    out_revision: *mut u64,
+) -> *mut c_char {
+    // SAFETY: the pointer contract is identical to poll_ui_json.
+    unsafe { poll_ui_json(last_revision, out_revision, UiFormat::Hud) }
+}
+
+/// Like [`yq_ffi_get_ui_json_since`], also accepts transfer row replacements
+/// alongside HUD patches. An empty array clears all transfer rows.
+///
+/// # Safety
+/// A non-null out_revision must point to a writable u64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_get_ui_json_since_v2(
+    last_revision: u64,
+    out_revision: *mut u64,
+) -> *mut c_char {
+    // SAFETY: the pointer contract is identical to poll_ui_json.
+    unsafe { poll_ui_json(last_revision, out_revision, UiFormat::Transfers) }
+}
+
+/// Like [`yq_ffi_get_ui_json_since_v2`], also permits a terminal delta.
+/// Match termId and baseSeq before dropping dropUtf16 code units, appending
+/// the suffix and advancing outputSeq. Request revision zero on any mismatch.
+///
+/// # Safety
+/// A non-null out_revision must point to a writable u64.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_get_ui_json_since_v3(
+    last_revision: u64,
+    out_revision: *mut u64,
+) -> *mut c_char {
+    // SAFETY: the pointer contract is identical to poll_ui_json.
+    unsafe { poll_ui_json(last_revision, out_revision, UiFormat::Terminal) }
+}
+
+unsafe fn poll_ui_json(
+    last_revision: u64,
+    out_revision: *mut u64,
+    format: UiFormat,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (rev, json) = runtime::get_ui_json_since(last_revision, format);
+        let ptr = json.map_or(std::ptr::null_mut(), into_c_string);
+        if !out_revision.is_null() {
+            // SAFETY: out_revision satisfies this function's pointer contract.
+            unsafe {
+                *out_revision = rev;
+            }
+        }
+        ptr
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Executes a JSON command and returns a JSON response string. Caller must

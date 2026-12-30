@@ -135,8 +135,8 @@ try {
         Invoke-YqPairExchange $Endpoint 8000
     }
     $a = Invoke-YqPairExchange $left 8000
-    $b = Receive-Job -Job $job -Wait -AutoRemoveJob
-    $job = $null
+    # Keep one cleanup owner even when receiving a terminating worker error.
+    $b = Receive-Job -Job $job -Wait
     Assert-YqFixture ($a.pairId -cmatch '^[A-F0-9]{16}$' -and $a.pairId -ceq $b.pairId) 'same ephemeral pair identifier'
     Assert-YqFixture ($a.localRunId -ceq $b.peerRunId -and $a.peerRunId -ceq $b.localRunId -and
         $a.localRunId -cne $a.peerRunId) 'reciprocal run identifiers'

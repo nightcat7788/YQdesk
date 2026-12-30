@@ -138,6 +138,7 @@ pub async fn run_input_with_gamepad(
 
     let mut last_seq: u32 = 0;
     let mut stats = InputStats::default();
+    let mut receipt_sent = false;
     // The datagram branch is switched off once its task is gone, so the
     // select does not spin on a closed channel.
     let mut moves_open = true;
@@ -173,7 +174,28 @@ pub async fn run_input_with_gamepad(
             last_seq = last_seq.max(event.seq);
         }
         match injector.inject(&event.kind) {
-            Ok(()) => stats.injected += 1,
+            Ok(()) => {
+                stats.injected += 1;
+                if !receipt_sent
+                    && !matches!(
+                        event.kind,
+                        InputKind::ReleaseAll | InputKind::GamepadState { .. }
+                    )
+                    && session.permission() == crate::protocol::permission::CONTROL
+                    && session
+                        .peer_features()
+                        .has(crate::protocol::FEATURE_INPUT_RECEIPT)
+                {
+                    receipt_sent = true;
+                    let host = Arc::clone(&session);
+                    // Keep the input loop independent of the control stream's backpressure.
+                    tokio::spawn(async move {
+                        let _ = host
+                            .send_control(crate::protocol::ControlMessage::FirstInputApplied)
+                            .await;
+                    });
+                }
+            }
             Err(e) => {
                 stats.failed += 1;
                 // The first failure and then every hundredth are worth a

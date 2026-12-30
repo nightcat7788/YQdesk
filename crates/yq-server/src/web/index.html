@@ -1090,7 +1090,7 @@
           nameEl.textContent = dev.alias || dev.name || dev.hostname || ('设备 ' + dev.short_id);
           const metaEl = document.createElement('div');
           metaEl.className = 'dev-meta mono-tabular';
-          metaEl.textContent = 'ID: ' + formatShortId(dev.short_id) + (dev.platform ? ' · ' + dev.platform : '');
+          metaEl.textContent = 'ID: ' + formatShortId(dev.short_id) + (dev.platform ? ' · ' + (dev.platform === 'macos-desktop' ? 'macOS' : dev.platform) : '');
           titleWrap.appendChild(nameEl);
           titleWrap.appendChild(metaEl);
 

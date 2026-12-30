@@ -20,14 +20,16 @@ use yq_core::file::{
 };
 use yq_core::protocol::{
     ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD,
-    FEATURE_ULTRA_FILE_TRANSFER, FileEntry, FileListing, TransferId, permission,
+    FEATURE_ULTRA_FILE_TRANSFER, FileListing, TransferId, permission,
 };
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
 
 use crate::clipboard_host::{ControlledClipboardStageCoordinator, ControllerClipboardCoordinator};
-use crate::file_resume::{TransferResumeRegistry, TransferSource, transfer_action_flags};
-use crate::state::{AppState, FileEntrySnapshot, TransferItemSnapshot};
+use crate::file_resume::{
+    ReconnectTransfers, TransferResumeRegistry, TransferSource, transfer_action_flags,
+};
+use crate::state::{AppState, DirectoryEntries, TransferItemSnapshot};
 
 /// Notice message recorded in `transfers` when the user attempts to drop or
 /// send a directory instead of regular files.
@@ -197,19 +199,6 @@ pub fn validate_folder_name(raw: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-fn map_entries(base: &str, entries: &[FileEntry]) -> Vec<FileEntrySnapshot> {
-    entries
-        .iter()
-        .map(|entry| FileEntrySnapshot {
-            name: entry.name.clone(),
-            path: join_peer_path(base, &entry.name),
-            is_dir: entry.is_dir,
-            size: entry.size,
-            modified_ms: entry.modified_ms,
-        })
-        .collect()
-}
-
 fn map_transfer_view(
     view: &TransferView,
     peer_ultra: bool,
@@ -278,6 +267,7 @@ struct FileHostShared {
     pending_remote_push: Option<String>,
     notices: Vec<TransferItemSnapshot>,
     resume_registry: TransferResumeRegistry,
+    paused: Vec<(TransferView, TransferSource)>,
 }
 
 /// Controller-side file-transfer host bound to one active remote session.
@@ -445,7 +435,7 @@ impl ControllerFileHost {
                     match event {
                         FileEvent::Update(_) => {}
                         FileEvent::Listing(listing) => {
-                            apply_remote_listing(&state, &shared, &notice_seq, &listing);
+                            apply_remote_listing(&state, &shared, &notice_seq, listing);
                         }
                         FileEvent::OpResult { error, .. } => {
                             let was_mkdir = pending_mkdir.swap(false, Ordering::AcqRel);
@@ -508,26 +498,36 @@ impl ControllerFileHost {
     /// Collects incomplete, non-user-cancelled transfers prior to a transient
     /// disconnect so `controller_host.rs` can seamlessly resume them after
     /// reconnect (preserving `.part.yq` and `tree_sync` checkpoints).
-    pub fn take_incomplete_sources_for_reconnect(&self) -> Vec<TransferSource> {
+    pub fn take_incomplete_sources_for_reconnect(&self) -> ReconnectTransfers {
         let views = self
             .engine
             .as_deref()
             .map(FileEngine::snapshot)
             .unwrap_or_default();
-        let mut out = lock_shared(&self.shared)
-            .resume_registry
-            .collect_incomplete_for_reconnect(&views);
-        for pending in &self.pending_reconnect_resume {
-            if !out.contains(pending) {
-                out.push(pending.clone());
-            }
-        }
+        let mut shared = lock_shared(&self.shared);
+        let mut out = ReconnectTransfers {
+            paused: shared.paused.clone(),
+            automatic: self.pending_reconnect_resume.clone(),
+        };
+        out.merge(
+            shared
+                .resume_registry
+                .collect_incomplete_for_reconnect(&views),
+        );
         out
     }
 
     /// Schedules transfers collected before a transient disconnect to resume as
     /// soon as the session's `FileEngine` attaches.
-    pub fn queue_reconnect_resume(&mut self, sources: Vec<TransferSource>) {
+    pub fn queue_reconnect_resume(&mut self, plan: ReconnectTransfers) {
+        let ReconnectTransfers {
+            automatic: sources,
+            paused,
+        } = plan;
+        if !paused.is_empty() {
+            lock_shared(&self.shared).paused = paused;
+            reconcile_transfers(&self.state, &self.shared, self.engine.as_deref());
+        }
         if sources.is_empty() {
             return;
         }
@@ -540,6 +540,12 @@ impl ControllerFileHost {
                 }
             }
         }
+    }
+
+    fn take_held(&self, tid: TransferId) -> Option<TransferSource> {
+        let mut shared = lock_shared(&self.shared);
+        let position = shared.paused.iter().position(|(v, _)| v.id == tid)?;
+        Some(shared.paused.remove(position).1)
     }
 
     fn replay_transfer_sources(&self, sources: Vec<TransferSource>) {
@@ -714,6 +720,12 @@ impl ControllerFileHost {
                     reconcile_transfers(&self.state, &self.shared, self.engine.as_deref());
                     return;
                 }
+                if let Some(tid) = decode_transfer_id(&id)
+                    && self.take_held(tid).is_some()
+                {
+                    reconcile_transfers(&self.state, &self.shared, self.engine.as_deref());
+                    return;
+                }
                 if let (Some(engine), Some(tid)) = (self.engine.as_ref(), decode_transfer_id(&id)) {
                     lock_shared(&self.shared)
                         .resume_registry
@@ -733,7 +745,11 @@ impl ControllerFileHost {
             }
             FileHostCmd::Resume { id } => {
                 if let (Some(engine), Some(tid)) = (self.engine.as_ref(), decode_transfer_id(&id)) {
-                    engine.set_paused(Some(tid), false);
+                    if let Some(source) = self.take_held(tid) {
+                        self.replay_transfer_sources(vec![source]);
+                    } else {
+                        engine.set_paused(Some(tid), false);
+                    }
                     reconcile_transfers(&self.state, &self.shared, Some(engine));
                 }
             }
@@ -965,7 +981,7 @@ impl ControllerFileHost {
             if browse_gen.load(Ordering::Acquire) != request_gen {
                 return;
             }
-            let entries = map_entries(&listed.path, &listed.entries);
+            let entries = DirectoryEntries::new(&listed.path, listed.entries);
             let can_back = {
                 let mut guard = lock_shared(&shared);
                 if listed.error.is_empty() {
@@ -1014,9 +1030,9 @@ fn apply_remote_listing(
     state: &Arc<AppState>,
     shared: &Arc<Mutex<FileHostShared>>,
     notice_seq: &Arc<AtomicU64>,
-    listing: &FileListing,
+    listing: FileListing,
 ) {
-    let entries = map_entries(&listing.path, &listing.entries);
+    let entries = DirectoryEntries::new(&listing.path, listing.entries);
     let can_back = {
         let mut guard = lock_shared(shared);
         if let Some(origin) = guard.pending_remote_push.take()
@@ -1031,11 +1047,11 @@ fn apply_remote_listing(
     };
     state.update(|s| {
         if listing.error.is_empty() {
-            s.session.file_transfer.remote_path = listing.path.clone();
+            s.session.file_transfer.remote_path = listing.path;
             s.session.file_transfer.remote_entries = entries;
             s.session.file_transfer.remote_error.clear();
         } else {
-            s.session.file_transfer.remote_error = listing.error.clone();
+            s.session.file_transfer.remote_error = listing.error;
         }
         s.session.file_transfer.remote_loading = false;
         s.session.file_transfer.remote_can_back = can_back;
@@ -1101,15 +1117,19 @@ fn reconcile_transfers(
         let mut guard = lock_shared(shared);
         guard.resume_registry.bind_views(&views);
         let mut rows = guard.notices.clone();
+        rows.extend(
+            guard
+                .paused
+                .iter()
+                .map(|(v, _)| map_transfer_view(v, true, false)),
+        );
         rows.extend(views.iter().map(|v| {
             let has_retry = guard.resume_registry.has_source(&v.id);
             map_transfer_view(v, peer_ultra, has_retry)
         }));
         rows
     };
-    state.update(|s| {
-        s.session.file_transfer.transfers = rows;
-    });
+    state.publish_transfers(rows);
 }
 
 /// Spawns the controlled-side file-engine task: waits boundedly for

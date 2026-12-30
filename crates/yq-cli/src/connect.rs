@@ -1,35 +1,29 @@
-//! Endpoint construction (`Bbr3` + self-hosted relay priority), multi-source
+//! LAN/GNB controller sessions, multi-source
 //! target resolution (alias/hostname, 9-digit ID, LAN IP, `YQ1.*` ticket),
 //! headless `SetVideoPaused { paused: true }` handshake, `devices`, and `doctor`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::str::FromStr;
 use std::time::Duration;
 
-use iroh::{EndpointAddr, RelayUrl};
+use iroh::EndpointAddr;
 use serde::Serialize;
 use yq_core::directory::{DeviceRow, Directory, DirectoryError, HttpDirectory};
 use yq_core::discovery::{
-    self, BEACON_PORT, LanDevice, lan_endpoint_addr, probe_lan, probe_targets, resolve_input,
+    self, BEACON_PORT, LanDevice, lan_endpoint_addr, probe_targets, resolve_input,
 };
-use yq_core::doctor::{DoctorConfig, run_network_doctor};
+use yq_core::net_iface::{is_on_link_lan, local_lan_ipv4};
 use yq_core::pin::PinStore;
 use yq_core::protocol::{
     Capabilities, Codec, ControlMessage, FEATURE_AUDIO, FEATURE_AUDIO_RED, FEATURE_FEC,
-    FEATURE_TRUE_COLOR_444, our_features, permission,
+    FEATURE_TRUE_COLOR_444, our_features,
 };
 use yq_core::ticket::Ticket;
-use yq_core::transport::controller::{
-    ConnectError, ControllerSession, PasswordInput, connect_controller_addr,
-    connect_controller_report,
-};
-use yq_core::transport::endpoint::{
-    CongestionControl, EndpointConfig, NodeEndpoint, RelayOpt, TransportError, build_endpoint,
-};
+use yq_core::transport::controller::{ConnectError, ControllerSession, PasswordInput};
+use yq_core::transport::endpoint::NodeEndpoint;
+use yq_ffi::{FailureReason, HeadlessTarget, connect_headless_diagnosed};
 
 use crate::config::{CliContext, current_platform};
 
-const RELAY_QUERY_TIMEOUT: Duration = Duration::from_millis(2_200);
 const LAN_SCAN_WINDOW: Duration = Duration::from_millis(650);
 
 #[derive(Clone, Debug, Serialize)]
@@ -56,18 +50,6 @@ fn normalize_short_id(raw: &str) -> Option<String> {
     (digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
-fn detect_local_outbound_ips() -> Vec<IpAddr> {
-    let mut ips = Vec::new();
-    if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        && sock.connect(("8.8.8.8", 80)).is_ok()
-        && let Ok(local) = sock.local_addr()
-        && !local.ip().is_unspecified()
-    {
-        ips.push(local.ip());
-    }
-    ips
-}
-
 async fn ensure_registered(ctx: &CliContext, dir: &HttpDirectory) -> Result<(), DirectoryError> {
     dir.register(
         &ctx.node_key.key,
@@ -79,71 +61,20 @@ async fn ensure_registered(ctx: &CliContext, dir: &HttpDirectory) -> Result<(), 
     .map(|_| ())
 }
 
-async fn resolve_preferred_relay(ctx: &CliContext) -> RelayOpt {
-    let Ok(Some(dir)) = ctx.build_directory() else {
-        return RelayOpt::Default;
-    };
-    let fut = async {
-        match dir.relay(&ctx.node_key.key).await {
-            Err(DirectoryError::Status(401)) => {
-                ensure_registered(ctx, &dir).await?;
-                dir.relay(&ctx.node_key.key).await
-            }
-            other => other,
-        }
-    };
-    match tokio::time::timeout(RELAY_QUERY_TIMEOUT, fut).await {
-        Ok(Ok(Some(url))) => {
-            let trimmed = url.trim().to_owned();
-            if !trimmed.is_empty() && RelayUrl::from_str(&trimmed).is_ok() {
-                RelayOpt::CustomWithFallback(trimmed)
-            } else {
-                RelayOpt::Default
-            }
-        }
-        _ => RelayOpt::Default,
+fn checked_lan_ip(ip: IpAddr) -> Result<IpAddr, String> {
+    let ip = ip.to_canonical();
+    if !is_on_link_lan(ip) {
+        return Err(format!(
+            "仅允许探测同一物理局域网内的设备地址：{ip}。GNB 设备请使用设备 ID"
+        ));
     }
-}
-
-/// Builds a controller `NodeEndpoint` using `CongestionControl::Bbr3` and
-/// self-hosted relay priority (`CustomWithFallback` -> `Default` -> `Disabled`).
-pub async fn build_cli_endpoint(ctx: &CliContext) -> Result<NodeEndpoint, String> {
-    let mut relay = resolve_preferred_relay(ctx).await;
-    loop {
-        let cfg = EndpointConfig {
-            relay: relay.clone(),
-            bind: None,
-            accept: false,
-            secret_key: Some(ctx.node_key.key.clone()),
-            cc: CongestionControl::Bbr3,
-        };
-        match build_endpoint(&cfg).await {
-            Ok(ep) => return Ok(ep),
-            Err(err) => {
-                let next = match (&relay, &err) {
-                    (
-                        RelayOpt::CustomWithFallback(_) | RelayOpt::Custom(_),
-                        TransportError::Offline,
-                    ) => Some(RelayOpt::Disabled),
-                    (RelayOpt::CustomWithFallback(_) | RelayOpt::Custom(_), _) => {
-                        Some(RelayOpt::Default)
-                    }
-                    (RelayOpt::Default, _) => Some(RelayOpt::Disabled),
-                    (RelayOpt::Disabled, _) => None,
-                };
-                match next {
-                    Some(n) => relay = n,
-                    None => return Err(format!("初始化本地 QUIC 端点失败：{err}")),
-                }
-            }
-        }
-    }
+    Ok(ip)
 }
 
 async fn scan_lan(ctx: &CliContext, extra_ip: Option<IpAddr>) -> Vec<LanDevice> {
     let local_id = ctx.node_key.key.public();
-    let local_ips = detect_local_outbound_ips();
-    let mut targets = discovery::build_probe_targets(&local_ips, BEACON_PORT);
+    let local_ip = local_lan_ipv4().map(IpAddr::V4);
+    let mut targets = discovery::build_probe_targets(local_ip.as_slice(), BEACON_PORT);
     if let Some(ip) = extra_ip {
         let unicast = SocketAddr::new(ip, BEACON_PORT);
         if !targets.contains(&unicast) {
@@ -157,7 +88,6 @@ async fn scan_lan(ctx: &CliContext, extra_ip: Option<IpAddr>) -> Vec<LanDevice> 
         Some(&local_id),
     )
     .await
-    .or_else(|_| std::result::Result::<Vec<LanDevice>, ()>::Ok(Vec::new()))
     .unwrap_or_default()
 }
 
@@ -190,15 +120,7 @@ pub async fn collect_devices(ctx: &CliContext, include_lan: bool) -> Vec<CliDevi
     let local_pk = ctx.node_key.key.public().to_string();
     let ((dir_rows, from_account), lan_list) = tokio::join!(fetch_directory_rows(ctx), async {
         if include_lan {
-            let ips = detect_local_outbound_ips();
-            probe_lan(
-                &ips,
-                BEACON_PORT,
-                LAN_SCAN_WINDOW,
-                Some(&ctx.node_key.key.public()),
-            )
-            .await
-            .unwrap_or_default()
+            scan_lan(ctx, None).await
         } else {
             Vec::new()
         }
@@ -321,37 +243,41 @@ enum ResolvedDial {
 }
 
 async fn lookup_short_id(ctx: &CliContext, short_id: &str) -> Result<EndpointAddr, String> {
-    let Some(dir) = ctx.build_directory()? else {
-        return Err("尚未配置目录服务器地址，无法解析 9 位设备 ID".to_owned());
+    let unavailable = || {
+        format!(
+            "[{}] 目录服务不可用，请检查目录地址和网络",
+            FailureReason::DirectoryUnavailable.code()
+        )
     };
-    let reply = match dir.lookup(&ctx.node_key.key, short_id).await {
-        Ok(r) => r,
-        Err(DirectoryError::Status(401)) => {
-            ensure_registered(ctx, &dir)
-                .await
-                .map_err(|e| format!("向目录服务器注册失败：{e}"))?;
-            dir.lookup(&ctx.node_key.key, short_id)
-                .await
-                .map_err(|e| format!("查询设备 {short_id} 失败：{e}"))?
-        }
-        Err(DirectoryError::Status(404)) => {
-            return Err(format!(
-                "未找到 9 位设备 ID：{short_id}（设备不存在或尚未上线）"
-            ));
-        }
-        Err(e) => return Err(format!("查询设备 {short_id} 失败：{e}")),
+    let offline = || {
+        format!(
+            "[{}] 设备当前离线或尚未上报可用地址",
+            FailureReason::PeerOffline.code()
+        )
     };
-    let expected_pk = iroh::PublicKey::from_str(reply.public_key.trim())
-        .map_err(|e| format!("目录服务器返回无效设备公钥：{e}"))?;
-    let addr = reply
-        .endpoint_addr
-        .ok_or_else(|| format!("设备 {short_id} 当前离线或尚未上报可用连接地址"))?;
-    if addr.id != expected_pk {
-        return Err(format!(
-            "安全校验失败：设备 {short_id} 发布的节点公钥与注册身份不一致"
-        ));
+    let dir = ctx
+        .build_directory()
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    let mut result = dir.lookup(&ctx.node_key.key, short_id).await;
+    if matches!(result, Err(DirectoryError::Status(401))) {
+        ensure_registered(ctx, &dir)
+            .await
+            .map_err(|_| unavailable())?;
+        result = dir.lookup(&ctx.node_key.key, short_id).await;
     }
-    Ok(addr)
+    let reply = result.map_err(|e| match e {
+        DirectoryError::Status(404) => offline(),
+        _ => unavailable(),
+    })?;
+    yq_ffi::checked_directory_target(short_id, reply)
+        .map_err(|_| {
+            format!(
+                "[{}] 设备 ID 与目录中的身份不一致，已停止连接",
+                FailureReason::IdentityChanged.code()
+            )
+        })?
+        .ok_or_else(offline)
 }
 
 async fn resolve_target(ctx: &CliContext, raw_target: &str) -> Result<ResolvedDial, String> {
@@ -391,7 +317,7 @@ async fn resolve_target(ctx: &CliContext, raw_target: &str) -> Result<ResolvedDi
         .ok()
         .or_else(|| trimmed.parse::<SocketAddr>().ok().map(|s| s.ip()));
     if parsed_ip.is_some() || discovery::is_ipv6_literal(trimmed) {
-        let found = scan_lan(ctx, parsed_ip).await;
+        let found = scan_lan(ctx, parsed_ip.map(checked_lan_ip).transpose()?).await;
         if let Some(dev) = resolve_input(trimmed, &found) {
             let addr = lan_endpoint_addr(&dev).map_err(|e| e.to_string())?;
             return Ok(ResolvedDial::Addr {
@@ -523,29 +449,18 @@ fn match_device_name<'a>(
     }
 }
 
-fn format_connect_err(err: ConnectError) -> String {
-    match err {
-        ConnectError::PasswordRequired => {
-            "对端需要验证码或固定访问密码，请附加 --code <验证码> 或 --password <密码>".to_owned()
-        }
-        ConnectError::Busy => "对端当前正忙或未开启允许远程协助".to_owned(),
-        ConnectError::Expired => "连接票据已过期".to_owned(),
-        ConnectError::AuthorizeTimeout => "等待对端用户点击确认超时".to_owned(),
-        ConnectError::Timeout => "连接握手超时，请确认目标设备在线".to_owned(),
-        other => format!("建立远控会话失败：{other}"),
-    }
+fn format_connect_err((reason, err): (FailureReason, ConnectError)) -> String {
+    let message = yq_ffi::friendly_connect_error(&err);
+    format!("[{}] {message}", reason.code())
 }
 
-/// Resolves `raw_target`, establishes an encrypted `CONTROL` session over
-/// `Bbr3` + self-hosted relay, and immediately sends
-/// `ControlMessage::SetVideoPaused { paused: true }`.
+/// Establish an encrypted LAN/GNB control session, then immediately pause video.
 pub async fn connect_headless(
     ctx: &CliContext,
     raw_target: &str,
     auth_secret: Option<&str>,
 ) -> Result<(NodeEndpoint, ControllerSession), String> {
     let dial = resolve_target(ctx, raw_target).await?;
-    let node = build_cli_endpoint(ctx).await?;
     let caps = Capabilities {
         codecs: vec![Codec::H264 as u8],
         max_width: 1920,
@@ -553,40 +468,30 @@ pub async fn connect_headless(
     };
     let pins = PinStore::open(&ctx.data_dir).map_err(|e| format!("读取公钥钉扎存储失败：{e}"))?;
 
-    let session_res = match dial {
-        ResolvedDial::Ticket(ticket) => {
-            connect_controller_report(&node, &ticket, caps, permission::CONTROL, None, || {}).await
-        }
-        ResolvedDial::Addr { label, addr } => {
-            let pw = auth_secret
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| PasswordInput::new(s.to_owned()));
-            let headless_features = our_features()
-                & !(FEATURE_FEC | FEATURE_AUDIO | FEATURE_AUDIO_RED | FEATURE_TRUE_COLOR_444);
-            connect_controller_addr(
-                &node,
-                &addr,
-                caps,
-                permission::CONTROL,
-                Some((&pins, label.as_str())),
-                pw.as_ref(),
-                || {
-                    eprintln!("等待远端设备人工确认授权…");
-                },
-                headless_features,
-            )
-            .await
-        }
+    let (target, label) = match dial {
+        ResolvedDial::Ticket(ticket) => (HeadlessTarget::Ticket(ticket), None),
+        ResolvedDial::Addr { label, addr } => (HeadlessTarget::Addr(addr), Some(label)),
     };
-
-    let session = match session_res {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = tokio::time::timeout(Duration::from_secs(1), node.endpoint.close()).await;
-            return Err(format_connect_err(err));
-        }
-    };
+    let password = label
+        .as_ref()
+        .and(auth_secret)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| PasswordInput::new(s.to_owned()));
+    let features = our_features()
+        & !(FEATURE_FEC | FEATURE_AUDIO | FEATURE_AUDIO_RED | FEATURE_TRUE_COLOR_444);
+    let (node, session, route) = connect_headless_diagnosed(
+        &ctx.data_dir,
+        &ctx.node_key.key,
+        target,
+        caps,
+        label.as_deref().map(|id| (&pins, id)),
+        password.as_ref(),
+        features,
+    )
+    .await
+    .map_err(format_connect_err)?;
+    eprintln!("实际连接线路：{route}");
 
     // Immediately pause video encoding on the controlled side, and while waiting
     // up to 1.5s for the peer's initial control frame, drain any initial video
@@ -684,18 +589,12 @@ pub(crate) fn doctor_report_server_unreachable(
 }
 
 pub async fn run_doctor_command(ctx: &CliContext, json_out: bool) -> Result<i32, String> {
-    let cfg = DoctorConfig {
-        server_url: ctx.server_url.clone(),
-        registration_code: ctx.registration_code.clone(),
-        account_token: ctx.active_account_token(),
-        secret_key: Some(ctx.node_key.key.clone()),
-        device_name: ctx.device_display_name(),
-        platform: current_platform().to_owned(),
-        lan_discovery_enabled: ctx.settings.lan_discovery,
-        direct_physical_nic: ctx.settings.direct_physical_nic,
-        ..DoctorConfig::default()
-    };
-    let report = run_network_doctor(cfg).await;
+    let report = yq_ffi::run_headless_doctor(
+        &ctx.server_url,
+        ctx.settings.lan_discovery,
+        &ctx.settings.network_route_mode,
+    )
+    .await;
     let exit_code = if doctor_report_server_unreachable(&ctx.server_url, &report) {
         1
     } else {
@@ -733,6 +632,20 @@ mod tests {
     use super::*;
     use iroh::SecretKey;
     use yq_core::doctor::{DoctorItem, DoctorReport};
+
+    #[test]
+    fn direct_discovery_rejects_non_lan_literals() {
+        for ip in [
+            "8.8.8.8",
+            "::ffff:8.8.8.8",
+            "127.0.0.1",
+            "::",
+            "ff02::1",
+            "255.255.255.255",
+        ] {
+            assert!(checked_lan_ip(ip.parse().unwrap()).is_err(), "{ip}");
+        }
+    }
 
     #[test]
     fn duplicate_names_and_aliases_require_an_explicit_id() {

@@ -26,11 +26,11 @@ void main() {
 
     expect(
       const YqSessionState(hudPathKind: 'lan').resolvedLinkLabel,
-      'LAN 直连',
+      '局域网直连',
     );
     expect(
       const YqSessionState(hudPathKind: 'gnb').resolvedLinkLabel,
-      'GNB 内网',
+      'GNB 跨网',
     );
     expect(
       const YqSessionState(hudPathKind: 'p2p').resolvedLinkLabel,
@@ -114,12 +114,12 @@ void main() {
     expect(label.style?.color, const Color(0xFF94A3B8));
     expect(find.byKey(const Key('hud_gnb_hot_upgrade_btn')), findsNothing);
     expect(find.text('P2P 直连'), findsNothing);
-    expect(find.text('GNB 内网'), findsNothing);
+    expect(find.text('GNB 跨网'), findsNothing);
     expect(find.textContaining('--FPS'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Settings network tab switches 3-tier network route mode', (
+  testWidgets('Network settings offer only LAN and opt-in GNB', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1280, 900);
@@ -132,6 +132,11 @@ void main() {
         deviceName: 'YQ-NB',
         serverUrl: 'https://desktop.homedns.net',
         networkRouteMode: 'auto',
+        gnb: YqGnbState(
+          supported: true,
+          binaryFound: true,
+          wintunFound: true,
+        ),
       ),
     );
     addTearDown(bridge.dispose);
@@ -145,13 +150,21 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('network_route_mode_card')), findsOneWidget);
+    final selector = find.byKey(const Key('network_route_mode_selector'));
+    expect(selector, findsOneWidget);
     expect(
-      find.byKey(const Key('network_route_mode_selector')),
-      findsOneWidget,
+      find.descendant(of: selector, matching: find.byType(ChoiceChip)),
+      findsNWidgets(2),
     );
+    expect(find.byKey(const Key('route_mode_auto_btn')), findsNothing);
+    expect(find.text('局域网直连'), findsOneWidget);
+    expect(find.text('GNB 跨网'), findsOneWidget);
 
     bridge.clearMockInputLogs();
     final stdBtn = find.byKey(const Key('route_mode_standard_btn'));
+    final gnbBtn = find.byKey(const Key('route_mode_gnb_first_btn'));
+    expect(tester.widget<ChoiceChip>(stdBtn).selected, isTrue);
+    expect(tester.widget<ChoiceChip>(gnbBtn).selected, isFalse);
     await tester.ensureVisible(stdBtn);
     await tester.tap(stdBtn);
     await tester.pumpAndSettle();
@@ -161,13 +174,75 @@ void main() {
     ]);
 
     bridge.clearMockInputLogs();
-    final gnbBtn = find.byKey(const Key('route_mode_gnb_first_btn'));
     await tester.ensureVisible(gnbBtn);
     await tester.tap(gnbBtn);
     await tester.pumpAndSettle();
     expect(bridge.state.networkRouteMode, 'gnb_first');
     expect(bridge.mockDispatchedCommands, [
       {'op': 'set_network_route_mode', 'mode': 'gnb_first'},
+    ]);
+    expect(tester.widget<ChoiceChip>(gnbBtn).selected, isTrue);
+    expect(find.textContaining('跨网连接需两端启用 GNB'), findsOneWidget);
+    bridge.clearMockInputLogs();
+    await tester.tap(find.byKey(const Key('route_mode_configure_gnb')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const Key('gnb_enable_switch')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(bridge.state.gnb.enabled, isFalse);
+    expect(bridge.state.gnb.running, isFalse);
+    expect(bridge.mockDispatchedCommands, isEmpty);
+  });
+
+  testWidgets('Legacy auto follows GNB until the user pins LAN', (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final bridge = YqFfiBridge.mock(
+      initialState: const YqState(
+        networkRouteMode: 'auto',
+        gnb: YqGnbState(
+          supported: true,
+          enabled: true,
+          binaryFound: true,
+          wintunFound: true,
+        ),
+      ),
+    );
+    addTearDown(bridge.dispose);
+    await tester.pumpWidget(YqDeskApp(bridge: bridge));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('nav_item_settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_tab_network')));
+    await tester.pumpAndSettle();
+
+    final lan = find.byKey(const Key('route_mode_standard_btn'));
+    final gnb = find.byKey(const Key('route_mode_gnb_first_btn'));
+    expect(tester.widget<ChoiceChip>(gnb).selected, isTrue);
+    expect(find.textContaining('GNB 尚未就绪'), findsOneWidget);
+    expect(find.text('检查 GNB 配置'), findsOneWidget);
+    bridge.setMockState(
+      bridge.state.copyWith(
+        gnb: bridge.state.gnb.copyWith(enabled: false, running: true),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(bridge.state.networkRouteMode, 'auto');
+    expect(tester.widget<ChoiceChip>(gnb).selected, isTrue);
+    expect(find.textContaining('优先局域网直连'), findsOneWidget);
+    expect(find.byKey(const Key('route_mode_configure_gnb')), findsNothing);
+
+    bridge.clearMockInputLogs();
+    await tester.tap(lan);
+    await tester.pumpAndSettle();
+    expect(tester.widget<ChoiceChip>(lan).selected, isTrue);
+    expect(tester.widget<ChoiceChip>(gnb).selected, isFalse);
+    expect(bridge.state.networkRouteMode, 'standard');
+    expect(bridge.state.gnb.running, isTrue);
+    expect(bridge.mockDispatchedCommands, [
+      {'op': 'set_network_route_mode', 'mode': 'standard'},
     ]);
   });
 
@@ -230,7 +305,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const Key('hud_top_link_capsule')),
-          matching: find.text('GNB 内网'),
+          matching: find.text('GNB 跨网'),
         ),
         findsOneWidget,
       );

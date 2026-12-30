@@ -102,37 +102,23 @@ class _YqConnectTransitionOverlayState
     final pulseToken = Object.hash(session.phase, linkModeText);
     final notice = session.notice.trim();
 
-    const signalAmber = Color(0xFFEA580C);
-    const signalAmberBright = Color(0xFFF97316);
-    const amberSoftBgDark = Color(0xFF2B190E);
-    const amberSoftBgLight = Color(0xFFFFF3EB);
-    const amberSoftFgDark = Color(0xFFFDBA74);
-    const amberSoftFgLight = Color(0xFFC2410C);
-
-    final Color radarColor = isReconnecting
-        ? const Color(0xFFF59E0B)
+    final radarColor = isReconnecting
+        ? (isDark ? const Color(0xFFD1AB73) : p.warnFg)
         : (isIntranet
               ? YqTheme.emerald
-              : (isDark ? signalAmberBright : signalAmber));
+              : Theme.of(context).colorScheme.primary);
 
-    final scrimColor = isDark
-        ? const Color(0xCC111214)
-        : const Color(0xCCF6F5F2);
-    final glassColors = isDark
-        ? const [Color(0xEB1B1C20), Color(0xF5141518)]
-        : const [Color(0xF5FFFFFF), Color(0xF5F6F5F2)];
-    final cardBorder = isDark ? const Color(0xFF2A2C32) : p.border;
+    final scrimColor = p.canvasBg.withAlpha(204);
+    final glassColors = [
+      p.cardBg.withAlpha(isDark ? 235 : 245),
+      p.cardSubtleBg.withAlpha(245),
+    ];
+    final cardBorder = p.border;
     final specular = YqTheme.glassSpecularHighlight(isDark);
 
-    final linkModeBg = isIntranet
-        ? p.okBg
-        : (isDark ? amberSoftBgDark : amberSoftBgLight);
-    final linkModeBorder = isIntranet
-        ? p.okBorder
-        : (isDark ? signalAmberBright : signalAmber);
-    final linkModeFg = isIntranet
-        ? p.okFg
-        : (isDark ? amberSoftFgDark : amberSoftFgLight);
+    final linkModeBg = isIntranet ? p.okBg : p.navActiveBg;
+    final linkModeBorder = isIntranet ? p.okBorder : p.navActiveBorder;
+    final linkModeFg = isIntranet ? p.okFg : p.navActiveFg;
 
     return Focus(
       focusNode: _focusNode,
@@ -246,9 +232,7 @@ class _YqConnectTransitionOverlayState
                                               width: 22,
                                               height: 22,
                                               decoration: BoxDecoration(
-                                                color: isDark
-                                                    ? const Color(0xFF1B1C20)
-                                                    : p.cardBg,
+                                                color: p.cardBg,
                                                 shape: BoxShape.circle,
                                                 border: Border.all(
                                                   color: radarColor,
@@ -334,13 +318,9 @@ class _YqConnectTransitionOverlayState
                                         key: const Key('connect_cancel_button'),
                                         style: OutlinedButton.styleFrom(
                                           foregroundColor: p.textPrimary,
-                                          backgroundColor: isDark
-                                              ? const Color(0xFF17181B)
-                                              : p.cardSubtleBg,
+                                          backgroundColor: p.cardSubtleBg,
                                           side: BorderSide(
-                                            color: isDark
-                                                ? const Color(0xFF3F424B)
-                                                : p.borderStrong.withAlpha(180),
+                                            color: p.borderStrong,
                                           ),
                                           shape: RoundedRectangleBorder(
                                             borderRadius: BorderRadius.circular(

@@ -1,34 +1,39 @@
-//! Zero-relay (`RelayOpt::Disabled`) OpenGNB / LAN priority direct dialer with
-//! `2.5s` timeout and automatic fallback to directory + `8711` relay for both
-//! `ResolvedTarget::Directory` (`9`-digit short ID) and `ResolvedTarget::Lan`
-//! (`lan:<id_b64>` cards in `DevicesScreen` carrying a directory `short_id`).
+//! LAN first, then a verified GNB peer. No public or relay session fallback.
 
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(test)]
+use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
+#[cfg(test)]
+use iroh::SecretKey;
+use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use yq_core::discovery::{BEACON_PORT, LanDevice, probe_unicast_addrs_filtered, txt_id};
 use yq_core::pin::PinStore;
-use yq_core::protocol::{Capabilities, our_features};
+use yq_core::protocol::Capabilities;
+#[cfg(test)]
+use yq_core::protocol::our_features;
 use yq_core::transport::controller::{
-    AUTHORIZE_WAIT, ConnectError, ControllerSession, PasswordInput, connect_controller_addr,
-    connect_controller_addr_within, connect_controller_report,
+    AUTHORIZE_WAIT, ConnectError, ControllerSession, DialTarget, PasswordInput,
+    connect_controller_observed_within,
 };
-use yq_core::transport::endpoint::{NodeEndpoint, RelayOpt, build_endpoint};
+use yq_core::transport::endpoint::NodeEndpoint;
 
 use crate::auth_store::DirectoryHandle;
+use crate::connection_trace::{FailureReason, Route, Stage};
 use crate::controller_host::ResolvedTarget;
 use crate::gnb_host::{active_gnb_peer_ips, allows_peer, configured_gnb_peer_ips, lease_ip};
 use crate::presence_host::LanDiscoveryCache;
-use crate::relay_resolver::ffi_endpoint_config;
 use crate::state::{AppState, unix_ms_now};
 
-/// Maximum wait (`2.5s`) for zero-relay GNB / LAN direct QUIC dial + Hello
-/// handshake before seamlessly falling back to directory + `8711` relay.
+/// Per-route QUIC and Hello deadline, separate from user authorization.
 pub const GNB_DIRECT_DIAL_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 const GNB_ON_DEMAND_PROBE_WINDOW: Duration = Duration::from_millis(350);
+// A silent LAN should not consume a full second route budget when the
+// alternative socket is already verified. No password or user prompt is cut short.
+const LAN_WITH_BACKUP_TIMEOUT: Duration = Duration::from_millis(900);
 
 /// Decides whether GNB zero-relay direct dialing & relay->GNB hot-upgrade
 /// should run for the given `network_route_mode` and local GNB runtime state.
@@ -45,6 +50,7 @@ pub(crate) fn allows_gnb(route_mode: &str) -> bool {
 /// Recheck at dial time. A resolved target can outlive the routing setting
 /// across pin confirmation, fallback lookup, or a session reconnect.
 fn filter_dial_addrs(state: &AppState, addr: &mut EndpointAddr) {
+    addr.addrs.retain(|a| matches!(a, TransportAddr::Ip(sock) if sock.port() != 0 && yq_core::transport::is_lan_ip(sock.ip())));
     if !allows_gnb(&state.lock().network_route_mode) {
         let overlay = configured_gnb_peer_ips(state);
         addr.addrs.retain(|candidate| {
@@ -89,20 +95,8 @@ pub(crate) fn session_routing_context(
     (use_zero_relay, custom_relay_host, target_short_id)
 }
 
-/// Builds an ephemeral zero-relay (`RelayOpt::Disabled`) controller [`NodeEndpoint`]
-/// when GNB is active or a `Lan` target has a directory relay fallback path.
-pub(crate) async fn build_zero_relay_endpoint(
-    enabled: bool,
-    secret_key: &SecretKey,
-) -> Option<NodeEndpoint> {
-    if !enabled {
-        return None;
-    }
-    let cfg = ffi_endpoint_config(RelayOpt::Disabled, false, secret_key.clone());
-    build_endpoint(&cfg).await.ok()
-}
-
 /// Cached addresses are candidates for the bounded first dial only.
+#[cfg(test)]
 pub(crate) async fn resolve_gnb_direct_endpoint_addr(
     state: &AppState,
     lan_cache: &LanDiscoveryCache,
@@ -110,56 +104,182 @@ pub(crate) async fn resolve_gnb_direct_endpoint_addr(
     directory_addr: &EndpointAddr,
     local_id: Option<&EndpointId>,
 ) -> Option<EndpointAddr> {
-    {
-        let g = state.lock();
-        if !should_attempt_gnb_direct(&g.network_route_mode, g.gnb.running) {
-            return None;
-        }
-    }
+    resolve_overlay(state, lan_cache, directory_addr, local_id)
+        .await
+        .map(|(addr, _)| addr)
+}
+
+#[derive(Clone, Copy)]
+struct CachedLease {
+    epoch: u64,
+    generation: u64,
+    ip: Ipv4Addr,
+}
+
+async fn resolve_overlay(
+    state: &AppState,
+    lan_cache: &LanDiscoveryCache,
+    directory_addr: &EndpointAddr,
+    local_id: Option<&EndpointId>,
+) -> Option<(EndpointAddr, Option<CachedLease>)> {
     let epoch = lan_cache.gnb_epoch();
-    let peer_ips: HashSet<Ipv4Addr> = active_gnb_peer_ips(state).into_iter().collect();
+    let peer_ips = active_gnb_peer_ips(state);
     if peer_ips.is_empty() {
         return None;
     }
     let target_id: EndpointId = directory_addr.id;
     let id_b64 = txt_id(&target_id);
-    let mut gnb_socks: Vec<SocketAddr> = Vec::new();
-
-    let lease = lease_ip(&state.lock().gnb, &target_id);
-    let verified = lan_cache.verified_gnb_addrs(&id_b64);
-    let cached = lan_cache.get_by_id_b64(&id_b64);
-    let candidates = cached
-        .iter()
-        .flat_map(|d| d.addrs.iter())
-        .chain(directory_addr.ip_addrs());
-    for &sock in candidates {
-        if let IpAddr::V4(v4) = sock.ip().to_canonical()
-            && peer_ips.contains(&v4)
-            && (lease == Some(v4) || verified.contains(&sock))
-            && !gnb_socks.contains(&sock)
+    let mut gnb_socks = lan_cache.verified_gnb_addrs(&id_b64);
+    let (lease, generation) = {
+        let s = state.lock();
+        let key = target_id.to_string();
+        gnb_socks.retain(|sock| {
+            matches!(sock.ip().to_canonical(), IpAddr::V4(ip)
+            if peer_ips.binary_search(&ip).is_ok() && allows_peer(&s.gnb, &key, ip))
+        });
+        (lease_ip(&s.gnb, &target_id), s.gnb.generation)
+    };
+    let lease = lease.filter(|ip| peer_ips.binary_search(ip).is_ok());
+    // mDNS may keep advertising the socket from before a restart. Retain
+    // explicit directory/ticket candidates, which can be newer than a scan.
+    if let Some(ip) = lease {
+        let fallback = if gnb_socks.is_empty() {
+            lan_cache.get_by_id_b64(&id_b64)
+        } else {
+            None
+        };
+        for &sock in directory_addr
+            .ip_addrs()
+            .chain(fallback.iter().flat_map(|d| &d.addrs))
         {
-            gnb_socks.push(sock);
+            if sock.ip().to_canonical() == IpAddr::V4(ip)
+                && sock.port() != 0
+                && !gnb_socks.contains(&sock)
+            {
+                gnb_socks.push(sock);
+            }
         }
     }
+    // Only cache-only dials need to recheck the advertised QUIC port.
+    let cached = lease
+        .filter(|ip| {
+            !gnb_socks.is_empty()
+                && !directory_addr
+                    .ip_addrs()
+                    .any(|a| a.ip().to_canonical() == IpAddr::V4(*ip) && a.port() != 0)
+        })
+        .map(|ip| CachedLease {
+            epoch,
+            generation,
+            ip,
+        });
     if gnb_socks.is_empty()
         && let Some(v4) = lease
-        && peer_ips.contains(&v4)
     {
+        let started = Instant::now();
         let probed =
             probe_unicast_addrs_filtered(&[v4], BEACON_PORT, GNB_ON_DEMAND_PROBE_WINDOW, local_id)
                 .await;
-        if !active_gnb_peer_ips(state).contains(&v4) {
+        let verified = verified_gnb_addr(target_id, &[v4], &probed)?;
+        if !is_current_gnb_addr(state, &verified)
+            || !lan_cache.upsert_gnb_batch(epoch, probed, local_id, started, unix_ms_now())
+        {
             return None;
         }
-        let verified = verified_gnb_addr(target_id, &[v4], &probed);
-        if !lan_cache.upsert_gnb_batch(epoch, probed, local_id, Instant::now(), unix_ms_now()) {
-            return None;
-        }
-        return verified;
+        // A concurrent scan can have a more recent probe for this endpoint.
+        gnb_socks = lan_cache
+            .verified_gnb_addrs(&id_b64)
+            .into_iter()
+            .filter(|sock| sock.ip().to_canonical() == IpAddr::V4(v4))
+            .collect();
     }
 
-    (!gnb_socks.is_empty() && epoch == lan_cache.gnb_epoch())
-        .then(|| EndpointAddr::from_parts(target_id, gnb_socks.into_iter().map(TransportAddr::Ip)))
+    (!gnb_socks.is_empty() && epoch == lan_cache.gnb_epoch()).then(|| {
+        (
+            EndpointAddr::from_parts(target_id, gnb_socks.into_iter().map(TransportAddr::Ip)),
+            cached,
+        )
+    })
+}
+
+impl CachedLease {
+    fn current(&self, state: &AppState, cache: &LanDiscoveryCache, peer: &EndpointId) -> bool {
+        let s = state.lock();
+        should_attempt_gnb_direct(&s.network_route_mode, s.gnb.running)
+            && s.gnb.generation == self.generation
+            && lease_ip(&s.gnb, peer) == Some(self.ip)
+            && cache.gnb_epoch() == self.epoch
+    }
+
+    /// A delayed signed scan can still prove a restarted peer's new port.
+    /// This passive observer sends nothing and dies with the original dial.
+    async fn follow_scan<T>(
+        self,
+        state: &AppState,
+        cache: &LanDiscoveryCache,
+        old: &EndpointAddr,
+        connected: &AtomicBool,
+        deadline: tokio::time::Instant,
+        attempt: impl Future<Output = PortDecision<T>>,
+    ) -> PortDecision<T> {
+        let since = Instant::now();
+        tokio::pin!(attempt);
+        tokio::select! {
+            biased;
+            result = &mut attempt => result,
+            socket = cache.changed_gnb_socket(self.epoch, since, self.ip, old) => {
+                if let Some(socket) = socket
+                    && !connected.load(Ordering::Relaxed)
+                    && tokio::time::Instant::now() < deadline
+                    && self.current(state, cache, &old.id)
+                    && cache.verified_gnb_addrs(&txt_id(&old.id)).contains(&socket)
+                    && crate::intranet::accepts(state, cache, crate::intranet::Scope::Gnb, old.id, socket)
+                {
+                    return PortDecision::Replace(EndpointAddr::from_parts(old.id, [TransportAddr::Ip(socket)]));
+                }
+                attempt.await
+            }
+        }
+    }
+
+    fn may_retry(error: &ConnectError, connected: bool) -> bool {
+        !connected && error.is_transient()
+    }
+
+    async fn refresh_port(
+        self,
+        state: &AppState,
+        cache: &LanDiscoveryCache,
+        old: &EndpointAddr,
+        local: EndpointId,
+        beacon_port: u16,
+    ) -> Option<EndpointAddr> {
+        let current = || self.current(state, cache, &old.id);
+        if !current() || !is_current_gnb_addr(state, old) {
+            return None;
+        }
+        let started = Instant::now();
+        let replies = probe_unicast_addrs_filtered(
+            &[self.ip],
+            beacon_port,
+            GNB_ON_DEMAND_PROBE_WINDOW,
+            Some(&local),
+        )
+        .await;
+        let fresh = verified_gnb_addr(old.id, &[self.ip], &replies)?;
+        let socket = *fresh.ip_addrs().next()?;
+        if socket.port() == 0
+            || old.ip_addrs().any(|a| a.port() == socket.port())
+            || !current()
+            || !is_current_gnb_addr(state, &fresh)
+            || !cache.upsert_gnb_batch(self.epoch, replies, Some(&local), started, unix_ms_now())
+            || !cache.verified_gnb_addrs(&txt_id(&old.id)).contains(&socket)
+            || !current()
+        {
+            return None;
+        }
+        Some(fresh)
+    }
 }
 
 /// A live relay may only be replaced after a signed, nonce-bound beacon reply.
@@ -196,6 +316,7 @@ pub(crate) async fn probe_gnb_upgrade(
     if targets.is_empty() {
         return None;
     }
+    let started = Instant::now();
     let replies = probe_unicast_addrs_filtered(
         &targets,
         BEACON_PORT,
@@ -205,13 +326,16 @@ pub(crate) async fn probe_gnb_upgrade(
     .await;
     let verified = verified_gnb_addr(peer, &targets, &replies)?;
     if !is_current_gnb_addr(state, &verified)
-        || !lan_cache.upsert_gnb_batch(
-            epoch,
-            replies,
-            Some(&local_id),
-            Instant::now(),
-            unix_ms_now(),
-        )
+        || !lan_cache.upsert_gnb_batch(epoch, replies, Some(&local_id), started, unix_ms_now())
+    {
+        return None;
+    }
+    // The cache rejects an older batch if a later probe finished first.
+    // That also invalidates this candidate, even when its IP still matches.
+    let current = lan_cache.verified_gnb_addrs(&txt_id(&peer));
+    if !verified.ip_addrs().all(|sock| current.contains(sock))
+        || lan_cache.gnb_epoch() != epoch
+        || !is_current_gnb_addr(state, &verified)
     {
         return None;
     }
@@ -244,56 +368,6 @@ pub(crate) fn is_current_gnb_addr(state: &AppState, addr: &EndpointAddr) -> bool
         })
 }
 
-/// Attempts a `2.5s`-bounded zero-relay GNB direct connection first; if the
-/// GNB path times out or fails with a transient transport error, invokes
-/// `fallback` (directory + `8711` relay) seamlessly.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn dial_gnb_first_or_fallback<F, Fut>(
-    gnb_node: Option<&NodeEndpoint>,
-    gnb_addr: Option<&EndpointAddr>,
-    caps: Capabilities,
-    requested_perm: u8,
-    pins: Option<(&PinStore, &str)>,
-    password: Option<&PasswordInput>,
-    on_authorizing: impl FnOnce() + Send + Clone,
-    fallback: F,
-) -> Result<ControllerSession, ConnectError>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<ControllerSession, ConnectError>>,
-{
-    if let (Some(gn), Some(g_addr)) = (gnb_node, gnb_addr) {
-        match connect_controller_addr_within(
-            gn,
-            g_addr,
-            caps,
-            requested_perm,
-            pins,
-            password,
-            on_authorizing,
-            GNB_DIRECT_DIAL_TIMEOUT,
-            AUTHORIZE_WAIT,
-            our_features(),
-        )
-        .await
-        {
-            Ok(session) => {
-                tracing::info!(peer = %g_addr.id, "已通过 OpenGNB 虚拟专网建立零中继 P2P 直连");
-                return Ok(session);
-            }
-            Err(err) if !err.is_transient() => return Err(err),
-            Err(err) => {
-                tracing::info!(
-                    peer = %g_addr.id,
-                    error = %err,
-                    "OpenGNB 2.5s 零中继直拨未通，自动无缝回退目录+中继建连"
-                );
-            }
-        }
-    }
-    fallback().await
-}
-
 /// A short ID can locate a new route to the selected peer. A different peer
 /// must fail even on first use, before any pin prompt or authorization exchange.
 fn checked_lan_fallback_addr(
@@ -302,231 +376,570 @@ fn checked_lan_fallback_addr(
 ) -> Result<EndpointAddr, ConnectError> {
     if addr.id != expected {
         return Err(ConnectError::Handshake(
-            "目录返回的设备与所选局域网设备身份不一致，已停止回退连接".into(),
+            "目录返回的设备与所选局域网设备身份不一致，已停止连接".into(),
         ));
     }
     Ok(addr)
 }
 
-/// Dials a `Lan` target (`lan:<id_b64>` from `DevicesScreen` or typed LAN IP):
-/// - When `fallback_short_id` + `directory` are available (e.g. a directory/account
-///   device upgraded to `lan:<id_b64>` via GNB unicast or LAN probe), first dials
-///   the direct LAN/GNB address on `gnb_node` (`RelayOpt::Disabled`) with a `2.5s`
-///   timeout; on transient timeout or transport failure, immediately looks up
-///   `fallback_short_id` on `directory` and connects via `relay_node` (`8711` relay).
-/// - Pure LAN devices without directory `short_id` use standard `connect_controller_addr`.
+/// Dial a single, already filtered route. A ticket keeps its original token,
+/// expiry and permissions on both paths. Interactive authorization has its own
+/// timeout and is never retried on another path.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn dial_lan_with_directory_fallback(
-    state: &AppState,
-    relay_node: &NodeEndpoint,
-    zero_relay_node: Option<&NodeEndpoint>,
-    mut lan_addr: EndpointAddr,
-    fallback_short_id: Option<&str>,
-    directory: Option<&DirectoryHandle>,
+async fn dial_path(
+    node: &NodeEndpoint,
+    addr: &EndpointAddr,
+    ticket: Option<&yq_core::ticket::Ticket>,
     caps: Capabilities,
     requested_perm: u8,
     pins: Option<(&PinStore, &str)>,
     password: Option<&PasswordInput>,
-    on_authorizing: impl FnOnce() + Send + Clone,
+    features: u64,
+    on_authorizing: impl FnOnce() + Send,
 ) -> Result<ControllerSession, ConnectError> {
-    filter_dial_addrs(state, &mut lan_addr);
-    let unavailable = || ConnectError::Transport("当前路由模式下没有可用的局域网地址".into());
-    let Some((sid, dir)) = fallback_short_id.filter(|s| !s.is_empty()).zip(directory) else {
-        if lan_addr.addrs.is_empty() {
-            return Err(unavailable());
-        }
-        return connect_controller_addr(
-            relay_node,
-            &lan_addr,
-            caps,
-            requested_perm,
-            pins,
-            password,
-            on_authorizing,
-            our_features(),
-        )
-        .await;
-    };
-
-    let direct_node = zero_relay_node
-        .filter(|_| allows_gnb(&state.lock().network_route_mode))
-        .unwrap_or(relay_node);
-    let direct = if lan_addr.addrs.is_empty() {
-        Err(unavailable())
-    } else {
-        connect_controller_addr_within(
-            direct_node,
-            &lan_addr,
-            caps.clone(),
-            requested_perm,
-            pins,
-            password,
-            on_authorizing.clone(),
-            GNB_DIRECT_DIAL_TIMEOUT,
-            AUTHORIZE_WAIT,
-            our_features(),
-        )
-        .await
-    };
-    match direct {
-        Ok(session) => {
-            tracing::info!(peer = %lan_addr.id, short_id = %sid, "已通过 LAN/GNB 零中继直连建连");
-            Ok(session)
-        }
-        Err(err) if !err.is_transient() => Err(err),
-        Err(direct_err) => {
-            tracing::info!(
-                peer = %lan_addr.id,
-                short_id = %sid,
-                error = %direct_err,
-                "LAN/GNB 2.5s 直拨未通，自动通过目录+中继回退建连"
-            );
-            let reply = dir
-                .dir
-                .lookup(&dir.secret, sid)
-                .await
-                .map_err(|e| ConnectError::Transport(e.to_string()))?;
-            let Some(dir_addr) = reply.endpoint_addr.filter(|_| reply.online) else {
-                return Err(direct_err);
-            };
-            let mut dir_addr = checked_lan_fallback_addr(lan_addr.id, dir_addr)?;
-            filter_dial_addrs(state, &mut dir_addr);
-            connect_controller_addr(
-                relay_node,
-                &dir_addr,
-                caps,
-                requested_perm,
-                pins,
-                password,
-                on_authorizing,
-                our_features(),
-            )
-            .await
-        }
-    }
+    dial_path_within(
+        node,
+        addr,
+        ticket,
+        caps,
+        requested_perm,
+        pins,
+        password,
+        features,
+        GNB_DIRECT_DIAL_TIMEOUT,
+        &AtomicBool::new(false),
+        on_authorizing,
+    )
+    .await
 }
 
-/// Unified single-attempt dialer for [`ResolvedTarget`] (`Ticket`, `Directory`, `Lan`).
+#[allow(clippy::too_many_arguments)]
+async fn dial_path_within(
+    node: &NodeEndpoint,
+    addr: &EndpointAddr,
+    ticket: Option<&yq_core::ticket::Ticket>,
+    caps: Capabilities,
+    requested_perm: u8,
+    pins: Option<(&PinStore, &str)>,
+    password: Option<&PasswordInput>,
+    features: u64,
+    timeout: Duration,
+    connected: &AtomicBool,
+    on_authorizing: impl FnOnce() + Send,
+) -> Result<ControllerSession, ConnectError> {
+    let mut ticket = ticket.cloned();
+    let target = if let Some(ticket) = &mut ticket {
+        ticket.addr = addr.clone();
+        DialTarget::Ticket(ticket)
+    } else {
+        DialTarget::Addr(addr)
+    };
+    connect_controller_observed_within(
+        node,
+        target,
+        caps,
+        requested_perm,
+        pins,
+        password,
+        timeout,
+        AUTHORIZE_WAIT,
+        || connected.store(true, Ordering::Relaxed),
+        on_authorizing,
+        features,
+    )
+    .await
+}
+
+enum PortDecision<T> {
+    Finish(Result<T, ConnectError>),
+    Replace(EndpointAddr),
+}
+
+/// Race a *probe* against QUIC, never two authenticated sessions. The
+/// original dial retains its whole deadline when no new port is proven.
+/// Both futures are polled by this task, so the synchronous QUIC marker
+/// always wins over a simultaneous reply, even before Authorizing arrives.
+async fn choose_port<T>(
+    first: impl Future<Output = Result<T, ConnectError>>,
+    connected: &AtomicBool,
+    probe: impl Future<Output = Option<EndpointAddr>>,
+    deadline: tokio::time::Instant,
+) -> PortDecision<T> {
+    let contacted = || connected.load(Ordering::Relaxed);
+    tokio::pin!(first);
+    let mut failure = None;
+    tokio::select! {
+        biased;
+        result = &mut first => match result {
+            Err(e) if CachedLease::may_retry(&e, contacted()) => failure = Some(e),
+            other => return PortDecision::Finish(other),
+        },
+        _ = tokio::time::sleep(GNB_ON_DEMAND_PROBE_WINDOW) => {
+            if contacted() {
+                return PortDecision::Finish(first.await);
+            }
+        }
+    }
+    let probe = tokio::time::timeout_at(deadline, probe);
+    tokio::pin!(probe);
+    let candidate = tokio::select! {
+        biased;
+        result = &mut first, if failure.is_none() => match result {
+            Err(e) if CachedLease::may_retry(&e, contacted()) => {
+                failure = Some(e);
+                probe.await
+            }
+            other => return PortDecision::Finish(other),
+        },
+        reply = &mut probe => reply,
+    };
+    if let Ok(Some(fresh)) = candidate
+        && !contacted()
+        && tokio::time::Instant::now() < deadline
+    {
+        return PortDecision::Replace(fresh);
+    }
+    PortDecision::Finish(match failure {
+        Some(e) => Err(e),
+        None => first.await,
+    })
+}
+
+/// A fresh physical socket, a verified overlay socket, or a current
+/// key-bound lease can be tried without waiting for the directory.
+pub(crate) fn has_local_route(
+    state: &AppState,
+    cache: &LanDiscoveryCache,
+    peer: EndpointId,
+    has_gnb_node: bool,
+) -> bool {
+    if cache.get_by_id_b64(&txt_id(&peer)).is_some_and(|device| {
+        device.addrs.into_iter().any(|sock| {
+            crate::intranet::is_physical_peer(state, sock)
+                || (has_gnb_node
+                    && crate::intranet::accepts(
+                        state,
+                        cache,
+                        crate::intranet::Scope::Gnb,
+                        peer,
+                        sock,
+                    ))
+        })
+    }) {
+        return true;
+    }
+    let s = state.lock();
+    has_gnb_node
+        && should_attempt_gnb_direct(&s.network_route_mode, s.gnb.running)
+        && lease_ip(&s.gnb, &peer).is_some()
+}
+
+pub fn checked_reply(
+    short_id: &str,
+    reply: yq_core::directory::LookupReply,
+) -> Result<Option<EndpointAddr>, ConnectError> {
+    let peer = reply
+        .public_key
+        .trim()
+        .parse::<EndpointId>()
+        .map_err(|_| ConnectError::Handshake("目录设备公钥无效".into()))?;
+    if reply.short_id.trim() != short_id
+        || reply
+            .endpoint_addr
+            .as_ref()
+            .is_some_and(|addr| addr.id != peer)
+    {
+        return Err(ConnectError::Handshake(
+            "目录设备 ID、注册公钥与连接身份不一致".into(),
+        ));
+    }
+    Ok(reply.endpoint_addr.filter(|_| reply.online))
+}
+
+pub(crate) async fn lookup_peer(
+    directory: &DirectoryHandle,
+    short_id: &str,
+) -> Result<Option<EndpointAddr>, ConnectError> {
+    let reply = directory
+        .dir
+        .lookup(&directory.secret, short_id)
+        .await
+        .map_err(|e| ConnectError::Transport(e.to_string()))?;
+    checked_reply(short_id, reply)
+}
+
+/// Refresh addresses for the same identity only. The response is untrusted
+/// input to the route filter, never a transport fallback on its own.
+async fn refresh_peer(
+    peer: EndpointId,
+    directory: &DirectoryHandle,
+    short_id: &str,
+) -> Result<Option<EndpointAddr>, ConnectError> {
+    lookup_peer(directory, short_id)
+        .await?
+        .map(|addr| checked_lan_fallback_addr(peer, addr))
+        .transpose()
+}
+
+fn unavailable(
+    state: &AppState,
+    attempted_lan: bool,
+    overlay: &str,
+    cause: FailureReason,
+) -> ConnectError {
+    let lan = if attempted_lan {
+        "局域网直连失败"
+    } else {
+        "未发现同一局域网内的可用地址"
+    };
+    let s = state.lock();
+    let reason = if !allows_gnb(&s.network_route_mode) {
+        "当前仅允许局域网直连，跨网请在网络设置中选择 GNB"
+    } else if !s.gnb.running && !s.gnb.supported && !cfg!(windows) {
+        "GNB 未运行，当前平台暂不支持内置 GNB 组网"
+    } else if !s.gnb.running {
+        "GNB 未运行，请在两台设备上开启 GNB 并加入同一专网"
+    } else {
+        overlay
+    };
+    let cause = if !allows_gnb(&s.network_route_mode) {
+        FailureReason::GnbDisabled
+    } else if !s.gnb.running {
+        FailureReason::GnbNotRunning
+    } else {
+        cause
+    };
+    drop(s);
+    state.trace_event(Stage::Unavailable, Some(Route::Gnb), Some(cause));
+    ConnectError::Transport(format!("{lan}。{reason}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_resolved_target(
     state: &AppState,
-    relay_node: &NodeEndpoint,
-    zero_relay_node: Option<&NodeEndpoint>,
+    cache: &LanDiscoveryCache,
+    lan_node: &NodeEndpoint,
+    gnb_node: Option<&NodeEndpoint>,
     resolved: &ResolvedTarget,
     target_addr: Option<EndpointAddr>,
-    gnb_direct_addr: Option<EndpointAddr>,
+    upgrade_addr: Option<EndpointAddr>,
     lan_fallback_sid: Option<String>,
     directory: Option<&DirectoryHandle>,
     caps: Capabilities,
     requested_perm: u8,
     pins: Option<(&PinStore, &str)>,
     password: Option<&PasswordInput>,
+    features: u64,
     on_authorizing: impl FnOnce() + Send + Clone,
 ) -> Result<ControllerSession, ConnectError> {
-    match (resolved, target_addr) {
-        (ResolvedTarget::Ticket(ticket), _) => {
-            let mut ticket = ticket.clone();
-            filter_dial_addrs(state, &mut ticket.addr);
-            connect_controller_report(
-                relay_node,
-                &ticket,
-                caps,
-                requested_perm,
-                pins,
-                on_authorizing,
-            )
-            .await
+    let (peer, ticket) = match resolved {
+        ResolvedTarget::Directory { peer, .. } => (*peer, None),
+        ResolvedTarget::Ticket(t) => (t.addr.id, Some(t)),
+        ResolvedTarget::Lan { device, .. } => (
+            yq_core::discovery::id_from_txt(&device.id_b64)
+                .ok_or_else(|| ConnectError::Handshake("局域网设备身份无效".into()))?,
+            None,
+        ),
+    };
+    let mut candidates = ticket
+        .map(|t| t.addr.clone())
+        .or(target_addr)
+        .ok_or_else(|| ConnectError::Transport("连接目标地址缺失".into()))?;
+    if candidates.id != peer || upgrade_addr.as_ref().is_some_and(|a| a.id != peer) {
+        state.trace_event(
+            Stage::Unavailable,
+            None,
+            Some(FailureReason::IdentityChanged),
+        );
+        return Err(ConnectError::Handshake(
+            "目录或专网返回的设备与所选设备身份不一致，已停止连接".into(),
+        ));
+    }
+    if let Some(probe) = upgrade_addr {
+        candidates.addrs.extend(probe.addrs);
+    }
+    let mut attempted = EndpointAddr::new(peer);
+    let mut refresh = lan_fallback_sid
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .zip(directory);
+    let mut probed = false;
+    let mut lan_checked = false;
+    let overlay = loop {
+        filter_dial_addrs(state, &mut candidates);
+        let mut lan = candidates.clone();
+        // Never promote a discovery observation into the persistent seed.
+        // The overlay resolver will read it again after the LAN wait.
+        if let Some(cached) = cache.get_by_id_b64(&txt_id(&peer)) {
+            lan.addrs
+                .extend(cached.addrs.into_iter().map(TransportAddr::Ip));
         }
-        (ResolvedTarget::Lan { .. }, Some(addr)) => {
-            dial_lan_with_directory_fallback(
-                state,
-                relay_node,
-                zero_relay_node,
-                addr,
-                lan_fallback_sid.as_deref(),
-                directory,
-                caps,
-                requested_perm,
-                pins,
-                password,
-                on_authorizing,
-            )
-            .await
+        let ready_overlay = gnb_node.is_some()
+            && lan.ip_addrs().any(|a| {
+                crate::intranet::accepts(state, cache, crate::intranet::Scope::Gnb, peer, *a)
+            });
+        lan.addrs.retain(|candidate| matches!(candidate, TransportAddr::Ip(sock)
+            if !attempted.addrs.contains(candidate) && crate::intranet::is_physical_peer(state, *sock)));
+        if !lan_checked && lan.addrs.is_empty() {
+            state.trace_event(
+                Stage::Unavailable,
+                Some(Route::Lan),
+                Some(FailureReason::NoLanAddress),
+            );
         }
-        (ResolvedTarget::Directory { peer, .. }, Some(mut addr)) => {
-            // A fresh lookup or an upgrade probe can outlive the original
-            // selection. Neither may change who receives the authorization.
-            if addr.id != *peer || gnb_direct_addr.as_ref().is_some_and(|g| g.id != *peer) {
-                return Err(ConnectError::Handshake(
-                    "目录或专网返回的设备与所选设备身份不一致，已停止连接".into(),
-                ));
-            }
-            dial_gnb_first_or_fallback(
-                zero_relay_node,
-                gnb_direct_addr
-                    .as_ref()
-                    .filter(|a| is_current_gnb_addr(state, a)),
+        lan_checked = true;
+        if !lan.addrs.is_empty() {
+            state.trace_event(Stage::Candidate, Some(Route::Lan), None);
+            let timeout = if ready_overlay && password.is_none() {
+                LAN_WITH_BACKUP_TIMEOUT
+            } else {
+                GNB_DIRECT_DIAL_TIMEOUT
+            };
+            let connected = AtomicBool::new(false);
+            match dial_path_within(
+                lan_node,
+                &lan,
+                ticket,
                 caps.clone(),
                 requested_perm,
                 pins,
                 password,
+                features,
+                timeout,
+                &connected,
                 on_authorizing.clone(),
-                || async move {
-                    filter_dial_addrs(state, &mut addr);
-                    connect_controller_addr(
-                        relay_node,
-                        &addr,
-                        caps,
-                        requested_perm,
-                        pins,
-                        password,
-                        on_authorizing,
-                        our_features(),
-                    )
-                    .await
-                },
             )
             .await
+            {
+                Err(e) if CachedLease::may_retry(&e, connected.load(Ordering::Relaxed)) => {
+                    state.trace_event(
+                        Stage::Unavailable,
+                        Some(Route::Lan),
+                        Some(FailureReason::LanFailed),
+                    );
+                    attempted.addrs.extend(lan.addrs);
+                }
+                result => return result,
+            }
         }
-        _ => Err(ConnectError::Transport("连接目标地址缺失".into())),
+        // A lease proves the target IP, not the QUIC port. Probe once
+        // before consulting a potentially disconnected directory. The
+        // authenticated session is always opened serially, LAN first.
+        if let Some(node) = gnb_node
+            && (!probed || ready_overlay)
+        {
+            probed = true;
+            if let Some((mut addr, cached)) =
+                resolve_overlay(state, cache, &candidates, Some(&node.endpoint.id())).await
+            {
+                addr.addrs.retain(|a| matches!(a, TransportAddr::Ip(sock)
+                    if crate::intranet::accepts(state, cache, crate::intranet::Scope::Gnb, peer, *sock)));
+                if !addr.addrs.is_empty() {
+                    break Some((addr, cached));
+                }
+            }
+        }
+        let Some((sid, dir)) = refresh.take() else {
+            break None;
+        };
+        match refresh_peer(peer, dir, sid).await {
+            Ok(Some(fresh)) => candidates.addrs.extend(fresh.addrs),
+            Err(e) if !e.is_transient() => {
+                state.trace_event(
+                    Stage::Unavailable,
+                    None,
+                    Some(FailureReason::IdentityChanged),
+                );
+                return Err(e);
+            }
+            Err(_) => {
+                state.trace_event(
+                    Stage::Unavailable,
+                    None,
+                    Some(FailureReason::DirectoryUnavailable),
+                );
+                break None;
+            }
+            Ok(None) => {
+                state.trace_event(Stage::Unavailable, None, Some(FailureReason::PeerOffline));
+                break None;
+            }
+        }
+    };
+    let attempted_lan = !attempted.addrs.is_empty();
+    let Some(gnb_node) = gnb_node else {
+        return Err(unavailable(
+            state,
+            attempted_lan,
+            "GNB 连接端点未就绪，请重新连接",
+            FailureReason::GnbNotReady,
+        ));
+    };
+    let Some((overlay, cached)) = overlay else {
+        let missing_binding = {
+            let s = state.lock();
+            s.gnb.mode != "custom_conf" && lease_ip(&s.gnb, &peer).is_none()
+        };
+        return Err(unavailable(
+            state,
+            attempted_lan,
+            "未找到此设备的有效 GNB 地址，请确认双方已加入同一专网",
+            if missing_binding {
+                FailureReason::GnbLeaseInvalid
+            } else {
+                FailureReason::GnbNotReady
+            },
+        ));
+    };
+    state.trace_event(Stage::Candidate, Some(Route::Gnb), None);
+    let deadline = tokio::time::Instant::now() + GNB_DIRECT_DIAL_TIMEOUT;
+    let connected = AtomicBool::new(false);
+    let first = dial_path_within(
+        gnb_node,
+        &overlay,
+        ticket,
+        caps.clone(),
+        requested_perm,
+        pins,
+        password,
+        features,
+        GNB_DIRECT_DIAL_TIMEOUT,
+        &connected,
+        on_authorizing.clone(),
+    );
+    // Keep explicit ticket/directory candidates free of extra probes. They
+    // may still be obsolete when a restart occurs during this handshake.
+    let monitor = cached.or_else(|| {
+        let s = state.lock();
+        let ip = lease_ip(&s.gnb, &overlay.id)?;
+        overlay
+            .ip_addrs()
+            .all(|a| a.ip().to_canonical() == IpAddr::V4(ip))
+            .then(|| CachedLease {
+                epoch: cache.gnb_epoch(),
+                generation: s.gnb.generation,
+                ip,
+            })
+    });
+    let attempt = async {
+        if let Some(lease) = cached {
+            choose_port(
+                first,
+                &connected,
+                lease.refresh_port(state, cache, &overlay, gnb_node.endpoint.id(), BEACON_PORT),
+                deadline,
+            )
+            .await
+        } else {
+            PortDecision::Finish(first.await)
+        }
+    };
+    let decision = if let Some(lease) = monitor {
+        lease
+            .follow_scan(state, cache, &overlay, &connected, deadline, attempt)
+            .await
+    } else {
+        attempt.await
+    };
+    let result = match decision {
+        PortDecision::Finish(result) => result,
+        PortDecision::Replace(fresh) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                Err(ConnectError::Timeout)
+            } else {
+                dial_path_within(
+                    gnb_node,
+                    &fresh,
+                    ticket,
+                    caps,
+                    requested_perm,
+                    pins,
+                    password,
+                    features,
+                    remaining,
+                    &connected,
+                    on_authorizing,
+                )
+                .await
+            }
+        }
+    };
+    match result {
+        Err(e) if e.is_transient() => Err(unavailable(
+            state,
+            attempted_lan,
+            "GNB 连接失败，请检查对端是否在线及专网是否可达",
+            FailureReason::GnbFailed,
+        )),
+        result => result,
     }
 }
 
-/// The caller must supply the IP of the selected QUIC path, not a candidate.
-/// The selected endpoint must own this address in the current mesh. Custom
-/// configurations without keys need a recent signed overlay observation.
+pub(crate) enum GnbSelection {
+    OutsideMesh,
+    Unverified,
+    Verified,
+}
+
 pub(crate) fn is_selected_gnb_peer(
     state: &AppState,
     lan_cache: &LanDiscoveryCache,
     remote_id: &EndpointId,
     selected_remote_ip: IpAddr,
 ) -> bool {
+    matches!(
+        gnb_selection(state, lan_cache, remote_id, selected_remote_ip),
+        GnbSelection::Verified
+    )
+}
+
+/// A configured virtual address with an expired or contradictory identity
+/// cannot turn into a physical LAN route just because its IP is private.
+pub(crate) fn gnb_selection(
+    state: &AppState,
+    lan_cache: &LanDiscoveryCache,
+    remote_id: &EndpointId,
+    selected_remote_ip: IpAddr,
+) -> GnbSelection {
     let IpAddr::V4(ip) = selected_remote_ip.to_canonical() else {
-        return false;
+        return GnbSelection::OutsideMesh;
     };
     let s = state.lock();
     let gnb = &s.gnb;
-    if !gnb.running || ip.is_unspecified() || gnb.virtual_ip.trim().parse().ok() == Some(ip) {
-        return false;
+    if (!gnb.running && !gnb.enabled) || ip.is_unspecified() {
+        return GnbSelection::OutsideMesh;
     }
-    if lease_ip(gnb, remote_id) == Some(ip) {
-        return true;
+    if gnb.virtual_ip.trim().parse().ok() == Some(ip) {
+        return GnbSelection::Unverified;
     }
     let configured = if gnb.lease_peers.is_empty() {
         gnb.peers
             .iter()
             .any(|p| p.virtual_ip.trim().parse::<Ipv4Addr>() == Ok(ip))
     } else {
-        gnb.lease_peers.iter().any(|p| {
-            p.public_key.trim().is_empty() && p.virtual_ip.trim().parse::<Ipv4Addr>() == Ok(ip)
-        })
-    };
-    configured
-        && allows_peer(gnb, &remote_id.to_string(), ip)
-        && lan_cache
-            .verified_gnb_addrs(&txt_id(remote_id))
+        gnb.lease_peers
             .iter()
-            .any(|sock| sock.ip().to_canonical() == selected_remote_ip.to_canonical())
+            .any(|p| p.virtual_ip.trim().parse::<Ipv4Addr>() == Ok(ip))
+    };
+    if !configured {
+        return GnbSelection::OutsideMesh;
+    }
+    if !should_attempt_gnb_direct(&s.network_route_mode, gnb.running) {
+        return GnbSelection::Unverified;
+    }
+    if lease_ip(gnb, remote_id) == Some(ip)
+        || (allows_peer(gnb, &remote_id.to_string(), ip)
+            && lan_cache
+                .verified_gnb_addrs(&txt_id(remote_id))
+                .iter()
+                .any(|sock| sock.ip().to_canonical() == IpAddr::V4(ip)))
+    {
+        GnbSelection::Verified
+    } else {
+        GnbSelection::Unverified
+    }
 }
 
 /// The peer address can also be shown as an available destination on a relay.
@@ -541,7 +954,7 @@ pub(crate) fn resolve_session_gnb_ips(
     let selected =
         selected_remote_ip.filter(|ip| is_selected_gnb_peer(state, lan_cache, remote_id, *ip));
     let s = state.lock();
-    if !s.gnb.running {
+    if !should_attempt_gnb_direct(&s.network_route_mode, s.gnb.running) {
         return Default::default();
     }
     let peer = selected
@@ -563,6 +976,330 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use yq_core::protocol::{Codec, permission};
+
+    #[test]
+    fn directory_must_bind_the_requested_id_to_the_same_key_and_endpoint() {
+        let peer = SecretKey::generate().public();
+        let sid = "123456789";
+        let valid = yq_core::directory::LookupReply {
+            public_key: peer.to_string(),
+            short_id: sid.into(),
+            name: "Host".into(),
+            endpoint_addr: Some(EndpointAddr::new(peer)),
+            online: true,
+            last_seen_unix_ms: None,
+        };
+        assert_eq!(checked_reply(sid, valid.clone()).unwrap().unwrap().id, peer);
+        let mut other = valid.clone();
+        other.short_id = "987654321".into();
+        let mut changed = valid.clone();
+        changed.public_key = SecretKey::generate().public().to_string();
+        let mut missing = valid;
+        missing.public_key.clear();
+        for reply in [other, changed, missing] {
+            assert!(matches!(
+                checked_reply(sid, reply),
+                Err(ConnectError::Handshake(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn only_the_current_key_bound_lease_defers_a_directory_lookup_on_cache_miss() {
+        let peer = SecretKey::generate().public();
+        let (state, _) = loopback::mesh(peer, "123456789");
+        let cache = LanDiscoveryCache::new();
+        assert!(has_local_route(&state, &cache, peer, true));
+        assert!(!has_local_route(
+            &state,
+            &cache,
+            SecretKey::generate().public(),
+            true
+        ));
+        assert!(!has_local_route(&state, &cache, peer, false));
+        state.update(|s| s.network_route_mode = "standard".into());
+        assert!(!has_local_route(&state, &cache, peer, true));
+    }
+
+    #[tokio::test]
+    async fn signed_restart_supersedes_old_discovery_port_but_keeps_explicit_candidates() {
+        let peer = SecretKey::from_bytes(&[85; 32]).public();
+        let (state, _) = loopback::mesh(peer, "123456789");
+        let cache = LanDiscoveryCache::new();
+        let device = |port| {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            LanDevice {
+                id_b64: txt_id(&peer),
+                addr,
+                addrs: vec![addr],
+                name: String::new(),
+                platform: String::new(),
+                short_id: String::new(),
+            }
+        };
+        let now = Instant::now();
+        cache.upsert_batch(vec![device(49001)], None, now, 0);
+        assert!(cache.upsert_gnb_batch(cache.gnb_epoch(), vec![device(49002)], None, now, 0));
+        let explicit = EndpointAddr::from_parts(peer, [TransportAddr::Ip(device(49003).addr)]);
+        let result = resolve_gnb_direct_endpoint_addr(&state, &cache, "", &explicit, None)
+            .await
+            .unwrap();
+        assert_eq!(result.ip_addrs().count(), 2);
+        assert!(result.ip_addrs().any(|a| *a == device(49002).addr));
+        assert!(result.ip_addrs().any(|a| *a == device(49003).addr));
+    }
+
+    #[test]
+    fn cached_port_recovery_never_replays_authorization_or_refusals() {
+        use yq_core::protocol::RejectReason;
+        assert!(CachedLease::may_retry(&ConnectError::Timeout, false));
+        assert!(!CachedLease::may_retry(
+            &ConnectError::Transport("closed".into()),
+            true
+        ));
+        for error in [
+            ConnectError::AuthorizeTimeout,
+            ConnectError::Rejected(RejectReason::BadToken),
+            ConnectError::PasswordRequired,
+            ConnectError::Busy,
+            ConnectError::Expired,
+            ConnectError::Handshake("cancelled".into()),
+        ] {
+            assert!(!CachedLease::may_retry(&error, false));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_scan_must_be_signed_current_and_precede_quic() {
+        let peer = SecretKey::generate().public();
+        let old = EndpointAddr::from_parts(
+            peer,
+            [TransportAddr::Ip(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                49001,
+            )))],
+        );
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 49002));
+        for case in ["lan", "old", "reset", "generation", "connected", "current"] {
+            let (state, _) = loopback::mesh(peer, "123456789");
+            let cache = LanDiscoveryCache::new();
+            let observed = CachedLease {
+                epoch: cache.gnb_epoch(),
+                generation: state.lock().gnb.generation,
+                ip: Ipv4Addr::LOCALHOST,
+            };
+            let connected = AtomicBool::new(false);
+            let deadline = tokio::time::Instant::now() + GNB_DIRECT_DIAL_TIMEOUT;
+            let attempt = async {
+                let devices = vec![LanDevice {
+                    id_b64: txt_id(&peer),
+                    addr,
+                    addrs: vec![addr],
+                    name: String::new(),
+                    platform: String::new(),
+                    short_id: String::new(),
+                }];
+                if case == "reset" {
+                    cache.invalidate_gnb();
+                }
+                if case == "generation" {
+                    state.update(|s| s.gnb.generation += 1);
+                }
+                if case == "connected" {
+                    connected.store(true, Ordering::Relaxed);
+                }
+                let now = Instant::now();
+                if case == "lan" {
+                    cache.upsert_batch(devices, None, now, 0);
+                } else {
+                    let seen = if case == "old" {
+                        now - Duration::from_secs(1)
+                    } else {
+                        now
+                    };
+                    assert!(cache.upsert_gnb_batch(cache.gnb_epoch(), devices, None, seen, 0));
+                }
+                tokio::task::yield_now().await;
+                PortDecision::Finish(Ok(()))
+            };
+            let decision = observed
+                .follow_scan(&state, &cache, &old, &connected, deadline, attempt)
+                .await;
+            if case == "current" {
+                assert!(
+                    matches!(decision, PortDecision::Replace(fresh) if fresh.ip_addrs().next() == Some(&addr))
+                );
+            } else {
+                assert!(matches!(decision, PortDecision::Finish(Ok(()))), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_port_probe_does_not_cancel_a_slow_cached_handshake() {
+        let connected = AtomicBool::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let first = async {
+            rx.await.unwrap();
+            Ok(42)
+        };
+        let probe = async {
+            tx.send(()).unwrap();
+            None
+        };
+        let deadline = tokio::time::Instant::now() + GNB_DIRECT_DIAL_TIMEOUT;
+        let result = choose_port(first, &connected, probe, deadline).await;
+        assert!(matches!(result, PortDecision::Finish(Ok(42))));
+    }
+
+    #[tokio::test]
+    async fn a_changed_port_during_hello_cannot_repeat_the_authorization() {
+        let connected = AtomicBool::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let first = async {
+            rx.await.unwrap();
+            connected.store(true, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Err::<(), _>(ConnectError::Transport(
+                "lost during a password challenge".into(),
+            ))
+        };
+        let probe = async {
+            tx.send(()).unwrap();
+            while !connected.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+            Some(EndpointAddr::new(SecretKey::generate().public()))
+        };
+        let deadline = tokio::time::Instant::now() + GNB_DIRECT_DIAL_TIMEOUT;
+        let result = choose_port(first, &connected, probe, deadline).await;
+        assert!(matches!(
+            result,
+            PortDecision::Finish(Err(ConnectError::Transport(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_an_unanswered_dial_can_yield_to_a_verified_port() {
+        let connected = AtomicBool::new(false);
+        let fresh = EndpointAddr::new(SecretKey::generate().public());
+        let deadline = tokio::time::Instant::now() + GNB_DIRECT_DIAL_TIMEOUT;
+        let result = choose_port::<()>(
+            std::future::pending(),
+            &connected,
+            std::future::ready(Some(fresh.clone())),
+            deadline,
+        )
+        .await;
+        assert!(matches!(result, PortDecision::Replace(addr) if addr == fresh));
+
+        let result = choose_port::<()>(
+            std::future::ready(Err(ConnectError::Transport("lost".into()))),
+            &connected,
+            std::future::ready(Some(fresh.clone())),
+            deadline,
+        )
+        .await;
+        assert!(matches!(result, PortDecision::Replace(addr) if addr == fresh));
+
+        let result = choose_port::<()>(
+            std::future::ready(Err(ConnectError::Busy)),
+            &connected,
+            async { panic!("a refusal must not start a new probe") },
+            deadline,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            PortDecision::Finish(Err(ConnectError::Busy))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cached_lease_refresh_requires_a_signed_new_port_in_the_same_room() {
+        use tokio::sync::watch;
+        use yq_core::discovery::{BeaconIdentity, bind_beacon_responder};
+
+        let key = SecretKey::generate();
+        let peer = key.public();
+        let local = SecretKey::generate().public();
+        let (state, _) = loopback::mesh(peer, "123456789");
+        let cache = LanDiscoveryCache::new();
+        let stale = SocketAddr::from((Ipv4Addr::LOCALHOST, 49001));
+        cache.upsert_batch(
+            vec![LanDevice {
+                id_b64: txt_id(&peer),
+                addr: stale,
+                addrs: vec![stale],
+                name: String::new(),
+                platform: String::new(),
+                short_id: String::new(),
+            }],
+            Some(&local),
+            Instant::now(),
+            0,
+        );
+        let seed = EndpointAddr::new(peer);
+        let (old, lease) = resolve_overlay(&state, &cache, &seed, Some(&local))
+            .await
+            .unwrap();
+        assert!(
+            resolve_overlay(&state, &cache, &old, Some(&local))
+                .await
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let (_identity, rx) = watch::channel(Some(BeaconIdentity {
+            quic_port: 49002,
+            name: "Restarted".into(),
+            platform: "windows".into(),
+            short_id: "123456789".into(),
+        }));
+        let (stop, shutdown) = watch::channel(false);
+        let (beacon, task) =
+            bind_beacon_responder("127.0.0.1:0".parse().unwrap(), key, rx, shutdown)
+                .await
+                .unwrap();
+        let fresh = lease
+            .unwrap()
+            .refresh_port(&state, &cache, &old, local, beacon.port())
+            .await
+            .unwrap();
+        assert_eq!(fresh.id, peer);
+        assert_eq!(
+            fresh.ip_addrs().copied().collect::<Vec<_>>(),
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 49002))]
+        );
+        let current = || CachedLease {
+            epoch: cache.gnb_epoch(),
+            generation: state.lock().gnb.generation,
+            ip: Ipv4Addr::LOCALHOST,
+        };
+        assert!(
+            current()
+                .refresh_port(&state, &cache, &fresh, local, beacon.port())
+                .await
+                .is_none()
+        );
+        let previous = current();
+        cache.invalidate_gnb();
+        assert!(
+            previous
+                .refresh_port(&state, &cache, &old, local, beacon.port())
+                .await
+                .is_none()
+        );
+        state.update(|s| s.gnb.lease_peers = Default::default());
+        assert!(
+            current()
+                .refresh_port(&state, &cache, &old, local, beacon.port())
+                .await
+                .is_none()
+        );
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn cached_socket_is_a_dial_candidate_but_never_a_verified_upgrade() {
@@ -756,20 +1493,25 @@ mod tests {
         let fallback_called = Arc::new(AtomicBool::new(false));
         let fb_flag = Arc::clone(&fallback_called);
         let t0 = Instant::now();
-        let res = dial_gnb_first_or_fallback(
-            Some(&gnb_node),
-            Some(&gnb_addr),
+        let res = match dial_path(
+            &gnb_node,
+            &gnb_addr,
+            None,
             caps,
             permission::VIEW,
             None,
             None,
+            our_features(),
             || {},
-            move || async move {
+        )
+        .await
+        {
+            Err(err) if err.is_transient() => {
                 fb_flag.store(true, Ordering::Release);
                 Err(ConnectError::Busy)
-            },
-        )
-        .await;
+            }
+            result => result,
+        };
         let elapsed = t0.elapsed();
         let _ = gnb_node.endpoint.close().await;
 
@@ -825,20 +1567,40 @@ mod tests {
         let stale_lan_addr = lan_endpoint_addr(&stale_lan_device).unwrap();
 
         let t0 = Instant::now();
-        let outcome = dial_lan_with_directory_fallback(
-            &AppState::default(),
-            &net.relay,
-            Some(&net.direct),
-            stale_lan_addr,
-            Some(&net.short_id),
-            Some(&net.handle),
+        // Exercise legacy relay transport independently of application policy.
+        let outcome = match dial_path(
+            &net.direct,
+            &stale_lan_addr,
+            None,
             loopback::caps(),
             permission::VIEW,
             None,
             None,
+            our_features(),
             || {},
         )
-        .await;
+        .await
+        {
+            Err(err) if err.is_transient() => {
+                let fresh = refresh_peer(stale_lan_addr.id, &net.handle, &net.short_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                dial_path(
+                    &net.relay,
+                    &fresh,
+                    None,
+                    loopback::caps(),
+                    permission::VIEW,
+                    None,
+                    None,
+                    our_features(),
+                    || {},
+                )
+                .await
+            }
+            result => result,
+        };
         let elapsed = t0.elapsed();
 
         let accepted = accept_task.await.unwrap().unwrap();
@@ -988,7 +1750,7 @@ mod tests {
         state.update(|s| s.network_route_mode = "standard".into());
         filter_dial_addrs(&state, &mut addr);
         assert_eq!(addr.ip_addrs().copied().collect::<Vec<_>>(), vec![physical]);
-        assert_eq!(addr.relay_urls().count(), 1);
+        assert_eq!(addr.relay_urls().count(), 0);
         let settings = yq_core::settings::SettingsFile {
             network_route_mode: "standard".into(),
             ..Default::default()

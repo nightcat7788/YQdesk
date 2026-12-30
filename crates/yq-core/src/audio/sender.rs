@@ -424,6 +424,10 @@ fn capture_loop<C: AudioCapture>(
     chunks: mpsc::Sender<AudioChunk>,
     stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    // Keep the blocking capture poll responsive under CPU load. Restore
+    // the pool worker before it can accept unrelated work, even on error.
+    #[cfg(windows)]
+    let _priority = crate::thread_priority::PriorityGuard::audio();
     let mut failures = 0u32;
     while !*stop.borrow() {
         match capture.next_chunk(CAPTURE_POLL) {
@@ -906,6 +910,7 @@ mod tests {
             .expect("the capture thread stopped before sending a chunk");
         assert_eq!(chunk.samples.len(), 1920);
         let elapsed = started.elapsed();
+        println!("audio turnaround us {}", elapsed.as_micros());
         assert!(
             elapsed < Duration::from_millis(30),
             "a quiet poll must turn around without an extra sleep; the post-silence chunk took \

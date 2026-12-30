@@ -1,5 +1,3 @@
-import 'dart:ui' show ImageFilter;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
@@ -30,7 +28,7 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
     final displayBadge = displays.length > 1
         ? '屏${(activeIdx >= 0 ? activeIdx : 0) + 1}/${displays.length}'
         : (session.peerLabel.isNotEmpty ? session.peerLabel : '远端桌面');
-    final rttText = session.rttMs > 0 ? '${session.rttMs}ms' : '--';
+    final route = session.activeRoute;
 
     return Positioned(
       top: 56,
@@ -61,11 +59,10 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(999),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                  child: RepaintBoundary(
                     child: Material(
                       key: const Key('snug_top_capsule'),
-                      color: const Color(0xDC17181B),
+                      color: YqTheme.uuPanelSurface,
                       borderRadius: BorderRadius.circular(999),
                       child: Container(
                         height: 40,
@@ -73,23 +70,20 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
-                            color: const Color(0xFF2A2C32),
+                            color: YqPalette.dark.border,
                             width: 1.0,
                           ),
                         ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Semantics(
-                              label: session.resolvedLinkLabel,
-                              child: Container(
-                                key: const Key('snug_route_indicator'),
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  color: session.activeRoute.badgeColor,
-                                  shape: BoxShape.circle,
-                                ),
+                            Container(
+                              key: const Key('snug_route_indicator'),
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(
+                                color: route.badgeColor,
+                                shape: BoxShape.circle,
                               ),
                             ),
                             const SizedBox(width: 7),
@@ -99,17 +93,19 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                  color: Color(0xFFF4F4F5),
+                                  color: Color(0xFFE9EEF5),
                                   fontSize: 12,
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ),
                             const SizedBox(width: 6),
+                            // The floating HUD already shows live latency.
                             Text(
-                              rttText,
-                              style: YqTheme.monoStyle(
-                                color: const Color(0xFFA1A1AA),
+                              route.connectionLabel,
+                              key: const Key('snug_route_label'),
+                              style: TextStyle(
+                                color: route.badgeColor,
                                 fontSize: 11,
                                 fontWeight: FontWeight.w600,
                               ),
@@ -128,21 +124,21 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
                                 ),
                                 decoration: BoxDecoration(
                                   color: isDataSaver
-                                      ? const Color(0x2A10B981)
-                                      : const Color(0x33EA580C),
+                                      ? const Color(0x2A65A795)
+                                      : const Color(0x33476997),
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
                                     color: isDataSaver
-                                        ? const Color(0xFF10B981)
-                                        : const Color(0xFFEA580C),
+                                        ? YqTheme.emerald
+                                        : YqTheme.primary,
                                   ),
                                 ),
                                 child: Text(
                                   isDataSaver ? '省流' : '满血',
                                   style: TextStyle(
                                     color: isDataSaver
-                                        ? const Color(0xFF34D399)
-                                        : const Color(0xFFFDBA74),
+                                        ? YqTheme.emeraldBright
+                                        : YqPalette.dark.navActiveFg,
                                     fontSize: 10.5,
                                     fontWeight: FontWeight.w800,
                                   ),
@@ -221,11 +217,10 @@ class YqMobileSnugThumbDock extends StatelessWidget {
               ),
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(14),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: RepaintBoundary(
                   child: Material(
                     key: const Key('narrow_touch_controls_pill'),
-                    color: const Color(0xE017181B),
+                    color: YqTheme.uuPanelSurface,
                     borderRadius: BorderRadius.circular(14),
                     child: Container(
                       height: 44,
@@ -233,7 +228,7 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(
-                          color: const Color(0xFF2A2C32),
+                          color: YqPalette.dark.border,
                           width: 1.0,
                         ),
                       ),
@@ -246,7 +241,7 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                                   ? Icons.mouse_rounded
                                   : Icons.touch_app_rounded,
                               label: isPointer ? '指针' : '直点',
-                              accent: const Color(0xFF34D399),
+                              accent: YqTheme.emeraldBright,
                               onTap: onToggleTouchMode,
                             ),
                           ),
@@ -256,8 +251,8 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                               icon: Icons.zoom_in_rounded,
                               label: zoomLabel,
                               accent: zoomActive
-                                  ? const Color(0xFFF97316)
-                                  : const Color(0xFFE4E4E7),
+                                  ? YqTheme.primaryHover
+                                  : const Color(0xFFDFE6EF),
                               active: zoomActive,
                               onTap: onCycleZoom,
                             ),
@@ -275,8 +270,8 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                                         : Icons.keyboard_alt_outlined,
                                     label: softKeyboardOpen ? '收起' : '键盘',
                                     accent: softKeyboardOpen
-                                        ? const Color(0xFFFB923C)
-                                        : const Color(0xFFFDE68A),
+                                        ? YqTheme.primaryHover
+                                        : YqPalette.dark.warnFg,
                                     active: softKeyboardOpen,
                                     onTap: onToggleSoftKeyboard!,
                                   ),
@@ -287,7 +282,7 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                                 key: const Key('narrow_keybar_btn'),
                                 icon: Icons.keyboard_command_key_rounded,
                                 label: '按键',
-                                accent: const Color(0xFFFDBA74),
+                                accent: YqPalette.dark.navActiveFg,
                                 onTap: onToggleVirtualKeybar,
                               ),
                             ),
@@ -296,7 +291,7 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                                 key: const Key('snug_right_click_btn'),
                                 icon: Icons.ads_click_rounded,
                                 label: '右键',
-                                accent: const Color(0xFFE4E4E7),
+                                accent: const Color(0xFFDFE6EF),
                                 onTap: onRightClick,
                               ),
                             ),
@@ -339,7 +334,7 @@ class _SnugDockBtn extends StatelessWidget {
       child: Container(
         margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
         decoration: BoxDecoration(
-          color: active ? const Color(0x29EA580C) : Colors.transparent,
+          color: active ? const Color(0x29476997) : Colors.transparent,
           borderRadius: BorderRadius.circular(10),
         ),
         child: Row(
@@ -353,7 +348,7 @@ class _SnugDockBtn extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                  color: Color(0xFFF4F4F5),
+                  color: Color(0xFFE9EEF5),
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
                 ),

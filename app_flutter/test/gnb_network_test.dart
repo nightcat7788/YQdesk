@@ -70,6 +70,41 @@ Future<YqFfiBridge> _pump(
 }
 
 void main() {
+  testWidgets(
+    'device filter follows live GNB connectivity, not assigned addresses',
+    (tester) async {
+      const pending = YqDeviceItem(
+        id: '567123432',
+        name: '待确认的 Mac',
+        platform: 'macos',
+        online: true,
+        controlled: false,
+        gnbIp: '10.199.0.3',
+        gnbDirect: false,
+      );
+      final bridge = await _pump(
+        tester,
+        _state.copyWith(devices: const [_device, pending]),
+      );
+      await tester.tap(find.byKey(const Key('nav_item_devices')));
+      await tester.pumpAndSettle();
+      expect(find.text('GNB 可用 (1)'), findsOneWidget);
+      expect(find.text(pending.name), findsOneWidget);
+      await tester.tap(find.byKey(const Key('devices_filter_gnb')));
+      await tester.pumpAndSettle();
+      expect(find.text(pending.name), findsNothing);
+      expect(find.text(_device.name), findsOneWidget);
+      bridge.setMockState(bridge.state.copyWith(gnb: const YqGnbState()));
+      await tester.pumpAndSettle();
+      expect(find.text('GNB 可用 (0)'), findsOneWidget);
+      expect(find.text(_device.name), findsNothing);
+      await tester.tap(find.byKey(const Key('devices_filter_all')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('devices_filter_gnb')), findsNothing);
+      expect(find.text(_device.name), findsOneWidget);
+    },
+  );
+
   test('A subnet, notice or name is not evidence of a session path', () {
     expect(
       const YqSessionState(
@@ -222,6 +257,7 @@ void main() {
     expect(find.byKey(_connectKey), findsOneWidget);
     expect(bridge.mockDispatchedCommands, isEmpty);
     expect(bridge.state.networkRouteMode, 'auto');
+    expect(find.text('GNB 跨网'), findsOneWidget);
     await tester.tap(find.byKey(const Key('gnb_refresh_status')));
     await tester.pumpAndSettle();
     expect(bridge.mockDispatchedCommands.single['op'], 'gnb_refresh');
@@ -260,7 +296,8 @@ void main() {
       expect(find.byKey(_connectKey), findsNothing);
       await tester.tap(find.byKey(const Key('nav_item_gnb')));
       await tester.pumpAndSettle();
-      expect(find.text('标准连接已启用'), findsOneWidget);
+      expect(find.text('仅使用局域网直连'), findsOneWidget);
+      expect(find.text('局域网直连'), findsOneWidget);
       expect(find.byKey(_connectKey), findsNothing);
       await tester.tap(find.byKey(const Key('gnb_setup')));
       await tester.pumpAndSettle();
@@ -284,11 +321,30 @@ void main() {
       bridge.clearMockInputLogs();
       await tester.tap(find.byKey(const Key('gnb_setup')));
       await tester.pumpAndSettle();
+      expect(find.textContaining('本机缺少 GNB 组件'), findsOneWidget);
       final y = tester.getTopLeft(find.byKey(const Key('network_gnb_card'))).dy;
       expect(y, inInclusiveRange(0, 300));
       expect(bridge.mockDispatchedCommands, isEmpty);
     },
   );
+
+  testWidgets('Unavailable GNB explains LAN-only access in settings', (
+    tester,
+  ) async {
+    final bridge = await _pump(
+      tester,
+      _state.copyWith(gnb: const YqGnbState()),
+    );
+    bridge.clearMockInputLogs();
+    await tester.tap(find.byKey(const Key('nav_item_settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings_tab_network')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('目前只能使用局域网直连'), findsOneWidget);
+    expect(find.byKey(const Key('route_mode_configure_gnb')), findsNothing);
+    expect(bridge.state.networkRouteMode, 'gnb_first');
+    expect(bridge.mockDispatchedCommands, isEmpty);
+  });
 
   for (final mode in [ThemeMode.light, ThemeMode.dark]) {
     testWidgets('Narrow GNB list, search and status updates in $mode', (

@@ -54,6 +54,16 @@ pub const FEATURE_ULTRA_FILE_TRANSFER: u64 = 1 << 19;
 /// This build supports WebRTC P2P signaling relay for browser direct-upgrade
 /// sessions (gracefully falling back to HTTP/WebCodecs stream when unavailable).
 pub const FEATURE_WEBRTC_P2P: u64 = 1 << 20;
+/// Controller opt-in only. A host may acknowledge the first successful
+/// keyboard or pointer injection without forwarding input data.
+pub const FEATURE_INPUT_RECEIPT: u64 = 1 << 21;
+
+/// Host-specific capabilities, announced after authentication only. A
+/// directory label is a UI hint and never grants screen or input access.
+pub const FEATURE_MAC_HOST: u64 = 1 << 22;
+pub const FEATURE_MAC_SCREEN: u64 = 1 << 23;
+pub const FEATURE_MAC_INPUT: u64 = 1 << 24;
+pub const FEATURE_MAC_UNAVAILABLE: u64 = 1 << 25;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -127,6 +137,18 @@ impl PeerFeatures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_host_permissions_require_an_explicit_announcement() {
+        let mac =
+            FEATURE_MAC_HOST | FEATURE_MAC_SCREEN | FEATURE_MAC_INPUT | FEATURE_MAC_UNAVAILABLE;
+        assert_eq!(mac.count_ones(), 4);
+        assert_eq!(mac & (our_features() | FEATURE_INPUT_RECEIPT), 0);
+        let view = PeerFeatures::from_bits(FEATURE_MAC_HOST | FEATURE_MAC_SCREEN);
+        assert!(view.has(FEATURE_MAC_HOST | FEATURE_MAC_SCREEN));
+        assert!(!view.has(FEATURE_MAC_INPUT));
+        assert!(!view.has(FEATURE_MAC_UNAVAILABLE));
+    }
 
     #[test]
     fn has_reads_single_bits_and_combinations() {

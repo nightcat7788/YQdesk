@@ -22,7 +22,9 @@ use yq_core::transport::controlled::{PasswordAttemptError, PasswordVerifier};
 use yq_core::transport::controller::PasswordInput;
 use yq_core::transport::keys::{NodeKey, load_or_create};
 
-use crate::state::{RecentDeviceSnapshot, TrustedDeviceSnapshot, group_thin_id, unix_ms_now};
+use crate::state::{
+    AccountSnapshot, RecentDeviceSnapshot, TrustedDeviceSnapshot, group_thin_id, unix_ms_now,
+};
 
 #[cfg(windows)]
 use yq_platform_windows::dpapi::DpapiFileStore;
@@ -85,15 +87,16 @@ pub fn effective_registration_code(server_url: &str, reg_code: &str) -> String {
 /// `settings.json` does not exist yet) and seamlessly migrating legacy raw-IP
 /// `http://107.172.127.175:8710` installations (including `account.json` and
 /// `account_peers.json`) to `https://desktop.homedns.net`.
-pub fn load_or_seed_builtin_settings(data_dir: &Path) -> SettingsFile {
+pub(crate) fn load_startup_settings(data_dir: &Path) -> (SettingsFile, AccountSnapshot) {
     let _guard = lock_settings_rmw();
     let settings_exists = data_dir.join("settings.json").exists();
     let Ok(store) = SettingsStore::open(data_dir) else {
-        return SettingsFile {
+        let settings = SettingsFile {
             server_url: BUILTIN_SERVER_URL.to_owned(),
             registration_code: BUILTIN_REGISTRATION_CODE.to_owned(),
             ..SettingsFile::default()
         };
+        return (settings, AccountSnapshot::default());
     };
     let mut settings = store.load().unwrap_or_default();
     let mut changed = false;
@@ -121,22 +124,31 @@ pub fn load_or_seed_builtin_settings(data_dir: &Path) -> SettingsFile {
 
     // Migrate any persisted account session / trusted peers from legacy raw IP
     // to `https://desktop.homedns.net` so logged-in accounts keep working seamlessly.
-    if let Ok(acct_store) = AccountSessionStore::open(data_dir)
-        && let Ok(mut acct) = acct_store.load()
-        && is_legacy_builtin_url(&acct.server_url)
-    {
-        acct.server_url = BUILTIN_SERVER_URL.to_owned();
-        let _ = acct_store.save(&acct);
-    }
-    if let Ok(peers_store) = AccountPeersStore::open(data_dir)
-        && let Ok(mut peers) = peers_store.load()
-        && is_legacy_builtin_url(&peers.server_url)
-    {
-        peers.server_url = BUILTIN_SERVER_URL.to_owned();
-        let _ = peers_store.save(&peers);
-    }
-
-    settings
+    let session = AccountSessionStore::open(data_dir)
+        .and_then(|store| {
+            let mut session = store.load()?;
+            if is_legacy_builtin_url(&session.server_url) {
+                session.server_url = BUILTIN_SERVER_URL.to_owned();
+                let _ = store.save(&session);
+            }
+            Ok(session)
+        })
+        .unwrap_or_default();
+    let peers = AccountPeersStore::open(data_dir)
+        .and_then(|store| {
+            let mut peers = store.load()?;
+            if is_legacy_builtin_url(&peers.server_url) {
+                peers.server_url = BUILTIN_SERVER_URL.to_owned();
+                let _ = store.save(&peers);
+            }
+            Ok(peers)
+        })
+        .unwrap_or_default();
+    // The migration has already read all three files. Keep just the
+    // projection required for the first UI snapshot, never authorization.
+    let mut account = AccountSnapshot::default();
+    crate::account_host::project_account(&mut account, &settings, session, peers);
+    (settings, account)
 }
 
 static SETTINGS_RMW_LOCK: Mutex<()> = Mutex::new(());
@@ -508,6 +520,12 @@ pub fn load_security(data_dir: &Path) -> SecuritySettings {
     let file = SettingsStore::open(data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
+    security_from_settings(data_dir, &file)
+}
+
+/// Startup has already loaded the migrated settings. Password rotation
+/// remains a separate store and is always read from disk.
+pub(crate) fn security_from_settings(data_dir: &Path, file: &SettingsFile) -> SecuritySettings {
     let refresh = PasswordStoreFile::open(data_dir)
         .and_then(|s| s.load())
         .ok()
@@ -832,6 +850,53 @@ impl DirectoryHandle {
 mod builtin_server_tests {
     use super::*;
     use yq_core::settings::{AccountPeersFile, AccountSessionFile};
+
+    fn load_or_seed_builtin_settings(data_dir: &Path) -> SettingsFile {
+        load_startup_settings(data_dir).0
+    }
+
+    #[test]
+    fn startup_projects_account_flags_without_retaining_secrets_or_peer_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        SettingsStore::open(dir)
+            .unwrap()
+            .save(&SettingsFile {
+                account_auto_trust: false,
+                account_require_password: true,
+                ..SettingsFile::default()
+            })
+            .unwrap();
+        let sessions = AccountSessionStore::open(dir).unwrap();
+        sessions
+            .save(&AccountSessionFile {
+                username: "owner".into(),
+                session_token: "session-marker".into(),
+                device_bound: true,
+                ..AccountSessionFile::default()
+            })
+            .unwrap();
+        AccountPeersStore::open(dir)
+            .unwrap()
+            .save(&AccountPeersFile {
+                peer_endpoint_ids: vec!["private-peer-marker".into()],
+                ..AccountPeersFile::default()
+            })
+            .unwrap();
+        let (_, account) = load_startup_settings(dir);
+        assert!(account.logged_in && account.this_device_bound);
+        assert_eq!(account.username, "owner");
+        assert_eq!(account.peer_count, 1);
+        assert!(!account.auto_trust_peers && account.require_password);
+        let json = serde_json::to_string(&account).unwrap();
+        assert!(!json.contains("session-marker") && !json.contains("private-peer-marker"));
+
+        sessions.clear().unwrap();
+        let (_, logged_out) = load_startup_settings(dir);
+        assert!(!logged_out.logged_in && !logged_out.this_device_bound);
+        assert!(logged_out.username.is_empty());
+        assert_eq!(logged_out.peer_count, 0);
+    }
 
     #[test]
     fn fresh_install_seeds_builtin_https_server_and_preserves_explicit_overrides() {

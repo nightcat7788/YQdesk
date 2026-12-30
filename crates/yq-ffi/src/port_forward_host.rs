@@ -2,7 +2,7 @@
 //! live listener status projection.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -53,11 +53,16 @@ fn saved_to_snapshot(r: &SavedPortForwardRule) -> PortForwardRuleSnapshot {
 }
 
 /// Loads saved port-forwarding rules from `settings.json` into `AppState`.
-pub fn sync_port_forwards_from_disk(data_dir: &Path, state: &Arc<AppState>) {
+#[cfg(test)]
+fn sync_port_forwards_from_disk(data_dir: &std::path::Path, state: &Arc<AppState>) {
     let rules = SettingsStore::open(data_dir)
         .and_then(|s| s.load())
         .map(|f| f.port_forwards)
         .unwrap_or_default();
+    sync_port_forwards(&rules, state);
+}
+
+pub(crate) fn sync_port_forwards(rules: &[SavedPortForwardRule], state: &AppState) {
     let snaps: Vec<PortForwardRuleSnapshot> = rules.iter().map(saved_to_snapshot).collect();
     state.update(|s| s.port_forwards = snaps);
 }
@@ -172,6 +177,9 @@ impl PortForwardCoordinator {
     /// Projects live listener stats (`boundPort`, `activeConns`, `txBytes`,
     /// `rxBytes`, `error`) into `AppStateSnapshot.port_forwards`.
     pub fn refresh_state_counters(&self) {
+        if self.state.lock().port_forwards.is_empty() {
+            return;
+        }
         let guard = self.lock_inner();
         let statuses: HashMap<String, _> = guard
             .handles
@@ -181,21 +189,33 @@ impl PortForwardCoordinator {
         let errors = guard.errors.clone();
         drop(guard);
 
-        self.state.update(|s| {
-            for rule in &mut s.port_forwards {
-                if let Some(st) = statuses.get(&rule.id) {
+        let mut state = self.state.lock();
+        for index in 0..state.port_forwards.len() {
+            let rule = &state.port_forwards[index];
+            if let Some(st) = statuses.get(&rule.id) {
+                if rule.bound_port != st.bound_port
+                    || rule.active_conns != st.active_conns
+                    || rule.tx_bytes != st.total_bytes_tx
+                    || rule.rx_bytes != st.total_bytes_rx
+                    || rule.error != st.last_error
+                {
+                    let rule = &mut state.port_forwards[index];
                     rule.bound_port = st.bound_port;
                     rule.active_conns = st.active_conns;
                     rule.tx_bytes = st.total_bytes_tx;
                     rule.rx_bytes = st.total_bytes_rx;
-                    rule.error = st.last_error.clone();
-                } else {
+                    rule.error.clone_from(&st.last_error);
+                }
+            } else {
+                let error = errors.get(&rule.id).map(String::as_str).unwrap_or_default();
+                if rule.bound_port != 0 || rule.active_conns != 0 || rule.error != error {
+                    let rule = &mut state.port_forwards[index];
                     rule.bound_port = 0;
                     rule.active_conns = 0;
-                    rule.error = errors.get(&rule.id).cloned().unwrap_or_default();
+                    rule.error = error.to_owned();
                 }
             }
-        });
+        }
     }
 
     pub fn add_rule(

@@ -165,10 +165,12 @@ async fn initial_rtt_and_ack_frequency_are_additive() {
         )
         .unwrap();
 
-        let start = tokio::time::Instant::now();
-        for i in 0..FRAMES {
+        // Each push represents a new capture. If this task was descheduled,
+        // do not replay missed ticks back-to-back into the latest-frame slot:
+        // it intentionally coalesces such bursts before sequence assignment.
+        for _ in 0..FRAMES {
             control.push_frame();
-            tokio::time::sleep_until(start + Duration::from_millis(16) * (i as u32 + 1)).await;
+            tokio::time::sleep(Duration::from_millis(16)).await;
         }
         // The last frame is pushed mid-flight; give it a bounded wait for
         // its decode instead of a fixed drain, so the count below stays
@@ -185,9 +187,10 @@ async fn initial_rtt_and_ack_frequency_are_additive() {
         .await;
         assert!(
             drained.is_ok(),
-            "the {} frames did not all decode within 5 s: {:?}",
+            "the {} frames did not all decode within 5 s: {:?}, sender: {:?}",
             FRAMES,
-            receiver.snapshot.borrow().report
+            receiver.snapshot.borrow().report,
+            sender.snapshot.borrow().clone()
         );
         let report = receiver.snapshot.borrow().report.clone();
 

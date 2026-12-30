@@ -261,10 +261,10 @@ impl std::fmt::Debug for PasswordInput {
 }
 
 /// What the dial aims at: a ticket's address — the pairing flow, whose
-/// `Hello` carries the ticket's token and whose expiry the caller checked
+/// `Hello` carries the ticket's token and whose expiry is checked
 /// before dialing — or a directory / LAN / short-id address, which has no
 /// ticket: the all-zero `Hello` token and no expiry check.
-enum DialTarget<'a> {
+pub enum DialTarget<'a> {
     Ticket(&'a Ticket),
     Addr(&'a EndpointAddr),
 }
@@ -387,16 +387,7 @@ pub async fn connect_controller_within(
     on_authorizing: impl FnOnce() + Send,
     announce_features: u64,
 ) -> Result<ControllerSession, ConnectError> {
-    // Expiry is checked before any network activity: an expired ticket never
-    // dials.
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| TicketError::Clock)?
-        .as_millis() as u64;
-    if ticket.is_expired(now_ms) {
-        return Err(ConnectError::Expired);
-    }
-    dial_and_handshake(
+    connect_controller_observed_within(
         node,
         DialTarget::Ticket(ticket),
         caps,
@@ -405,6 +396,7 @@ pub async fn connect_controller_within(
         None,
         connect_timeout,
         authorize_wait,
+        || {},
         on_authorizing,
         announce_features,
     )
@@ -477,7 +469,7 @@ pub async fn connect_controller_addr_within(
     authorize_timeout: Duration,
     announce_features: u64,
 ) -> Result<ControllerSession, ConnectError> {
-    dial_and_handshake(
+    connect_controller_observed_within(
         node,
         DialTarget::Addr(addr),
         caps,
@@ -486,6 +478,7 @@ pub async fn connect_controller_addr_within(
         password,
         connect_timeout,
         authorize_timeout,
+        || {},
         on_authorizing,
         announce_features,
     )
@@ -497,10 +490,11 @@ pub async fn connect_controller_addr_within(
 /// The dial through the first non-challenge reply share one deadline, taken
 /// before dialing; waiting out the remote's user prompt is bounded by
 /// `authorize_wait` on its own. The dial target decides the `Hello`'s token
-/// (the ticket's, or [`ZERO_TOKEN`] on the address path — which has no
-/// expiry check; the ticket caller checked it before dialing).
+/// (the ticket's, or [`ZERO_TOKEN`] on the address path). `on_connected`
+/// runs synchronously once QUIC succeeds, before pinning or sending Hello.
+/// A route refresh must stop at this point to avoid replaying a prompt.
 #[allow(clippy::too_many_arguments)]
-async fn dial_and_handshake(
+pub async fn connect_controller_observed_within(
     node: &NodeEndpoint,
     target: DialTarget<'_>,
     caps: Capabilities,
@@ -509,12 +503,24 @@ async fn dial_and_handshake(
     password: Option<&PasswordInput>,
     connect_timeout: Duration,
     authorize_wait: Duration,
+    on_connected: impl FnOnce() + Send,
     on_authorizing: impl FnOnce() + Send,
     announce_features: u64,
 ) -> Result<ControllerSession, ConnectError> {
-    let (dial_addr, token) = match target {
-        DialTarget::Ticket(ticket) => (ticket.addr.clone(), ticket.token),
-        DialTarget::Addr(addr) => (addr.clone(), ZERO_TOKEN),
+    let (dial_addr, token, password) = match target {
+        DialTarget::Ticket(ticket) => {
+            // Expiry is checked before any network activity: an expired ticket never
+            // dials.
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| TicketError::Clock)?
+                .as_millis() as u64;
+            if ticket.is_expired(now_ms) {
+                return Err(ConnectError::Expired);
+            }
+            (ticket.addr.clone(), ticket.token, None)
+        }
+        DialTarget::Addr(addr) => (addr.clone(), ZERO_TOKEN, password),
     };
     let deadline = tokio::time::Instant::now() + connect_timeout;
     let first = tokio::time::timeout_at(deadline, async {
@@ -523,6 +529,8 @@ async fn dial_and_handshake(
             .connect(dial_addr, ALPN)
             .await
             .map_err(|e| ConnectError::Transport(e.to_string()))?;
+
+        on_connected();
 
         // Identity pinning before anything is said on the wire: a machine whose
         // public key changed since the last visit is not talked to at all.
@@ -947,7 +955,7 @@ pub use controller_uni::{SHARD_QUEUE, ShardStream};
 /// Datagram send failures never end the task: datagrams are allowed to
 /// drop, the first one is warned about.
 async fn input_writer(
-    mut rx: mpsc::UnboundedReceiver<InputEvent>,
+    mut rx: InputReceiver,
     mut send: SendStream,
     conn: Connection,
     moves_on_datagrams: bool,
@@ -967,6 +975,10 @@ async fn input_writer(
             _ => None,
         };
         tokio::select! {
+            // When the writer wakes late, a queued move or ReleaseAll
+            // supersedes the expired timer. Still observe closure first.
+            biased;
+            _ = conn.closed() => return,
             event = rx.recv() => match event {
                 Some(event) => {
                     if let InputKind::MouseMove { .. } = event.kind {
@@ -993,7 +1005,8 @@ async fn input_writer(
                             {
                                 return;
                             }
-                            last_move_sent = Some(now);
+                            // The write itself may have waited for credit.
+                            last_move_sent = Some(tokio::time::Instant::now());
                         } else {
                             // Too close to the last one: hold it back,
                             // superseding any earlier pending move.
@@ -1065,9 +1078,6 @@ async fn input_writer(
                     last_move_sent = Some(tokio::time::Instant::now());
                 }
             },
-            // The connection ended: drop the queue so `InputSender::send`
-            // reports `Closed`, then end.
-            _ = conn.closed() => return,
         }
     }
 }
@@ -1132,13 +1142,60 @@ impl Default for InputOptions {
 /// [`SessionError::Closed`].
 #[derive(Clone, Debug)]
 pub struct InputSender {
-    tx: mpsc::UnboundedSender<InputEvent>,
+    tx: mpsc::UnboundedSender<()>,
+    queue: std::sync::Weak<InputQueue>,
+}
+
+type InputQueue = Mutex<std::collections::VecDeque<InputEvent>>;
+
+struct InputReceiver {
+    ready: mpsc::UnboundedReceiver<()>,
+    queue: Arc<InputQueue>,
+}
+
+impl InputReceiver {
+    async fn recv(&mut self) -> Option<InputEvent> {
+        self.ready.recv().await?;
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
 }
 
 impl InputSender {
-    /// Queues one input event for the input writer task.
+    fn channel() -> (Self, InputReceiver) {
+        let (tx, ready) = mpsc::unbounded_channel();
+        let queue = Arc::new(InputQueue::default());
+        (
+            Self {
+                tx,
+                queue: Arc::downgrade(&queue),
+            },
+            InputReceiver { ready, queue },
+        )
+    }
+
+    /// Keep the leading and latest absolute positions of a queued burst.
+    /// During a blocked write this bounds cursor history before it reaches
+    /// the async writer. Every button, key, wheel and release is a barrier.
     pub fn send(&self, event: InputEvent) -> Result<(), SessionError> {
-        self.tx.send(event).map_err(|_| SessionError::Closed)
+        let queue = self.queue.upgrade().ok_or(SessionError::Closed)?;
+        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(event.kind, InputKind::MouseMove { .. })
+            && q.len() >= 2
+            && matches!(q[q.len() - 2].kind, InputKind::MouseMove { .. })
+            && let Some(last) = q.back_mut()
+            && matches!(last.kind, InputKind::MouseMove { .. })
+        {
+            *last = event;
+            return Ok(());
+        }
+        // One token per queue entry, including for cloned senders. Replacing
+        // the tail above does not add a token. Never hold the lock over I/O.
+        self.tx.send(()).map_err(|_| SessionError::Closed)?;
+        q.push_back(event);
+        Ok(())
     }
 }
 
@@ -1328,14 +1385,14 @@ impl ControllerSession {
                 .conn
                 .max_datagram_size()
                 .is_some_and(|max| max >= MOVE_DATAGRAM_LEN);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (sender, rx) = InputSender::channel();
         tokio::spawn(input_writer(
             rx,
             send,
             self.conn.clone(),
             moves_on_datagrams,
         ));
-        Ok(InputSender { tx })
+        Ok(sender)
     }
 
     /// Sends one clipboard message to the controlled machine on its own
@@ -1753,6 +1810,41 @@ mod tests {
     use crate::transport::{EndpointConfig, build_endpoint};
 
     #[tokio::test]
+    async fn a_parked_input_writer_retains_only_burst_edges_across_producers() {
+        let (a, mut rx) = InputSender::channel();
+        let b = a.clone();
+        let motion = |seq: u32| InputEvent {
+            seq,
+            t_ns: u64::from(seq),
+            kind: InputKind::MouseMove {
+                x: seq as u16,
+                y: 1,
+            },
+        };
+        for n in 0..50_000 {
+            if n % 2 == 0 { &a } else { &b }.send(motion(n)).unwrap();
+        }
+        a.send(InputEvent {
+            kind: InputKind::ReleaseAll,
+            ..motion(50_000)
+        })
+        .unwrap();
+        for n in 50_001..60_000 {
+            b.send(motion(n)).unwrap();
+        }
+        assert_eq!(rx.ready.len(), 5);
+        assert_eq!(rx.queue.lock().unwrap().len(), 5);
+        for seq in [0, 49_999, 50_000, 50_001, 59_999] {
+            let event = rx.recv().await.unwrap();
+            assert_eq!(event.seq, seq);
+            assert_eq!(matches!(event.kind, InputKind::ReleaseAll), seq == 50_000);
+        }
+        assert!(rx.ready.is_empty());
+        drop(rx);
+        assert!(matches!(b.send(motion(60_000)), Err(SessionError::Closed)));
+    }
+
+    #[tokio::test]
     async fn password_work_waits_for_a_slot_and_releases_it_before_returning() {
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
         let input = PasswordInput::new("test".into()).with_proof_slots(Arc::clone(&slots));
@@ -1774,7 +1866,7 @@ mod tests {
     /// 一对回环连接：`peer` 是发流的远端（测试手里握着它的发送端），
     /// `conn` 上挂被测的分派任务。两个端点都必须活在测试作用域里——掉了
     /// 最后一个句柄，端点就关了，连接也跟着断。
-    async fn loopback_pair() -> (Connection, NodeEndpoint, NodeEndpoint, Connection) {
+    pub(super) async fn loopback_pair() -> (Connection, NodeEndpoint, NodeEndpoint, Connection) {
         let peer = build_endpoint(&EndpointConfig {
             bind: Some("127.0.0.1:0".parse().unwrap()),
             accept: true,
@@ -1859,7 +1951,7 @@ mod tests {
     }
 
     /// 在 peer 连接上开一条完整的视频流：kind 字节、帧头、一字节负载。
-    async fn push_video(peer: &Connection, seq: u64) {
+    pub(super) async fn push_video(peer: &Connection, seq: u64) {
         let mut send = peer.open_uni().await.unwrap();
         send.write_all(&[StreamKind::Video as u8]).await.unwrap();
         send.write_all(&frame_header(seq, 1).encode())

@@ -7,9 +7,13 @@
 //! rung down — at ratio zero the wire is what it is without the codec.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use reed_solomon_erasure::galois_8::ReedSolomon;
+
+use crate::protocol::{FramePlan, MAX_DATA_SHARDS, MAX_TOTAL_SHARDS};
 
 /// A redundancy ratio: the numerator over the common denominator 32. The
 /// ladder is 0, 1, 2, 4, 8 — that is 0, 1/32, 1/16, 1/8, 1/4 of `k`.
@@ -191,31 +195,76 @@ pub enum FecError {
     Codec(String),
 }
 
-/// A thin shell over reed-solomon-erasure 6.0.0; the codec instance for a
-/// `(k, m)` pair is built once and cached. Both calls block, so the caller
-/// puts them on a blocking thread.
+/// Bound both layout metadata and the sum of generator matrix cells.
+/// All 48..=64 layouts at the top auto ratio fit together. Larger repair
+/// matrices make large cold layouts more expensive to retain under churn.
+const MAX_CACHED_LAYOUTS: usize = MAX_DATA_SHARDS;
+const MAX_MATRIX_CELLS: usize = 72 * 1024;
+
+fn matrix_cells(&(k, m): &(usize, usize)) -> usize {
+    k * (k + m)
+}
+
+struct CachedLayout {
+    codec: Arc<ReedSolomon>,
+    last_use: u64,
+}
+
+/// A thin shell over reed-solomon-erasure 6.0.0. Both calls block, so the
+/// caller puts them on a blocking thread.
 pub struct FecCodec {
     // galois_8::ReedSolomon is the alias `crate::ReedSolomon<Field>`: the
     // GF(2^8) codec, no generic of its own.
-    instances: Mutex<HashMap<(usize, usize), Arc<ReedSolomon>>>,
+    instances: Mutex<HashMap<(usize, usize), CachedLayout>>,
+    use_counter: AtomicU64,
 }
 
 impl FecCodec {
     pub fn new() -> Self {
         Self {
             instances: Mutex::new(HashMap::new()),
+            use_counter: AtomicU64::new(0),
         }
     }
 
-    /// The codec for `(k, m)`, built on first use.
+    /// The codec for `(k, m)`. Evict only on a miss, never on the hot path.
     fn instance(&self, k: usize, m: usize) -> Result<Arc<ReedSolomon>, FecError> {
         let mut cache = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = cache.get(&(k, m)) {
-            return Ok(hit.clone());
+        let last_use = self.use_counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(hit) = cache.get_mut(&(k, m)) {
+            hit.last_use = last_use;
+            return Ok(Arc::clone(&hit.codec));
         }
-        let codec = ReedSolomon::new(k, m).map_err(|_| FecError::Shards)?;
-        let codec = Arc::new(codec);
-        cache.insert((k, m), codec.clone());
+        // Building a large matrix must not block a concurrent hot repair.
+        drop(cache);
+        let codec = Arc::new(ReedSolomon::new(k, m).map_err(|_| FecError::Shards)?);
+        let mut cache = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        let last_use = self.use_counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(hit) = cache.get_mut(&(k, m)) {
+            hit.last_use = last_use;
+            return Ok(Arc::clone(&hit.codec));
+        }
+        let mut cells = cache.keys().map(matrix_cells).sum::<usize>() + matrix_cells(&(k, m));
+        let mut retired = Vec::new();
+        while cache.len() >= MAX_CACHED_LAYOUTS || cells > MAX_MATRIX_CELLS {
+            let (&oldest, _) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .expect("any valid GF(256) layout fits the matrix budget");
+            cells -= matrix_cells(&oldest);
+            retired.push(cache.remove(&oldest).unwrap());
+        }
+        cache.insert(
+            (k, m),
+            CachedLayout {
+                codec: Arc::clone(&codec),
+                last_use,
+            },
+        );
+        drop(cache);
+        // Free potentially large decode matrices outside the shared lock.
+        // Active repairs hold their own Arc and can finish normally.
+        drop(retired);
         Ok(codec)
     }
 
@@ -239,6 +288,52 @@ impl FecCodec {
             .map_err(|e| FecError::Codec(e.to_string()))
     }
 
+    /// Borrow the encoder's payload in place. Only a partial last shard needs
+    /// padding. Keep that scratch space after the parity so it can't leak
+    /// onto the wire, even when the next frame uses a different layout.
+    pub(super) fn encode_parity(
+        &self,
+        plan: FramePlan,
+        payload: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), FecError> {
+        let k = usize::from(plan.k);
+        let m = usize::from(plan.m);
+        let size = usize::from(plan.shard_bytes);
+        if size == 0
+            || !(1..=MAX_DATA_SHARDS).contains(&k)
+            || m == 0
+            || k + m > MAX_TOTAL_SHARDS
+            || payload.len().div_ceil(size) != k
+        {
+            return Err(FecError::Shards);
+        }
+
+        let parity_len = size * m;
+        let padded = !payload.len().is_multiple_of(size);
+        scratch.resize(parity_len + if padded { size } else { 0 }, 0);
+        let (parity, tail) = scratch.split_at_mut(parity_len);
+        let mut data: [&[u8]; MAX_DATA_SHARDS] = [&[]; MAX_DATA_SHARDS];
+        for (slot, chunk) in data.iter_mut().zip(payload.chunks(size)) {
+            *slot = chunk;
+        }
+        if padded {
+            let last = data[k - 1];
+            tail[..last.len()].copy_from_slice(last);
+            tail[last.len()..].fill(0);
+            data[k - 1] = tail;
+        }
+        let mut outputs: [&mut [u8]; MAX_TOTAL_SHARDS] = std::array::from_fn(|_| &mut [][..]);
+        for (slot, chunk) in outputs.iter_mut().zip(parity.chunks_exact_mut(size)) {
+            *slot = chunk;
+        }
+        self.instance(k, m)?
+            .encode_sep(&data[..k], &mut outputs[..m])
+            .map_err(|e| FecError::Codec(e.to_string()))?;
+        scratch.truncate(parity_len);
+        Ok(())
+    }
+
     /// Fills every `None` slot from any `k` `Some` slots. Only data shards
     /// come back; parity left `None` is fine — the payload is the data
     /// shards. Reed-Solomon does not detect corruption: the caller checks
@@ -256,6 +351,52 @@ impl FecCodec {
     }
 }
 
+/// Sample the existing LRU counter on the session's maintenance tick.
+/// An entry must sit out an entire observation period to become cold.
+/// No extra timer, timestamp or allocation on the encode/repair path.
+pub(super) struct LayoutSweep {
+    next: Instant,
+    cutoff: u64,
+}
+
+impl LayoutSweep {
+    const PERIOD: Duration = Duration::from_secs(10);
+
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            next: now + Self::PERIOD,
+            cutoff: 0,
+        }
+    }
+
+    pub(super) fn tick(&mut self, codec: &FecCodec, now: Instant) {
+        if now < self.next {
+            return;
+        }
+        self.next = now + Self::PERIOD;
+        let current = codec.use_counter.load(Ordering::Relaxed);
+        let cutoff = std::mem::replace(&mut self.cutoff, current);
+        if cutoff == 0 {
+            return;
+        }
+        let mut cache = codec.instances.lock().unwrap_or_else(|e| e.into_inner());
+        // Recheck under the lock: never release a hit or insertion that
+        // raced the sampling tick. Active jobs keep independent Arcs.
+        if current == cutoff && codec.use_counter.load(Ordering::Relaxed) == current {
+            let retired = std::mem::take(&mut *cache);
+            drop(cache);
+            drop(retired);
+            self.cutoff = 0;
+        } else {
+            let retired: Vec<_> = cache
+                .extract_if(|_, entry| entry.last_use < cutoff)
+                .collect();
+            drop(cache);
+            drop(retired);
+        }
+    }
+}
+
 impl Default for FecCodec {
     fn default() -> Self {
         Self::new()
@@ -265,6 +406,49 @@ impl Default for FecCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_data_produces_the_original_parity_across_size_changes() {
+        let codec = FecCodec::new();
+        let mut scratch = vec![0xa5; 32 * 1024];
+        let storage = scratch.as_ptr();
+        for (len, ratio) in [
+            (65_536, 8),
+            (3501, 2),
+            (1025, 8),
+            (1, 255),
+            (75_321, 4),
+            (4096, 1),
+        ] {
+            let plan = FramePlan::for_payload(len, ratio, 8).unwrap();
+            let k = usize::from(plan.k);
+            let m = usize::from(plan.m);
+            let size = usize::from(plan.shard_bytes);
+            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut original = vec![vec![0; size]; k + m];
+            for (slot, part) in original.iter_mut().zip(payload.chunks(size)) {
+                slot[..part.len()].copy_from_slice(part);
+            }
+            codec.encode(k, m, &mut original).unwrap();
+            codec.encode_parity(plan, &payload, &mut scratch).unwrap();
+            assert_eq!(scratch.as_ptr(), storage);
+            assert_eq!(scratch, original[k..].concat());
+        }
+    }
+
+    #[test]
+    fn aligned_64k_frame_needs_only_the_parity_buffer() {
+        let codec = FecCodec::new();
+        let plan = FramePlan::for_payload(65_536, 8, 8).unwrap();
+        let payload = vec![0x42; 65_536];
+        let mut parity = Vec::new();
+        codec.encode_parity(plan, &payload, &mut parity).unwrap();
+        assert_eq!(parity.len(), 16_384);
+        assert_eq!(parity.capacity(), parity.len());
+        let storage = parity.as_ptr();
+        codec.encode_parity(plan, &payload, &mut parity).unwrap();
+        assert_eq!(parity.as_ptr(), storage);
+    }
 
     #[test]
     fn the_ladder_steps_and_clamps() {
@@ -464,6 +648,83 @@ mod tests {
             Arc::ptr_eq(&again, &and_again),
             "the same (k, m) resolves to the one cached instance"
         );
+    }
+
+    #[test]
+    fn changing_layouts_releases_cold_matrices_without_interrupting_a_repair() {
+        let codec = FecCodec::new();
+        let reused = codec.instance(4, 1).unwrap();
+        let active = codec.instance(2, 1).unwrap();
+        let cold = Arc::downgrade(&active);
+        for m in 1..=MAX_CACHED_LAYOUTS {
+            assert!(Arc::ptr_eq(&codec.instance(4, 1).unwrap(), &reused));
+            codec.instance(1, m).unwrap();
+        }
+        assert_eq!(codec.instances.lock().unwrap().len(), MAX_CACHED_LAYOUTS);
+        assert!(Arc::ptr_eq(&codec.instance(4, 1).unwrap(), &reused));
+        let mut shards = vec![vec![1; 8], vec![2; 8], vec![0; 8]];
+        active.encode(&mut shards).unwrap();
+        let mut shards: Vec<_> = shards.into_iter().map(Some).collect();
+        shards[0] = None;
+        active.reconstruct_data(&mut shards).unwrap();
+        assert_eq!(shards[0].as_deref(), Some(&[1; 8][..]));
+        drop(active);
+        assert!(cold.upgrade().is_none());
+    }
+
+    #[test]
+    fn large_repair_layouts_share_a_cell_budget_and_keep_the_hot_layout() {
+        let codec = FecCodec::new();
+        let hot = codec.instance(4, 1).unwrap();
+        let cold = Arc::downgrade(&codec.instance(64, 1).unwrap());
+        for m in 2..=16 {
+            assert!(Arc::ptr_eq(&hot, &codec.instance(4, 1).unwrap()));
+            codec.instance(64, m).unwrap();
+            let cache = codec.instances.lock().unwrap();
+            assert!(cache.keys().map(matrix_cells).sum::<usize>() <= MAX_MATRIX_CELLS);
+            assert!(cache.contains_key(&(64, m)));
+        }
+        assert!(cold.upgrade().is_none());
+    }
+
+    #[test]
+    fn upper_quarter_of_frame_sizes_stays_hot_at_max_auto_parity() {
+        let codec = FecCodec::new();
+        let layouts: Vec<_> = (48usize..=64)
+            .map(|k| (k, codec.instance(k, k.div_ceil(4)).unwrap()))
+            .collect();
+        for (k, first) in layouts {
+            let next = codec.instance(k, k.div_ceil(4)).unwrap();
+            assert!(Arc::ptr_eq(&first, &next));
+        }
+    }
+
+    #[test]
+    fn idle_sweep_releases_only_cold_layouts_and_allows_late_repairs() {
+        let codec = FecCodec::new();
+        let now = Instant::now();
+        let mut sweep = LayoutSweep::new(now);
+        let active = codec.instance(4, 1).unwrap();
+        let cold = Arc::downgrade(&codec.instance(32, 8).unwrap());
+        sweep.tick(&codec, now + LayoutSweep::PERIOD);
+        assert!(Arc::ptr_eq(&active, &codec.instance(4, 1).unwrap()));
+        sweep.tick(
+            &codec,
+            now + 2 * LayoutSweep::PERIOD - Duration::from_nanos(1),
+        );
+        assert!(cold.upgrade().is_some());
+        sweep.tick(&codec, now + 2 * LayoutSweep::PERIOD);
+        assert!(cold.upgrade().is_none());
+        assert_eq!(codec.instances.lock().unwrap().len(), 1);
+        sweep.tick(&codec, now + 3 * LayoutSweep::PERIOD);
+        assert_eq!(codec.instances.lock().unwrap().capacity(), 0);
+        let mut shards = vec![vec![0x9d; 128]; 5];
+        active.encode(&mut shards).unwrap();
+        let mut input: Vec<_> = shards.into_iter().map(Some).collect();
+        input[0] = None;
+        codec.reconstruct_data(4, 1, &mut input).unwrap();
+        assert_eq!(input[0].as_ref().unwrap(), &[0x9d; 128]);
+        assert!(!Arc::ptr_eq(&active, &codec.instance(4, 1).unwrap()));
     }
 
     #[test]

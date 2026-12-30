@@ -653,10 +653,21 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::FileTreeOffer { .. }
             | ControlMessage::FileTreeNeedBatch { .. }
             | ControlMessage::ClipboardPullResumable { .. }
-            | ControlMessage::WebRtcSignal { .. } => encode_control(msg),
+            | ControlMessage::WebRtcSignal { .. }
+            | ControlMessage::FirstInputApplied => encode_control(msg),
         }
     }
+    let receipt = encode_by_match(&ControlMessage::FirstInputApplied).unwrap();
+    assert!(matches!(
+        prefix_decode_control(&receipt),
+        Err(ControlReadError::Unknown)
+    ));
+    assert_eq!(
+        decode_control(&receipt).unwrap(),
+        ControlMessage::FirstInputApplied
+    );
     let samples = [
+        ControlMessage::FirstInputApplied,
         ControlMessage::Hello {
             version: PROTOCOL_VERSION,
             token: [1; 32],

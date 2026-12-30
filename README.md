@@ -1,14 +1,14 @@
-# YQdesk (v0.3.0)
+# YQdesk
 
-> **0.5 开发中**　[开发计划与验收标准](docs/YQDESK_0.5_PLAN.zh-CN.md) · [项目审查与 OpenRemote 对照](docs/review-0.5/README.md)
+> **0.5.0+7 内部测试**　[RC1 第 4 周变更与验证](docs/review-0.5/rc1-week4.zh-CN.md) · [0.5.0 RC1 计划](docs/YQDESK_0.5_RC1_PLAN.zh-CN.md) · [0.5 总体计划](docs/YQDESK_0.5_PLAN.zh-CN.md) · [项目审查与 OpenRemote 对照](docs/review-0.5/README.md)
 >
-> 本轮主线是 GNB 打通后的内网连接。[第四阶段验证](docs/review-0.5/phase4.zh-CN.md)记录本地回归、Windows 安装包和待实测项。[双机验收](docs/review-0.5/gnb-pair.zh-CN.md)与[管理员验收](docs/review-0.5/phase4-lab.zh-CN.md)分别收集跨网和系统重启证据。下方发布版本与试点包按各自版本说明使用。
+> 当前开发版的[连接方式](docs/network-dual-mode-routing.md)仅允许局域网直连与 GNB 跨网。连接成功后提示实际线路，均不可用时说明原因并停止。[第四阶段验证](docs/review-0.5/phase4.zh-CN.md)记录本地回归、Windows 安装包和待实测项。[双机验收](docs/review-0.5/gnb-pair.zh-CN.md)与[管理员验收](docs/review-0.5/phase4-lab.zh-CN.md)分别收集跨网和系统重启证据。下方发布版本与试点包按各自版本说明使用。
 
-**YQdesk** 是一款基于 **Rust 核心 + `iroh` (QUIC) P2P 直连/自建中继 + GPU 零拷贝硬件编解码 + Flutter 钛金暖碳 Bento 五端界面 + AI Agent CLI** 的高性能、可私有化部署远程桌面与远程运维套件。
+**YQdesk** 是一款基于 **Rust 核心 + `iroh` (QUIC) 局域网直连与 GNB 跨网 + GPU 零拷贝硬件编解码 + Flutter 跨平台界面 + AI Agent CLI** 的高性能、可私有化部署远程桌面与远程运维套件。
 
 [![Release v0.3.0](https://img.shields.io/github/v/release/nightcat7788/YQdesk)](https://github.com/nightcat7788/YQdesk/releases/tag/v0.3.0)
 
-设计目标聚焦四件事：**连得上**（物理网卡穿透 TUN 代理直连、Relay→P2P 非阻塞自动升级、局域网 Ed25519 签名信标、OpenGNB 虚拟专网与自托管中继无缝兜底）、**传得快**（HEVC/AV1/H.264 动态硬编硬解协商、全链路 GPU 显存零拷贝四槽纹理池、静止文字多轮锐化、17 字节裸鼠标 Datagram、1 TiB 秒级开传分段续传与 COM `IDataObject` 流式剪贴板）、**操控顺**（Titanium Graphite & Warm Sandstone + Signal Amber 双主题、无边框沉浸窗口、100%–300% 精准映射缩放镜、拖入三落点、手机 Snug 竖屏工作区、4:4:4 无损文字、144Hz 高刷、MttVDD 虚拟屏与防窥隐私屏）、**可编排**（原生 `yq-cli` 与 Windows `IUIAutomation` 后台无打扰 GUI 自动化，一键接入 Claude Code / Codex / Antigravity）。
+设计目标聚焦四件事：**连得上**（物理局域网优先、Ed25519 签名信标、OpenGNB 虚拟专网和连接后线路确认）、**传得快**（HEVC/AV1/H.264 动态硬编硬解协商、全链路 GPU 显存零拷贝四槽纹理池、静止文字多轮锐化、17 字节裸鼠标 Datagram、1 TiB 秒级开传分段续传与 COM `IDataObject` 流式剪贴板）、**操控顺**（石板灰与雾白双主题、低饱和蓝灰主色、无边框沉浸窗口、100%–300% 精准映射缩放镜、拖入三落点、手机 Snug 竖屏工作区、4:4:4 无损文字、144Hz 高刷、MttVDD 虚拟屏与防窥隐私屏）、**可编排**（原生 `yq-cli` 与 Windows `IUIAutomation` 后台无打扰 GUI 自动化，一键接入 Claude Code / Codex / Antigravity）。
 
 ---
 
@@ -54,11 +54,11 @@
 | :--- | :--- | :--- |
 | `crates/yq-core` | `0.3.0` | 纯跨平台核心：Wire Protocol v2、动态编解码协商、QUIC 会话与只读白名单、物理网卡 TUN 穿透、静止文字多轮锐化、RS-FEC、YUV 4:4:4、Opus 音频、1 TiB/25 万文件续传、端口转发、网络诊断 2.0 与 OpenGNB 协调。 |
 | `crates/yq-platform-windows` | `0.3.0` | Windows 硬件与系统层：DXGI/WGC 抓屏、Media Foundation（H.264/HEVC/AV1）硬编硬解、D3D11 四槽共享纹理桥、WASAPI 音频与静音自愈、MttVDD 虚拟屏、COM `IDataObject` 流式剪贴板、`Ctrl+V` 提交屏障、`Winlogon CapsLock` 隔离、崩溃可恢复原地缩窗、`IUIAutomation` 与防窥隐私屏。 |
-| `crates/yq-ffi` | `0.3.0` | 五端共用 C-ABI 动态/静态库（`yq_ffi`）：托管主控/被控运行时、Relay→P2P 自动升级、Android 视频/音频环形队列桥、一键脱敏诊断包导出、高频零 JSON 键鼠、AI Agent 与 OpenGNB 宿主。 |
-| `crates/yq-service` | `0.3.0` | Windows `SYSTEM` 无人值守系统服务（`yq-service.exe`）：Session 0 守护、`Default ↔ Winlogon` 安全桌面跟随（穿透 UAC 与锁屏）、NTFS Owner/SDDL 加固与心跳失活无感回退。 |
-| `crates/yq-cli` | `0.3.0` | 跨平台 CLI 与 AI Agent 远程操控客户端（`yq-cli`）：免画面视频暂停直连，支持设备发现、网络诊断、远程终端、递归文件传输、截屏与 Windows UIA `--bg` 后台操作。 |
+| `crates/yq-ffi` | `0.5.0` | 五端共用 C-ABI 动态/静态库（`yq_ffi`）：托管主控/被控运行时、局域网与 GNB 选路、Android 视频/音频环形队列桥、一键脱敏诊断包导出、高频零 JSON 键鼠、AI Agent 与 OpenGNB 宿主。 |
+| `crates/yq-service` | `0.5.0` | Windows `SYSTEM` 无人值守系统服务（`yq-service.exe`）：Session 0 守护、`Default ↔ Winlogon` 安全桌面跟随（穿透 UAC 与锁屏）、NTFS Owner/SDDL 加固与心跳失活无感回退。 |
+| `crates/yq-cli` | `0.5.0` | 跨平台 CLI 与 AI Agent 远程操控客户端（`yq-cli`）：免画面视频暂停直连，支持设备发现、网络诊断、远程终端、递归文件传输、截屏与 Windows UIA `--bg` 后台操作。 |
 | `crates/yq-server` | `0.3.0` | Linux / Windows 单二进制自托管服务端（SQLite WAL）：账号多租户、OpenGNB 协调、WebCodecs + Web Audio + 中文 IME + 双向剪贴板 + 触屏门户、15 分钟限时分享与内嵌 `iroh-relay`。 |
-| `app_flutter` | `0.3.0+3` | 五端自适应 Flutter 客户端（Windows / macOS / Linux / Android / iOS）：钛金暖碳 & 暖砂双主题、无边框沉浸窗、100%–300% 缩放镜、拖入三落点、手机 Snug 竖屏工作区、纯 Dart 二维码扫码快连与 Android `MediaCodec`/`AudioTrack` 引擎。 |
+| `app_flutter` | `0.5.0+7` | 五端自适应 Flutter 客户端（Windows / macOS / Linux / Android / iOS）：石板灰与雾白双主题、无边框沉浸窗、100%–300% 缩放镜、拖入三落点、手机 Snug 竖屏工作区、纯 Dart 二维码扫码快连与 Android `MediaCodec`/`AudioTrack` 引擎。 |
 | `crates/yq-app-desktop` | `0.3.0` | 归档旧版 Slint 桌面原型（已移出 `default-members`，按需通过 `-p yq-app-desktop` 编译，详见 [README](crates/yq-app-desktop/README.md)）。 |
 | `crates/yq-bench` | `0.3.0` | 端到端延迟、首帧、弱网损伤链路、FEC 与拥塞控制基准测试工具。 |
 

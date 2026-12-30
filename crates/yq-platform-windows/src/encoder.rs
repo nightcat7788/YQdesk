@@ -2,7 +2,7 @@
 //! NV12 textures straight from GPU memory, implemented behind the
 //! [`Encoder`] trait. The encoder MFT is driven through its
 //! `IMFMediaEventGenerator` (`METransformNeedInput` / `METransformHaveOutput`,
-//! polled with `GetEvent(MF_EVENT_FLAG_NO_WAIT)`), input textures are wrapped
+//! delivered by one outstanding `BeginGetEvent`), input textures are wrapped
 //! with `MFCreateDXGISurfaceBuffer` on the render GPU's D3D11 device, so no
 //! CPU round trip touches the pixels until the coded bytes are copied out of
 //! the output sample.
@@ -36,10 +36,10 @@
 
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
-use std::sync::Once;
+use std::sync::{Arc, Once, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LUID, RPC_E_CHANGED_MODE, VARIANT_BOOL};
+use windows::Win32::Foundation::{E_NOTIMPL, LUID, RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, ID3D11Texture2D,
 };
@@ -47,24 +47,25 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoGradualIntraRefresh,
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager,
-    IMFMediaEventGenerator, IMFSample, IMFTransform, METransformDrainComplete,
-    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE,
-    MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
-    eAVEncCommonRateControlMode_UnconstrainedVBR,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl,
+    IMFAsyncResult, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFTransform,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_ALL_SAMPLES_INDEPENDENT,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFStartup,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
 use windows::core::Interface;
+use windows_core::{AgileReference, Ref, implement};
 
 use crate::color::ColorConverter;
 use crate::gpu::{Gpu, create_nv12_texture};
@@ -251,10 +252,82 @@ pub struct EncodedFrame {
     pub frame_no: u64,
 }
 
-/// Poll interval for the event-driven waits of the pipelined primitives.
-/// Short enough to add at most a fraction of a millisecond of artificial
-/// delay, long enough to keep the CPU mostly idle while the MFT works.
+/// Compatibility path for drivers without async event subscriptions.
 const PIPELINE_POLL: Duration = Duration::from_micros(200);
+
+type EventResult = windows_core::Result<u32>;
+
+/// A driver may keep a pending callback until shutdown. It holds no encoder
+/// pointer and no strong reference back to the MFT. Only the event type or
+/// error crosses threads. Codec input/output stays on the calling thread.
+#[implement(IMFAsyncCallback)]
+struct EncoderWake {
+    source: Weak<AgileReference<IMFMediaEventGenerator>>,
+    completed: mpsc::SyncSender<EventResult>,
+}
+
+impl IMFAsyncCallback_Impl for EncoderWake_Impl {
+    fn GetParameters(&self, _: *mut u32, _: *mut u32) -> windows_core::Result<()> {
+        // Use Media Foundation's default work queue.
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, result: Ref<IMFAsyncResult>) -> windows_core::Result<()> {
+        if let Some(source) = self.source.upgrade() {
+            let event = source
+                .resolve()
+                .and_then(|generator| unsafe { generator.EndGetEvent(result.ok()?)?.GetType() });
+            drop(source);
+            // A single outstanding request can fill exactly one slot.
+            // Never block a driver thread on an encoder that was dropped.
+            let _ = self.completed.try_send(event);
+        }
+        Ok(())
+    }
+}
+
+struct EventSubscription {
+    _source: Arc<AgileReference<IMFMediaEventGenerator>>,
+    callback: IMFAsyncCallback,
+    completed: mpsc::Receiver<EventResult>,
+}
+
+impl EventSubscription {
+    fn start(events: &IMFMediaEventGenerator) -> windows_core::Result<Self> {
+        let source = Arc::new(AgileReference::new(events)?);
+        let (tx, completed) = mpsc::sync_channel(1);
+        let callback: IMFAsyncCallback = EncoderWake {
+            source: Arc::downgrade(&source),
+            completed: tx,
+        }
+        .into();
+        unsafe { events.BeginGetEvent(&callback, None)? };
+        Ok(Self {
+            _source: source,
+            callback,
+            completed,
+        })
+    }
+
+    fn next(
+        &self,
+        events: &IMFMediaEventGenerator,
+        timeout: Duration,
+    ) -> Result<Option<u32>, PlatformError> {
+        let event = if timeout.is_zero() {
+            self.completed.try_recv().ok()
+        } else {
+            self.completed.recv_timeout(timeout).ok()
+        };
+        let Some(event) = event else {
+            // Still armed. Retrying a timed-out wait must not subscribe twice.
+            return Ok(None);
+        };
+        unsafe { events.BeginGetEvent(&self.callback, None) }
+            .map_err(|e| map_mf_err("BeginGetEvent", e))?;
+        event.map(Some).map_err(|e| map_mf_err("EndGetEvent", e))
+    }
+}
 
 /// How long [`Encoder::encode`] waits for an output the single-frame path
 /// did not deliver yet (the hardware emits its first output ~1-2 ms after
@@ -268,6 +341,7 @@ const NV12_POOL_SIZE: usize = 3;
 
 pub struct MfEncoder {
     transform: IMFTransform,
+    subscription: Option<EventSubscription>,
     events: IMFMediaEventGenerator,
     codec: Codec,
     /// Negotiated source size; [`Encoder::rebuild_scaled`] always computes
@@ -309,8 +383,10 @@ pub struct MfEncoder {
     /// Frames already pulled out of the MFT but not yet returned to the
     /// caller; served before new output so none is ever lost.
     pending: VecDeque<EncodedFrame>,
-    need_input: bool,
-    have_output: bool,
+    // A completion can arrive between a wake and the next nonblocking poll.
+    // Count both grants, including back-to-back events of the same type.
+    input_requests: usize,
+    ready_outputs: usize,
     drain_complete: bool,
     drain_started: bool,
     mft_provides_output_samples: bool,
@@ -661,8 +737,16 @@ impl MfEncoder {
                 intra_refresh,
             };
 
+            // Use synchronous polling only if no async subscription was
+            // ever accepted. Never mix the two on a live event generator.
+            let subscription = EventSubscription::start(&events)
+                .inspect_err(|err| {
+                    tracing::debug!(%err, "MFT event subscription unavailable; polling");
+                })
+                .ok();
             Ok(Self {
                 transform,
+                subscription,
                 events,
                 codec,
                 source_width: width,
@@ -686,8 +770,8 @@ impl MfEncoder {
                 sample_time: 0,
                 output_seq: 0,
                 pending: VecDeque::new(),
-                need_input: false,
-                have_output: false,
+                input_requests: 0,
+                ready_outputs: 0,
                 drain_complete: false,
                 drain_started: false,
                 mft_provides_output_samples,
@@ -744,13 +828,13 @@ impl MfEncoder {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             self.pump_events()?;
-            if self.need_input {
+            if self.input_requests != 0 {
                 break;
             }
             // The MFT will not post METransformNeedInput while output is
             // pending, so take output while waiting or we deadlock.
-            if self.have_output {
-                self.have_output = false;
+            if self.ready_outputs != 0 {
+                self.ready_outputs -= 1;
                 if let Some(frame) = self.take_output()? {
                     self.pending.push_back(frame);
                 }
@@ -761,9 +845,9 @@ impl MfEncoder {
                     "timed out waiting for METransformNeedInput".into(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            self.wait_for_event(deadline)?;
         }
-        self.need_input = false;
+        self.input_requests -= 1;
         self.force_next_keyframe = false;
         if force && let Some(api) = &self.codec_api {
             codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
@@ -797,8 +881,8 @@ impl MfEncoder {
 
         // Grab output that has become ready in the meantime.
         self.pump_events()?;
-        if self.have_output {
-            self.have_output = false;
+        if self.ready_outputs != 0 {
+            self.ready_outputs -= 1;
             if let Some(frame) = self.take_output()? {
                 self.pending.push_back(frame);
             }
@@ -831,13 +915,13 @@ impl MfEncoder {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             self.pump_events()?;
-            if self.need_input {
+            if self.input_requests != 0 {
                 break;
             }
             // The MFT will not post METransformNeedInput while output is
             // pending, so take output while waiting or we deadlock.
-            if self.have_output {
-                self.have_output = false;
+            if self.ready_outputs != 0 {
+                self.ready_outputs -= 1;
                 if let Some(frame) = self.take_output()? {
                     ready.push(frame);
                 }
@@ -848,9 +932,9 @@ impl MfEncoder {
                     "timed out waiting for METransformNeedInput".into(),
                 ));
             }
-            std::thread::sleep(PIPELINE_POLL);
+            self.wait_for_event(deadline)?;
         }
-        self.need_input = false;
+        self.input_requests -= 1;
         self.force_next_keyframe = false;
         if force && let Some(api) = &self.codec_api {
             codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
@@ -885,8 +969,8 @@ impl MfEncoder {
         // Deliver whatever completed in the meantime immediately, so the
         // MFT's output queue never stalls on us.
         self.pump_events()?;
-        if self.have_output {
-            self.have_output = false;
+        if self.ready_outputs != 0 {
+            self.ready_outputs -= 1;
             if let Some(frame) = self.take_output()? {
                 ready.push(frame);
             }
@@ -914,8 +998,8 @@ impl MfEncoder {
         let deadline = Instant::now() + timeout;
         loop {
             self.pump_events()?;
-            if self.have_output {
-                self.have_output = false;
+            if self.ready_outputs != 0 {
+                self.ready_outputs -= 1;
                 match self.take_output()? {
                     Some(frame) => return Ok(Some(frame)),
                     // The type-change renegotiation path can eat the event;
@@ -929,7 +1013,7 @@ impl MfEncoder {
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(PIPELINE_POLL);
+            self.wait_for_event(deadline)?;
         }
     }
 
@@ -956,8 +1040,8 @@ impl MfEncoder {
                 return Ok(Some(frame));
             }
             self.pump_events()?;
-            if self.have_output {
-                self.have_output = false;
+            if self.ready_outputs != 0 {
+                self.ready_outputs -= 1;
                 return self.take_output();
             }
             if self.drain_complete {
@@ -966,29 +1050,50 @@ impl MfEncoder {
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            self.wait_for_event(deadline)?;
         }
     }
 
-    /// Consumes all currently queued media events, setting the per-event
-    /// readiness flags the submit/drain loops act on. Every `GetEvent` error
+    fn record_event(&mut self, kind: u32) {
+        if kind == METransformNeedInput.0 as u32 {
+            self.input_requests += 1;
+        } else if kind == METransformHaveOutput.0 as u32 {
+            self.ready_outputs += 1;
+        } else if kind == METransformDrainComplete.0 as u32 {
+            self.drain_complete = true;
+        }
+    }
+
+    fn wait_for_event(&mut self, deadline: Instant) -> Result<(), PlatformError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(subscription) = &self.subscription {
+            if let Some(kind) = subscription.next(&self.events, left)? {
+                self.record_event(kind);
+            }
+        } else {
+            std::thread::sleep(PIPELINE_POLL.min(left));
+        }
+        Ok(())
+    }
+
+    /// Consumes all currently queued media events, counting the per-event
+    /// requests the submit/drain loops act on. Every `GetEvent` error
     /// except `MF_E_NO_EVENTS_AVAILABLE` (the empty queue) propagates: a real
     /// event-generator error must surface to the caller instead of burning
     /// its timeout and surfacing as a bogus "timed out waiting for NeedInput".
     fn pump_events(&mut self) -> Result<(), PlatformError> {
+        if let Some(subscription) = &self.subscription {
+            // Each event grants exactly one operation. Leave any
+            // further completion queued for the next turn.
+            if let Some(kind) = subscription.next(&self.events, Duration::ZERO)? {
+                self.record_event(kind);
+            }
+            return Ok(());
+        }
         unsafe {
             loop {
                 match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                    Ok(event) => {
-                        let event_type = event.GetType().unwrap_or(0);
-                        if event_type == METransformNeedInput.0 as u32 {
-                            self.need_input = true;
-                        } else if event_type == METransformHaveOutput.0 as u32 {
-                            self.have_output = true;
-                        } else if event_type == METransformDrainComplete.0 as u32 {
-                            self.drain_complete = true;
-                        }
-                    }
+                    Ok(event) => self.record_event(event.GetType().unwrap_or(0)),
                     Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                     Err(err) => return Err(map_mf_err("GetEvent", err)),
                 }
@@ -1069,9 +1174,7 @@ impl MfEncoder {
                                 ptr.is_null()
                             )))
                         } else {
-                            let mut data = vec![0u8; len];
-                            data.copy_from_slice(std::slice::from_raw_parts(ptr, len));
-                            Ok(data)
+                            Ok(std::slice::from_raw_parts(ptr, len).to_vec())
                         };
                         let unlock_res = contiguous
                             .Unlock()
@@ -1090,10 +1193,10 @@ impl MfEncoder {
                         retries += 1;
                         self.renegotiate_output_type()?;
                         self.pump_events()?;
-                        if !self.have_output {
+                        if self.ready_outputs == 0 {
                             return Ok(None);
                         }
-                        self.have_output = false;
+                        self.ready_outputs -= 1;
                     }
                     Err(err) => return Err(map_mf_err("ProcessOutput", err)),
                 }
@@ -1387,6 +1490,34 @@ mod tests {
     use crate::texture::WinTexture;
     use yq_core::platform::{CapturedFrame, Encoder};
     use yq_core::protocol::{Codec, DisplayInfo};
+
+    #[test]
+    fn encoder_event_wait_survives_timeouts_and_drops_an_armed_subscription() {
+        use windows::Win32::Media::MediaFoundation::{
+            IMFMediaEventGenerator, MESessionClosed, MFCreateMediaSession,
+        };
+        use windows::core::Interface;
+
+        // A real MF event generator with no camera, display or GPU required.
+        super::init_mf();
+        let session = unsafe { MFCreateMediaSession(None) }.unwrap();
+        let events: IMFMediaEventGenerator = session.cast().unwrap();
+        let subscription = super::EventSubscription::start(&events).unwrap();
+        let weak = std::sync::Arc::downgrade(&subscription._source);
+        for timeout in [Duration::ZERO, Duration::from_millis(1)] {
+            assert_eq!(subscription.next(&events, timeout).unwrap(), None);
+        }
+        unsafe { session.Close().unwrap() };
+        assert_eq!(
+            subscription.next(&events, Duration::from_secs(2)).unwrap(),
+            Some(MESessionClosed.0 as u32)
+        );
+        // The next request is outstanding. The callback must not keep the
+        // event source alive after an encoder rebuild or a session drop.
+        drop(subscription);
+        unsafe { session.Shutdown().unwrap() };
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn fresh_thread_joins_mta_and_helper_reports_success() {

@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import 'status_banner.dart';
@@ -39,7 +41,7 @@ class _YqPromptApprovalDialogState extends State<YqPromptApprovalDialog> {
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: p.infoBorder),
             ),
-            child: Icon(Icons.shield_outlined, color: p.infoBorder, size: 20),
+            child: Icon(Icons.shield_outlined, color: p.infoFg, size: 20),
           ),
           const SizedBox(width: 12),
           const Expanded(
@@ -121,7 +123,7 @@ class YqPinAlertDialog extends StatelessWidget {
             ),
             child: Icon(
               Icons.warning_amber_rounded,
-              color: p.errorBorder,
+              color: p.errorFg,
               size: 22,
             ),
           ),
@@ -156,7 +158,7 @@ class YqPinAlertDialog extends StatelessWidget {
         OutlinedButton(onPressed: onTrust, child: const Text('信任新公钥并继续')),
         FilledButton(
           style: FilledButton.styleFrom(
-            backgroundColor: p.errorBorder,
+            backgroundColor: YqTheme.dangerFill,
             foregroundColor: Colors.white,
           ),
           onPressed: onReject,
@@ -235,7 +237,7 @@ class YqDisconnectConfirmDialog extends StatelessWidget {
         ),
         FilledButton(
           style: FilledButton.styleFrom(
-            backgroundColor: p.errorBorder,
+            backgroundColor: YqTheme.dangerFill,
             foregroundColor: Colors.white,
           ),
           onPressed: () => Navigator.of(context).pop(true),
@@ -340,7 +342,7 @@ class _YqWolModalDialogState extends State<YqWolModalDialog> {
             ),
             child: Icon(
               Icons.power_settings_new_rounded,
-              color: p.infoBorder,
+              color: p.infoFg,
               size: 19,
             ),
           ),
@@ -575,7 +577,7 @@ class _YqWolBindDialogState extends State<YqWolBindDialog> {
         if (widget.device.mac.isNotEmpty)
           TextButton(
             key: const Key('wol_unbind_btn'),
-            style: TextButton.styleFrom(foregroundColor: p.errorBorder),
+            style: TextButton.styleFrom(foregroundColor: p.errorFg),
             onPressed: () {
               final res = widget.onUnbind();
               Navigator.of(context).pop(res);
@@ -634,9 +636,7 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
     _isRegister = widget.initialRegisterMode;
     final st = widget.bridge.state;
     _serverUrlController = TextEditingController(
-      text: st.serverUrl.trim().isNotEmpty
-          ? st.serverUrl
-          : kYqBuiltinServerUrl,
+      text: st.serverUrl.trim().isNotEmpty ? st.serverUrl : kYqBuiltinServerUrl,
     );
     _regCodeController = TextEditingController(
       text: st.serverUrl.trim().isEmpty ? '' : st.registrationCode,
@@ -1126,6 +1126,51 @@ class _YqDeviceRenameDialogState extends State<YqDeviceRenameDialog> {
   }
 }
 
+/// Keep the selected identity and permissions through every authorization
+/// prompt. The native dialer still verifies the key and actual route.
+Future<YqCommandResult?> requestDeviceConnection(
+  BuildContext context,
+  YqFfiBridge bridge,
+  DeviceAccess access, {
+  bool alwaysPrompt = false,
+  bool viaGnb = false,
+  bool headlessTerminal = false,
+  bool headlessFiles = false,
+  String permission = 'control',
+}) async {
+  const stale = YqCommandResult(ok: false, message: '设备或内网状态已改变，请返回列表重新选择设备');
+  bool valid() => access.stillValid(
+    bridge.state,
+    desktop: !headlessTerminal && !headlessFiles,
+    viaGnb: viaGnb,
+  );
+  YqCommandResult submit(String code, String permission) {
+    if (!valid()) return stale;
+    return bridge.connect(
+      target: access.target,
+      code: code,
+      permission: permission,
+      headlessTerminal: headlessTerminal,
+      headlessFiles: headlessFiles,
+    );
+  }
+
+  if (!valid()) return stale;
+  if (!alwaysPrompt && !access.needsPassword) return submit('', permission);
+  return showDialog<YqCommandResult>(
+    context: context,
+    builder: (_) => YqPasswordConnectDialog(
+      device: access.device,
+      lanMode: access.lan,
+      initialPermission: permission,
+      headlessTerminal: headlessTerminal,
+      headlessFiles: headlessFiles,
+      onConnect: submit,
+      allowDirect: !access.needsPassword && access.device.accountBound,
+    ),
+  );
+}
+
 /// Compact modal dialog to enter a remote access password or verification code
 /// when connecting to a device that requires explicit password verification
 /// (or a LAN-discovered peer via [lanMode]).
@@ -1137,7 +1182,8 @@ class YqPasswordConnectDialog extends StatefulWidget {
     this.lanMode = false,
     this.headlessTerminal = false,
     this.headlessFiles = false,
-    this.onDirectConnect,
+    this.allowDirect = false,
+    this.initialPermission = 'control',
   });
 
   final YqDeviceItem device;
@@ -1145,7 +1191,8 @@ class YqPasswordConnectDialog extends StatefulWidget {
   final bool lanMode;
   final bool headlessTerminal;
   final bool headlessFiles;
-  final VoidCallback? onDirectConnect;
+  final bool allowDirect;
+  final String initialPermission;
 
   @override
   State<YqPasswordConnectDialog> createState() =>
@@ -1154,7 +1201,7 @@ class YqPasswordConnectDialog extends StatefulWidget {
 
 class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
   final TextEditingController _codeController = TextEditingController();
-  String _permission = 'control';
+  late String _permission = widget.initialPermission;
   late bool _showCode;
   String _errorMessage = '';
 
@@ -1177,10 +1224,7 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
       return;
     }
     final forceControl = widget.headlessTerminal || widget.headlessFiles;
-    final res = widget.onConnect(
-      code,
-      forceControl ? 'control' : _permission,
-    );
+    final res = widget.onConnect(code, forceControl ? 'control' : _permission);
     if (res.ok) {
       Navigator.of(context).pop(res);
     } else {
@@ -1191,17 +1235,19 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
   }
 
   void _handleDirectConnect() {
-    final cb = widget.onDirectConnect;
-    if (cb == null) return;
-    Navigator.of(context).pop();
-    cb();
+    final result = widget.onConnect('', _permission);
+    if (result.ok) {
+      Navigator.of(context).pop(result);
+    } else {
+      setState(() => _errorMessage = result.message);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final label = widget.device.name.isNotEmpty
-        ? widget.device.name
+    final label = widget.device.connectionName.isNotEmpty
+        ? widget.device.connectionName
         : (widget.lanMode && widget.device.lanIp.isNotEmpty
               ? widget.device.lanIp
               : formatGroupedDeviceId(widget.device.id));
@@ -1303,7 +1349,7 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
                   ),
                 ),
               ],
-              if (widget.onDirectConnect != null) ...[
+              if (widget.allowDirect) ...[
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
                   key: const Key('password_connect_direct_btn'),
@@ -1414,7 +1460,6 @@ class YqTagColorSpec {
   final Color fg;
 
   static YqTagColorSpec resolve(BuildContext context, String tag) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final slot = switch (tag.trim()) {
       '家里' => 0,
       '公司' => 1,
@@ -1424,72 +1469,22 @@ class YqTagColorSpec {
       _ => _stableHash(tag) % 6,
     };
 
-    if (isDark) {
-      return switch (slot) {
-        0 => const YqTagColorSpec(
-          bg: Color(0xFF0A2118),
-          border: Color(0xFF10B981),
-          fg: Color(0xFF6EE7B7),
-        ),
-        1 => const YqTagColorSpec(
-          bg: Color(0xFF2B190E),
-          border: Color(0xFFEA580C),
-          fg: Color(0xFFFDBA74),
-        ),
-        2 => const YqTagColorSpec(
-          bg: Color(0xFF22242A),
-          border: Color(0xFF71717A),
-          fg: Color(0xFFE4E4E7),
-        ),
-        3 => const YqTagColorSpec(
-          bg: Color(0xFF2E220B),
-          border: Color(0xFFF59E0B),
-          fg: Color(0xFFFDE68A),
-        ),
-        4 => const YqTagColorSpec(
-          bg: Color(0xFF0C261F),
-          border: Color(0xFF14B8A6),
-          fg: Color(0xFF5EEAD4),
-        ),
-        _ => const YqTagColorSpec(
-          bg: Color(0xFF33131C),
-          border: Color(0xFFF43F5E),
-          fg: Color(0xFFFDA4AF),
-        ),
-      };
-    }
-
+    final p = YqTheme.paletteOf(context);
     return switch (slot) {
-      0 => const YqTagColorSpec(
-        bg: Color(0xFFECFDF5),
-        border: Color(0xFF6EE7B7),
-        fg: Color(0xFF047857),
+      0 => YqTagColorSpec(bg: p.okBg, border: p.okBorder, fg: p.okFg),
+      1 => YqTagColorSpec(
+        bg: p.navActiveBg,
+        border: p.navActiveBorder,
+        fg: p.navActiveFg,
       ),
-      1 => const YqTagColorSpec(
-        bg: Color(0xFFFFF3EB),
-        border: Color(0xFFFB923C),
-        fg: Color(0xFFC2410C),
+      2 => YqTagColorSpec(
+        bg: p.cardSubtleBg,
+        border: p.borderStrong,
+        fg: p.textSecondary,
       ),
-      2 => const YqTagColorSpec(
-        bg: Color(0xFFF4F3EF),
-        border: Color(0xFFA1A1AA),
-        fg: Color(0xFF3F3F46),
-      ),
-      3 => const YqTagColorSpec(
-        bg: Color(0xFFFFFBEB),
-        border: Color(0xFFFCD34D),
-        fg: Color(0xFFB45309),
-      ),
-      4 => const YqTagColorSpec(
-        bg: Color(0xFFF0FDFA),
-        border: Color(0xFF5EEAD4),
-        fg: Color(0xFF0F766E),
-      ),
-      _ => const YqTagColorSpec(
-        bg: Color(0xFFFFF1F2),
-        border: Color(0xFFFDA4AF),
-        fg: Color(0xFFBE123C),
-      ),
+      3 => YqTagColorSpec(bg: p.warnBg, border: p.warnBorder, fg: p.warnFg),
+      4 => YqTagColorSpec(bg: p.infoBg, border: p.infoBorder, fg: p.infoFg),
+      _ => YqTagColorSpec(bg: p.errorBg, border: p.errorBorder, fg: p.errorFg),
     };
   }
 
@@ -1505,11 +1500,7 @@ class YqTagColorSpec {
 
 /// Compact colorful tag pill displayed on device cards and inside tag editors.
 class YqDeviceTagCapsule extends StatelessWidget {
-  const YqDeviceTagCapsule({
-    super.key,
-    required this.tag,
-    this.onRemove,
-  });
+  const YqDeviceTagCapsule({super.key, required this.tag, this.onRemove});
 
   final String tag;
   final VoidCallback? onRemove;
@@ -1574,13 +1565,7 @@ class YqDeviceTagsDialog extends StatefulWidget {
   final YqDeviceItem device;
   final YqCommandResult Function(List<String> tags) onSave;
 
-  static const List<String> builtinPresets = [
-    '家里',
-    '公司',
-    '服务器',
-    '客户',
-    '开发机',
-  ];
+  static const List<String> builtinPresets = ['家里', '公司', '服务器', '客户', '开发机'];
   static const int maxTags = 6;
   static const int maxTagLength = 16;
 
@@ -1736,7 +1721,7 @@ class _YqDeviceTagsDialogState extends State<YqDeviceTagsDialog> {
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: p.infoBorder),
             ),
-            child: Icon(Icons.sell_outlined, color: p.infoBorder, size: 18),
+            child: Icon(Icons.sell_outlined, color: p.infoFg, size: 18),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -1930,8 +1915,7 @@ class _QuickConnectEntry {
     required this.platform,
     required this.online,
     required this.searchBlob,
-    this.device,
-    this.gnbIp = '',
+    this.access,
   });
 
   final String id;
@@ -1942,8 +1926,10 @@ class _QuickConnectEntry {
   final String platform;
   final bool online;
   final String searchBlob;
-  final YqDeviceItem? device;
-  final String gnbIp;
+  final DeviceAccess? access;
+  String? get unavailable => !online
+      ? '设备离线'
+      : access?.desktopUnavailable ?? DeviceAccess.desktopRestriction(platform);
 }
 
 /// Spotlight-style `Ctrl+K` quick-connect command palette for fuzzy searching
@@ -1969,13 +1955,66 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
   final ScrollController _resultsScroll = ScrollController();
   // Rebuild the result set on edits. A key repeat must not reorder devices
   // under the selection or sort the entire directory for every arrow press.
-  late List<_QuickConnectEntry> _matches = _buildEntries(widget.bridge.state);
+  late DeviceDirectory _directory;
+  late List<_QuickConnectEntry> _matches;
+  bool _directChanged = false;
   int _selectedIndex = 0;
   bool _submitting = false;
   ({String target, String code, String label})? _directTarget;
 
   @override
+  void initState() {
+    super.initState();
+    _directory = DeviceDirectory(widget.bridge.state);
+    _matches = _buildEntries();
+    widget.bridge.addListener(_refreshDirectory);
+  }
+
+  void _refreshDirectory() {
+    final old = _directory.state;
+    final now = widget.bridge.state;
+    // Ignore session HUD and unrelated updates. A changed directory must
+    // never put an unrelated device under a pending Enter key.
+    if (identical(old, now) ||
+        (old.deviceId == now.deviceId &&
+            old.serverUrl == now.serverUrl &&
+            old.account.loggedIn == now.account.loggedIn &&
+            old.account.username == now.account.username &&
+            old.account.thisDeviceBound == now.account.thisDeviceBound &&
+            old.requiresAccountPassword == now.requiresAccountPassword &&
+            old.networkRouteMode == now.networkRouteMode &&
+            old.gnb == now.gnb &&
+            listEquals(old.devices, now.devices) &&
+            listEquals(old.lanDevices, now.lanDevices) &&
+            listEquals(old.recentDevices, now.recentDevices))) {
+      return;
+    }
+    final selected = _selectedIndex >= 0 && _selectedIndex < _matches.length
+        ? _matches[_selectedIndex]
+        : null;
+    final direct = _directTarget;
+    final original = direct == null ? null : _directory.lookup(direct.target);
+    final raw = _queryController.text;
+    setState(() {
+      _directory = DeviceDirectory(now);
+      if (direct != null) {
+        if (original?.stillValid(now) == false) _directChanged = true;
+        return;
+      }
+      if (YqShareParseResult.containsCredentials(raw)) return;
+      _matches = _filterEntries(raw);
+      _selectedIndex =
+          selected == null || selected.access?.stillValid(now) == false
+          ? -1
+          : _matches.indexWhere(
+              (e) => e.id == selected.id && e.target == selected.target,
+            );
+    });
+  }
+
+  @override
   void dispose() {
+    widget.bridge.removeListener(_refreshDirectory);
     _queryController.dispose();
     _inputFocusNode.dispose();
     _resultsScroll.dispose();
@@ -1987,57 +2026,61 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
     if (_resultsScroll.hasClients) _resultsScroll.jumpTo(0);
     setState(() {
       _selectedIndex = 0;
+      _directChanged = false;
       _directTarget = nextDirect;
       _matches =
           nextDirect == null && !YqShareParseResult.containsCredentials(raw)
-          ? _filterEntries(widget.bridge.state, raw)
+          ? _filterEntries(raw)
           : const [];
     });
   }
 
-  Set<String> _localIds(YqState state) => {
-    '',
-    'local',
-    connectionTargetKey(state.deviceId),
-    for (final d in state.devices)
-      if (d.isSelf) ...[
-        connectionTargetKey(d.id),
-        connectionTargetKey(d.lanTarget),
-      ],
-  };
-
-  List<_QuickConnectEntry> _buildEntries(YqState state) {
+  List<_QuickConnectEntry> _buildEntries() {
+    final directory = _directory;
+    final state = directory.state;
     final entries = <_QuickConnectEntry>[];
-    final seenIds = _localIds(state);
-
-    for (final d in state.devices) {
-      if (seenIds.contains(connectionTargetKey(d.effectiveTarget)) ||
-          !seenIds.add(connectionTargetKey(d.id))) {
-        continue;
+    final seenIds = <String>{''};
+    void add(DeviceAccess access, {String? beaconId}) {
+      final d = access.device;
+      final id = connectionTargetKey(d.id);
+      if (access.isSelf ||
+          seenIds.contains(access.target) ||
+          !seenIds.add(id)) {
+        return;
       }
-      seenIds.add(connectionTargetKey(d.effectiveTarget));
-      final displayId = d.isLan && d.id.startsWith('lan:') && d.lanIp.isNotEmpty
+      seenIds.add(access.target);
+      final displayId =
+          access.lan && d.id.startsWith('lan:') && d.lanIp.isNotEmpty
           ? d.lanIp
           : formatGroupedDeviceId(d.id);
       entries.add(
         _QuickConnectEntry(
-          id: d.id,
-          target: d.effectiveTarget,
-          device: d,
-          title: d.name.isNotEmpty ? d.name : displayId,
+          id: beaconId ?? d.id,
+          target: access.target,
+          access: access,
+          title: d.connectionName.isNotEmpty ? d.connectionName : displayId,
           subtitle: displayId,
-          sourceLabel: d.isLan ? '局域网' : '我的设备',
+          sourceLabel: [
+            if (access.lan) '局域网',
+            if (access.gnbConflict)
+              '地址映射冲突'
+            else if (access.gnbReady)
+              'GNB 直连'
+            else if (access.gnbIp.isNotEmpty)
+              'GNB 待确认'
+            else if (!access.lan)
+              '我的设备',
+          ].join(' · '),
           platform: d.platform,
           online: d.online,
-          gnbIp: d.gnbIp,
           searchBlob: [
-            d.name,
+            d.remoteDisplayName,
             d.alias,
             d.hostname,
             d.id,
             displayId,
             d.lanAddr,
-            d.gnbIp,
+            access.gnbIp,
             d.platform,
             ...d.tags,
           ].join('\n').toLowerCase(),
@@ -2045,53 +2088,22 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
       );
     }
 
+    for (final d in state.devices) {
+      add(directory.access(d));
+    }
     for (final lan in state.lanDevices) {
-      final compactId = connectionTargetKey(lan.id);
-      final compactShort = connectionTargetKey(lan.shortId);
-      if (compactId.isEmpty) continue;
-      if (seenIds.contains(compactId) ||
-          (compactShort.isNotEmpty && seenIds.contains(compactShort))) {
-        continue;
-      }
-      seenIds.add(compactId);
-      if (compactShort.isNotEmpty) seenIds.add(compactShort);
-      final sub = lan.displayIp.isNotEmpty
-          ? lan.displayIp
-          : (lan.shortId.isNotEmpty
-                ? formatGroupedDeviceId(lan.shortId)
-                : lan.lanAddr);
-      entries.add(
-        _QuickConnectEntry(
-          id: lan.id,
-          target: lan.id,
-          device: lan.toDeviceItem(),
-          title: lan.name.isNotEmpty ? lan.name : sub,
-          subtitle: sub,
-          sourceLabel: '局域网',
-          platform: lan.platform,
-          online: true,
-          gnbIp: lan.gnbIp,
-          searchBlob: [
-            lan.name,
-            lan.id,
-            lan.shortId,
-            lan.lanAddr,
-            lan.displayIp,
-            lan.gnbIp,
-            lan.platform,
-          ].join('\n').toLowerCase(),
-        ),
-      );
+      final access = directory.lookup(lan.id);
+      if (access != null) add(access, beaconId: lan.id);
     }
 
     for (final rec in state.recentDevices) {
       final compact = connectionTargetKey(rec.id);
-      if (compact.isEmpty || !seenIds.add(compact)) continue;
+      if (directory.isLocal(compact) || !seenIds.add(compact)) continue;
       entries.add(
         _QuickConnectEntry(
           id: rec.id,
           target: rec.id,
-          title: rec.name.isNotEmpty ? rec.name : rec.displayId,
+          title: rec.connectionName,
           subtitle: rec.displayId.isNotEmpty
               ? rec.displayId
               : formatGroupedDeviceId(rec.id),
@@ -2099,7 +2111,7 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
           platform: rec.platform,
           online: rec.online,
           searchBlob: [
-            rec.name,
+            rec.connectionName,
             rec.id,
             rec.displayId,
             rec.platform,
@@ -2109,6 +2121,9 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
     }
 
     entries.sort((a, b) {
+      if ((a.unavailable == null) != (b.unavailable == null)) {
+        return a.unavailable == null ? -1 : 1;
+      }
       if (a.online != b.online) return a.online ? -1 : 1;
       return a.title.toLowerCase().compareTo(b.title.toLowerCase());
     });
@@ -2152,8 +2167,8 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
     );
   }
 
-  List<_QuickConnectEntry> _filterEntries(YqState state, String query) {
-    final all = _buildEntries(state);
+  List<_QuickConnectEntry> _filterEntries(String query) {
+    final all = _buildEntries();
     final trimmed = query.trim().toLowerCase();
     if (trimmed.isEmpty) return all;
     final tokens = trimmed.split(RegExp(r'\s+'));
@@ -2172,9 +2187,13 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
   Future<void> _connect({
     required String target,
     String code = '',
-    YqDeviceItem? device,
+    DeviceAccess? access,
   }) async {
-    if (_submitting || target.isEmpty) return;
+    if (_submitting ||
+        target.isEmpty ||
+        DeviceAccess.localDesktopRestriction != null) {
+      return;
+    }
     _submitting = true;
     try {
       final confirm = widget.beforeConnect;
@@ -2187,37 +2206,60 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
         }
       }
       final state = widget.bridge.state;
-      if (state.session.isActive ||
+      if (DeviceAccess.localDesktopRestriction != null ||
+          state.session.isActive ||
           state.session.pinAlert != null ||
           state.prompt != null ||
           state.isLocalTarget(target)) {
         return;
       }
-      final isLan = target.startsWith('lan:') || device?.isLan == true;
+      final known = access ?? DeviceDirectory(state).lookup(target);
+      if (known != null && !known.stillValid(state)) {
+        _onQueryChanged(_queryController.text);
+        return;
+      }
+      final isLan = target.startsWith('lan:');
       final needsPassword =
           !target.startsWith('YQ1.') &&
           code.isEmpty &&
-          (state.requiresAccountPassword ||
-              (isLan && device?.accountBound != true));
-      final result = needsPassword
+          (state.requiresAccountPassword || isLan);
+      final result = known != null && code.isEmpty
+          ? await requestDeviceConnection(context, widget.bridge, known)
+          : needsPassword
           ? await showDialog<YqCommandResult>(
               context: context,
               builder: (_) => YqPasswordConnectDialog(
-                device:
-                    device ??
-                    YqDeviceItem(
-                      id: target,
-                      name: '',
-                      platform: '',
-                      online: true,
-                      controlled: false,
-                    ),
-                lanMode: isLan,
-                onConnect: (password, permission) => widget.bridge.connect(
-                  target: target,
-                  code: password,
-                  permission: permission,
+                device: YqDeviceItem(
+                  id: target,
+                  name: '',
+                  platform: '',
+                  online: true,
+                  controlled: false,
                 ),
+                lanMode: isLan,
+                onConnect: (password, permission) {
+                  final now = widget.bridge.state;
+                  if (DeviceAccess.localDesktopRestriction != null ||
+                      now.isLocalTarget(target) ||
+                      now.session.isActive ||
+                      now.prompt != null ||
+                      now.session.pinAlert != null ||
+                      state.account.username != now.account.username ||
+                      state.account.loggedIn != now.account.loggedIn ||
+                      state.serverUrl != now.serverUrl ||
+                      DeviceDirectory(now).lookup(target)?.canDesktop ==
+                          false) {
+                    return const YqCommandResult(
+                      ok: false,
+                      message: '设备状态已改变，请重新选择设备',
+                    );
+                  }
+                  return widget.bridge.connect(
+                    target: target,
+                    code: password,
+                    permission: permission,
+                  );
+                },
               ),
             )
           : widget.bridge.connect(
@@ -2237,35 +2279,29 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
   }
 
   void _select(_QuickConnectEntry item) {
-    _connect(target: item.target, device: item.device);
+    if (item.unavailable == null) {
+      _connect(target: item.target, access: item.access);
+    }
   }
 
   void _submitCurrent() {
     // A typed ID or parsed share always wins over a fuzzy name/tag match.
     final direct = _directTarget;
     if (direct != null) {
-      // A bare ID may identify a known device with its own LAN route. Never
-      // redirect credentials pasted in a share to a discovered LAN peer.
-      if (_nineDigits.hasMatch(direct.target) &&
-          connectionTargetKey(_queryController.text) == direct.target) {
-        for (final entry in _buildEntries(widget.bridge.state)) {
-          final device = entry.device;
-          if (device != null && connectionTargetKey(device.id) == direct.target) {
-            _select(entry);
-            return;
-          }
-        }
+      // A pasted code belongs to its typed ID, never to an observed alias.
+      final known = _directory.lookup(direct.target);
+      if (_directChanged ||
+          DeviceAccess.localDesktopRestriction != null ||
+          known?.canDesktop == false) {
+        return;
       }
-      _connect(target: direct.target, code: direct.code);
-    } else if (_matches.isNotEmpty) {
+      _connect(target: direct.target, code: direct.code, access: known);
+    } else if (_selectedIndex >= 0 && _matches.isNotEmpty) {
       _select(_matches[_selectedIndex]);
     }
   }
 
-  KeyEventResult _handleKey(
-    KeyEvent event,
-    double extent,
-  ) {
+  KeyEventResult _handleKey(KeyEvent event, double extent) {
     final composing = _queryController.value.composing;
     final keyboard = HardwareKeyboard.instance;
     if (event is KeyUpEvent ||
@@ -2320,10 +2356,10 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
     required bool active,
     required bool narrow,
   }) {
-    final status = item.online ? '在线' : '离线';
-    final source = item.gnbIp.isEmpty
-        ? item.sourceLabel
-        : '${item.sourceLabel} · GNB';
+    final status = item.unavailable ?? '在线';
+    final source = narrow && item.unavailable != null
+        ? status
+        : item.sourceLabel;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       child: Semantics(
@@ -2341,7 +2377,7 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             key: Key('quick_connect_item_${item.id}'),
-            onTap: () => _select(item),
+            onTap: item.unavailable == null ? () => _select(item) : null,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
               child: Row(
@@ -2456,6 +2492,12 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
         YqShareParseResult.containsCredentials(query) ||
         direct?.code.isNotEmpty == true;
     final isLocal = direct != null && state.isLocalTarget(direct.target);
+    final blocked = direct == null
+        ? null
+        : _directChanged
+        ? '设备状态已改变，请重新输入'
+        : DeviceAccess.localDesktopRestriction ??
+              _directory.lookup(direct.target)?.desktopUnavailable;
     final matches = _matches;
     final scale = MediaQuery.textScalerOf(context);
     final extent = 28 + 1.3 * (scale.scale(14) + scale.scale(12));
@@ -2480,6 +2522,8 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
             Widget results;
             if (isLocal) {
               results = _emptyState(p, '这是本机 ID', '请输入另一台设备的 ID 或粘贴对方的连接票据。');
+            } else if (blocked != null) {
+              results = _emptyState(p, blocked, '请在「我的设备」中查看当前可用操作。');
             } else if (direct != null) {
               results = SingleChildScrollView(
                 padding: const EdgeInsets.all(10),
@@ -2640,7 +2684,7 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
                           child: Text(
                             matches.isNotEmpty
                                 ? '↑ ↓  选择     Enter  连接     Esc  关闭'
-                                : direct != null && !isLocal
+                                : direct != null && !isLocal && blocked == null
                                 ? 'Enter  连接     Esc  关闭'
                                 : 'Esc  关闭',
                             maxLines: 1,
@@ -2653,7 +2697,9 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
                         ),
                         if (matches.isNotEmpty)
                           Text(
-                            '${_selectedIndex + 1} / ${matches.length}',
+                            _selectedIndex < 0
+                                ? '请选择设备'
+                                : '${_selectedIndex + 1} / ${matches.length}',
                             style: YqTheme.monoStyle(
                               color: p.textSecondary,
                               fontSize: 12,

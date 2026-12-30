@@ -1,5 +1,6 @@
-//! One-click Network Doctor (`yq_core::doctor`): concurrent bounded probes
-//! covering local IPv4/IPv6 dual-stack availability, directory `/health`,
+//! Client diagnostics use [`probe_intranet`] and the current GNB runtime.
+//! Server diagnostics retain [`run_network_doctor`] for local dual-stack,
+//! directory `/health`,
 //! self-hosted relay TCP handshake RTT, same-port UDP 1380-byte MTU fast-channel
 //! echo verification (`YQUDP01\0` / `YQPONG1\0`), and local UDP 48710 LAN
 //! discovery socket availability.
@@ -63,7 +64,7 @@ pub struct DoctorConfig {
     pub lan_beacon_port: u16,
     /// Whether the user has enabled opt-in physical NIC TUN bypass.
     pub direct_physical_nic: bool,
-    /// Overall wall-clock cap (clamped to [`DOCTOR_MAX_DURATION`] so a run never exceeds 3.5 s).
+    /// Overall wall-clock cap, clamped to [`DOCTOR_MAX_DURATION`].
     pub overall_timeout: Duration,
 }
 
@@ -262,7 +263,7 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Runs all 5 diagnostic items concurrently within `<= 3.5 s` and aggregates
+/// Runs server diagnostic items concurrently within [`DOCTOR_MAX_DURATION`] and aggregates
 /// `grade` (`"good" | "fair" | "poor"`), `summary`, and troubleshooting `advice`.
 pub async fn run_network_doctor(cfg: DoctorConfig) -> DoctorReport {
     let cap = if cfg.overall_timeout.is_zero() || cfg.overall_timeout > DOCTOR_MAX_DURATION {
@@ -283,7 +284,7 @@ pub async fn run_network_doctor(cfg: DoctorConfig) -> DoctorReport {
                     label: "目录服务 (HTTPS)".to_owned(),
                     status: "error".to_owned(),
                     latency_ms: 0,
-                    detail: "网络诊断总耗时超过 3.5 秒上限，请求已超时中止".to_owned(),
+                    detail: "网络诊断超时，请求已中止".to_owned(),
                 },
                 DoctorItem {
                     id: "relay_tcp".to_owned(),
@@ -329,6 +330,117 @@ pub async fn run_network_doctor(cfg: DoctorConfig) -> DoctorReport {
         tun_summary: inv.tun_summary(),
         proxy_rules_snippet,
         router_ai_prompt,
+    }
+}
+
+/// Local checks shared by the CLI and the desktop client. The caller adds
+/// GNB observations from the live runtime after the network probes finish.
+pub struct IntranetProbes {
+    pub lan_interface: DoctorItem,
+    pub lan_beacon: DoctorItem,
+    pub directory: DoctorItem,
+    pub proxy_tun: DoctorItem,
+    pub tun_detected: bool,
+}
+
+async fn probe_intranet_directory(server_url: &str) -> DoctorItem {
+    let url = server_url.trim();
+    if !url.is_empty()
+        && !reqwest::Url::parse(url).is_ok_and(|base| {
+            matches!(base.scheme(), "http" | "https")
+                && base.username().is_empty()
+                && base.password().is_none()
+                && base.query().is_none()
+                && base.fragment().is_none()
+        })
+    {
+        return DoctorItem {
+            id: "directory".into(),
+            label: "目录服务".into(),
+            status: "error".into(),
+            detail: "请填写不含账号、密码或查询参数的目录服务地址。".into(),
+            ..Default::default()
+        };
+    }
+    let mut directory = probe_directory(url).await;
+    directory.label = "目录服务".into();
+    if directory.status == "error" {
+        // reqwest errors can include the complete server URL.
+        directory.detail =
+            "目录健康检查失败，请核对服务地址、网络登录页和代理设置。已发现的局域网设备仍可尝试直连。".into();
+    } else if url.is_empty() {
+        directory.detail = "未配置目录服务，无法通过设备号查询对端。".into();
+    } else if directory.status == "warn" {
+        directory.detail = "目录健康检查响应较慢，耗时不代表会话延迟。".into();
+    }
+    directory
+}
+
+/// Only the public directory health check needs an HTTP request. Checking
+/// local routing conditions must not register a device or fetch a relay.
+pub async fn probe_intranet(
+    server_url: &str,
+    discovery_enabled: bool,
+    beacon_port: u16,
+) -> IntranetProbes {
+    let interfaces = tokio::task::spawn_blocking(|| {
+        (
+            crate::net_iface::local_lan_ipv4().is_some(),
+            probe_local_network_inventory(),
+        )
+    });
+    let (interfaces, directory, mut lan_beacon) = tokio::join!(
+        tokio::time::timeout(DOCTOR_MAX_DURATION, interfaces),
+        probe_intranet_directory(server_url),
+        probe_lan_beacon(beacon_port, discovery_enabled),
+    );
+    if !discovery_enabled && lan_beacon.status == "ok" {
+        lan_beacon.status = "warn".into();
+        lan_beacon.detail = "本机信标有响应，但当前已关闭局域网发现。".into();
+    }
+    let mut lan_interface = DoctorItem {
+        id: "lan_interface".into(),
+        label: "物理局域网 IPv4".into(),
+        ..Default::default()
+    };
+    let mut proxy_tun = DoctorItem {
+        id: "proxy_tun".into(),
+        label: "代理与虚拟网卡".into(),
+        ..Default::default()
+    };
+    let mut tun_detected = false;
+    if let Ok(Ok((has_lan, inv))) = interfaces {
+        lan_interface.status = if has_lan { "ok" } else { "warn" }.into();
+        lan_interface.detail = if has_lan {
+            "物理网卡有局域网地址，连接时仍需核对对端网段。"
+        } else {
+            "未找到物理局域网 IPv4，请检查网线、无线网络和地址分配。"
+        }
+        .into();
+        // OpenGNB creates a virtual NIC itself. Its presence alone is not
+        // a fault, and adapter names or proxy URLs may contain private data.
+        tun_detected = inv.tun_detected();
+        proxy_tun.status = if inv.fake_ip_detected { "warn" } else { "ok" }.into();
+        proxy_tun.detail = if inv.fake_ip_detected {
+            "检测到 Fake-IP 地址，请检查代理的局域网和 GNB 分流规则。"
+        } else if tun_detected || inv.proxy_env.is_some() {
+            "检测到虚拟网卡或代理设置。GNB 也会创建虚拟网卡。"
+        } else {
+            "未检测到虚拟网卡或代理环境变量。"
+        }
+        .into();
+    } else {
+        for item in [&mut lan_interface, &mut proxy_tun] {
+            item.status = "warn".into();
+            item.detail = "无法读取网卡状态，请重新诊断。".into();
+        }
+    }
+    IntranetProbes {
+        lan_interface,
+        lan_beacon,
+        directory,
+        proxy_tun,
+        tun_detected,
     }
 }
 
@@ -386,6 +498,27 @@ fn probe_dual_stack_sync() -> DoctorItem {
     classify_dual_stack(ipv4, global_ipv6, loopback_ok)
 }
 
+// The directory returns the literal "ok". A hotel portal can answer with a
+// 200 HTML page instead. Bound the body even for chunked responses and only
+// keep enough bytes for the expected reply plus optional whitespace.
+async fn valid_health_reply(mut response: reqwest::Response) -> bool {
+    if response.status() != reqwest::StatusCode::OK {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let mut used = 0;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= buf.len() - used => {
+                buf[used..used + chunk.len()].copy_from_slice(&chunk);
+                used += chunk.len();
+            }
+            Ok(None) => return buf[..used].trim_ascii() == b"ok",
+            _ => return false,
+        }
+    }
+}
+
 async fn probe_directory(server_url: &str) -> DoctorItem {
     let label = "目录服务 (HTTPS)".to_owned();
     let base = server_url.trim().trim_end_matches('/');
@@ -407,7 +540,11 @@ async fn probe_directory(server_url: &str) -> DoctorItem {
             detail: format!("服务器地址格式无效：{base}"),
         };
     }
-    let client = match Client::builder().timeout(PROBE_HTTP_TIMEOUT).build() {
+    let client = match Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PROBE_HTTP_TIMEOUT)
+        .build()
+    {
         Ok(c) => c,
         Err(e) => {
             return DoctorItem {
@@ -424,15 +561,11 @@ async fn probe_directory(server_url: &str) -> DoctorItem {
     match tokio::time::timeout(PROBE_HTTP_TIMEOUT, client.get(&url).send()).await {
         Ok(Ok(resp)) => {
             let status_code = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let healthy = valid_health_reply(resp).await;
             let rtt = elapsed_ms_nonzero(started.elapsed());
-            if status_code.is_success() {
+            if healthy {
                 let status = if rtt > 350 { "warn" } else { "ok" };
-                let note = if body.trim() == "ok" {
-                    format!("目录服务健康检查通过（HTTP {}）", status_code.as_u16())
-                } else {
-                    format!("目录服务连通（HTTP {}）", status_code.as_u16())
-                };
+                let note = format!("目录服务健康检查通过（HTTP {}）", status_code.as_u16());
                 DoctorItem {
                     id: "directory".to_owned(),
                     label,
@@ -446,7 +579,7 @@ async fn probe_directory(server_url: &str) -> DoctorItem {
                     label,
                     status: "error".to_owned(),
                     latency_ms: rtt,
-                    detail: format!("目录服务返回异常状态码 HTTP {}", status_code.as_u16()),
+                    detail: format!("目录健康检查响应异常（HTTP {}）", status_code.as_u16()),
                 }
             }
         }
@@ -462,7 +595,7 @@ async fn probe_directory(server_url: &str) -> DoctorItem {
             label,
             status: "error".to_owned(),
             latency_ms: 0,
-            detail: "目录服务器 /health 请求超时（> 2.0s）".to_owned(),
+            detail: "目录服务器 /health 请求超时".to_owned(),
         },
     }
 }
@@ -1084,6 +1217,94 @@ pub fn summarize_doctor_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_health_check_does_not_transmit_credentials_or_request_relay_info() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap();
+        for url in [
+            format!("http://private:secret@{host}"),
+            format!("http://{host}/?token=secret"),
+        ] {
+            let item = probe_intranet_directory(&url).await;
+            assert_eq!(item.status, "error");
+            assert!(!item.detail.contains("secret"));
+        }
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert!(bytes.len() < 8192);
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(bytes).unwrap().to_lowercase();
+            assert!(request.starts_with("get /health http/1.1\r\n"));
+            assert!(!request.contains("authorization:"));
+            assert!(!request.contains("x-yq-"));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let port = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let probes = probe_intranet(&format!("http://{host}"), true, port).await;
+        assert_eq!(probes.directory.status, "ok");
+        assert_eq!(probes.lan_beacon.status, "ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_rejects_login_pages_redirects_and_oversized_chunked_replies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let chunked = "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for (reply, expected) in [
+            (
+                "200 OK\r\nContent-Length: 6\r\n\r\n<html>".to_owned(),
+                "error",
+            ),
+            (
+                "302 Found\r\nLocation: /portal\r\nContent-Length: 2\r\n\r\nok".to_owned(),
+                "error",
+            ),
+            (
+                format!("{chunked}2\r\nok\r\n40\r\n{}\r\n0\r\n\r\n", " ".repeat(64)),
+                "error",
+            ),
+            (format!("{chunked}1\r\no\r\n1\r\nk\r\n0\r\n\r\n"), "ok"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    assert!(bytes.len() < 8192);
+                    bytes.push(socket.read_u8().await.unwrap());
+                }
+                assert!(bytes.starts_with(b"GET /health HTTP/1.1\r\n"));
+                socket
+                    .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                    .await
+                    .unwrap();
+                listener
+            });
+            let item = probe_intranet_directory(&format!("http://{host}")).await;
+            let listener = server.await.unwrap();
+            assert_eq!(item.status, expected);
+            assert!(!item.detail.contains("127.0.0.1"));
+            // A followed redirect would already have a second request queued.
+            assert_eq!(
+                listener.into_std().unwrap().accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
 
     #[test]
     fn udp_probe_and_pong_wire_codec_validates_bounds_and_magic() {

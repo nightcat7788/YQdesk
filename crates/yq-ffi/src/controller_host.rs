@@ -17,9 +17,9 @@ use yq_core::panel::format_hud_telemetry;
 use yq_core::pin::PinStore;
 use yq_core::protocol::{
     Capabilities, Codec, ColorMode, ControlMessage, DisplayEntry, FEATURE_FILE_TRANSFER,
-    FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_PORT_FORWARD, FEATURE_PRIVACY_MODE,
-    FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444, FEATURE_VIRTUAL_DISPLAY,
-    FEATURE_WOL_RELAY, QualityTier, VirtualDisplayMode, permission,
+    FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_MAC_HOST, FEATURE_PORT_FORWARD,
+    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444,
+    FEATURE_VIRTUAL_DISPLAY, FEATURE_WOL_RELAY, QualityTier, VirtualDisplayMode, permission,
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
@@ -30,11 +30,13 @@ use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
 
 use crate::auth_store::{DirectoryHandle, NO_SERVER_HINT, record_recent_device};
 use crate::clipboard_host::{ClipboardHostCmd, ControllerClipboardHost};
+use crate::connection_trace::{ConnectionTrace, FailureReason, Stage};
 use crate::file_host::{ControllerFileHost, FileHostCmd};
 use crate::gamepad_host::ControllerGamepadHost;
 pub use crate::input_sink::LiveInputSink;
 #[cfg(test)]
 pub(crate) use crate::input_sink::{map_mouse_button, norm_coord, remap_mac_key};
+use crate::mac_desktop;
 use crate::p2p_upgrade::{GnbRedial, UpgradeDecision, session_route};
 use crate::port_forward_host::PortForwardCoordinator;
 use crate::presence_host::LanDiscoveryCache;
@@ -98,7 +100,10 @@ enum SessionControlCmd {
         cols: u16,
         rows: u16,
     },
-    TerminalInput(String),
+    TerminalInput {
+        term_id: u32,
+        data: String,
+    },
     TerminalClear,
     TerminalClose,
     WolRelay {
@@ -129,6 +134,7 @@ pub struct ControllerHost {
     lan_cache: Arc<LanDiscoveryCache>,
     flight: Arc<AtomicBool>,
     next_run_id: AtomicU64,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     active: Arc<Mutex<Option<ActiveControllerHandle>>>,
     pub input: Arc<LiveInputSink>,
     pub port_forward: Arc<PortForwardCoordinator>,
@@ -159,6 +165,7 @@ impl ControllerHost {
             lan_cache,
             flight: Arc::new(AtomicBool::new(false)),
             next_run_id: AtomicU64::new(0),
+            task: Mutex::new(None),
             active: Arc::new(Mutex::new(None)),
             input: Arc::new(LiveInputSink::default()),
             port_forward,
@@ -249,6 +256,8 @@ impl ControllerHost {
             let touch_mode = s.session.touch_mode.clone();
             let mac_key_swap = s.session.mac_key_swap;
             s.assist_hint.clear();
+            s.connection_trace = Some(ConnectionTrace::start());
+            s.event(Stage::Checking, None, None);
             s.session = SessionSnapshot {
                 phase: "connecting".to_owned(),
                 hud_path_kind: yq_core::transport::RouteKind::Unknown.as_str().to_owned(),
@@ -284,8 +293,16 @@ impl ControllerHost {
             headless_terminal,
             headless_files,
         };
-        self.runtime.spawn(run_controller_task(ctx, cmd_rx, pin_rx));
+        *self.task.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(self.runtime.spawn(run_controller_task(ctx, cmd_rx, pin_rx)));
         Ok(())
+    }
+
+    pub(crate) fn take_task(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     pub fn disconnect(&self) {
@@ -306,6 +323,7 @@ impl ControllerHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.state.update(|s| {
+            s.finish_attempt();
             let touch_mode = s.session.touch_mode.clone();
             let mac_key_swap = s.session.mac_key_swap;
             s.session = SessionSnapshot {
@@ -402,7 +420,8 @@ impl ControllerHost {
     }
 
     pub fn terminal_input(&self, data: String) -> Result<(), String> {
-        self.send_cmd(SessionControlCmd::TerminalInput(data))
+        let term_id = self.state.lock().session.terminal.term_id;
+        self.send_cmd(SessionControlCmd::TerminalInput { term_id, data })
     }
 
     pub fn terminal_clear(&self) -> Result<(), String> {
@@ -480,7 +499,72 @@ fn clear_session_route(session: &mut SessionSnapshot) {
     session.hud_local_gnb_ip.clear();
     session.hud_telemetry.clear();
     session.rtt_ms = 0;
+    session.frame_seq = 0;
+    session.fps = 0;
+    session.bitrate_kbps = 0;
     session.signal.clear();
+}
+
+/// Only restore work on the same authorized session. A fresh grant must not
+/// silently widen a previously read-only session or inherit an old transfer.
+#[derive(Default)]
+struct RecoveryState {
+    peer: Option<(EndpointId, u8)>,
+    clipboard_disabled: bool,
+    terminal_lost: bool,
+    privacy_lost: bool,
+    forwarding_lost: bool,
+}
+
+impl RecoveryState {
+    fn verify(
+        &mut self,
+        peer: EndpointId,
+        granted: u8,
+        requested: u8,
+    ) -> Result<(), (FailureReason, String)> {
+        if let Some((old_peer, old_grant)) = self.peer {
+            if old_peer != peer {
+                return Err((
+                    FailureReason::IdentityChanged,
+                    "对端身份已变化，已停止恢复会话。请重新确认设备。".into(),
+                ));
+            }
+            if old_grant != granted {
+                return Err((
+                    FailureReason::PermissionDenied,
+                    "授权范围已变化，已停止恢复。请重新发起连接。".into(),
+                ));
+            }
+        }
+        if requested != permission::CONTROL && granted == permission::CONTROL {
+            return Err((
+                FailureReason::PermissionDenied,
+                "仅观看连接不能自动切换为控制。".into(),
+            ));
+        }
+        self.peer = Some((peer, granted));
+        Ok(())
+    }
+
+    fn resume_notice(&self) -> String {
+        let mut notes = Vec::new();
+        if self.privacy_lost {
+            notes.push("请重新确认隐私屏状态");
+        }
+        if self.terminal_lost {
+            notes.push("原终端已断开，请重新打开");
+        }
+        if self.forwarding_lost {
+            notes.push("请重新连接原转发通道");
+        }
+        notes.join("。")
+    }
+}
+
+#[cfg(windows)]
+fn needs_desktop_receiver(headless_terminal: bool, headless_files: bool) -> bool {
+    !headless_terminal && !headless_files
 }
 
 struct SessionTaskCtx {
@@ -547,6 +631,25 @@ pub(crate) enum ResolvedTarget {
     },
 }
 
+fn known_mac_target(target: &ResolvedTarget, state: &AppState) -> bool {
+    let mac = |platform: &str| matches!(platform.trim(), "macos" | "macos-desktop");
+    match target {
+        ResolvedTarget::Lan { device, .. } => mac(&device.platform),
+        ResolvedTarget::Directory { short_id, .. } => {
+            let snapshot = state.lock();
+            snapshot
+                .devices
+                .iter()
+                .any(|d| d.id == *short_id && mac(&d.platform))
+                || snapshot
+                    .lan_devices
+                    .iter()
+                    .any(|d| d.short_id == *short_id && mac(&d.platform))
+        }
+        ResolvedTarget::Ticket(_) => false,
+    }
+}
+
 async fn run_controller_task(
     ctx: SessionTaskCtx,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionControlCmd>,
@@ -572,41 +675,64 @@ async fn run_controller_task(
         TargetKind::Ticket => match Ticket::decode_from_string(&ctx.target_str) {
             Ok(ticket) => ResolvedTarget::Ticket(ticket),
             Err(err) => {
-                set_session_error(&ctx.state, format!("连接票据无效：{err}"));
+                set_session_error(
+                    &ctx.state,
+                    FailureReason::InvalidTarget,
+                    format!("连接票据无效：{err}"),
+                );
                 return;
             }
         },
         TargetKind::ShortId => {
             let sid = normalize_short_id(&ctx.target_str);
             let Some(dir_handle) = directory.as_ref() else {
-                set_session_error(&ctx.state, NO_SERVER_HINT.to_owned());
+                set_session_error(
+                    &ctx.state,
+                    FailureReason::DirectoryUnavailable,
+                    NO_SERVER_HINT.to_owned(),
+                );
                 return;
             };
-            match dir_handle.dir.lookup(&dir_handle.secret, &sid).await {
-                Ok(reply) if reply.online => {
-                    let Some(addr) = reply.endpoint_addr else {
-                        set_session_error(&ctx.state, "对方不在线".to_owned());
+            // Only a fresh, unambiguous directory mapping can seed a short-ID
+            // dial. Discovery supplies routes, never the expected public key.
+            let peer = if let Some(peer) = ctx.lan_cache.directory_peer(&sid) {
+                peer
+            } else {
+                match crate::gnb_dial::lookup_peer(dir_handle, &sid).await {
+                    Ok(Some(addr)) => {
+                        let peer = addr.id;
+                        first_directory_addr = Some(addr);
+                        peer
+                    }
+                    Ok(None) => {
+                        set_session_error(
+                            &ctx.state,
+                            FailureReason::PeerOffline,
+                            "对方不在线".to_owned(),
+                        );
                         return;
-                    };
-                    let peer = addr.id;
-                    first_directory_addr = Some(addr);
-                    *ctx.controlling_short_id
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(sid.clone());
-                    ResolvedTarget::Directory {
-                        peer,
-                        short_id: sid,
-                        code: ctx.code.clone(),
+                    }
+                    Err(err) => {
+                        set_session_error(
+                            &ctx.state,
+                            if err.is_transient() {
+                                FailureReason::DirectoryUnavailable
+                            } else {
+                                FailureReason::IdentityChanged
+                            },
+                            friendly_connect_error(&err),
+                        );
+                        return;
                     }
                 }
-                Ok(_) => {
-                    set_session_error(&ctx.state, "对方不在线".to_owned());
-                    return;
-                }
-                Err(_) => {
-                    set_session_error(&ctx.state, "未找到设备".to_owned());
-                    return;
-                }
+            };
+            *ctx.controlling_short_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(sid.clone());
+            ResolvedTarget::Directory {
+                peer,
+                short_id: sid,
+                code: ctx.code.clone(),
             }
         }
         TargetKind::LanDirect => {
@@ -619,6 +745,7 @@ async fn run_controller_task(
             let Some(device) = ctx.lan_cache.get_by_id_b64(id_b64) else {
                 set_session_error(
                     &ctx.state,
+                    FailureReason::NoLanAddress,
                     "未找到该局域网设备，请刷新局域网列表后重试".to_owned(),
                 );
                 return;
@@ -647,17 +774,29 @@ async fn run_controller_task(
                 match browsed {
                     Ok(Ok(list)) => discovery::resolve_input(&input, &list),
                     Ok(Err(err)) => {
-                        set_session_error(&ctx.state, format!("局域网发现失败：{err}"));
+                        set_session_error(
+                            &ctx.state,
+                            FailureReason::NoLanAddress,
+                            format!("局域网发现失败：{err}"),
+                        );
                         return;
                     }
                     Err(err) => {
-                        set_session_error(&ctx.state, format!("局域网发现任务失败：{err}"));
+                        set_session_error(
+                            &ctx.state,
+                            FailureReason::NoLanAddress,
+                            format!("局域网发现任务失败：{err}"),
+                        );
                         return;
                     }
                 }
             };
             let Some(device) = found else {
-                set_session_error(&ctx.state, "未找到局域网设备".to_owned());
+                set_session_error(
+                    &ctx.state,
+                    FailureReason::NoLanAddress,
+                    "未找到局域网设备".to_owned(),
+                );
                 return;
             };
             ResolvedTarget::Lan {
@@ -666,7 +805,11 @@ async fn run_controller_task(
             }
         }
         TargetKind::Invalid => {
-            set_session_error(&ctx.state, "无效的连接目标".to_owned());
+            set_session_error(
+                &ctx.state,
+                FailureReason::InvalidTarget,
+                "无效的连接目标".to_owned(),
+            );
             return;
         }
     };
@@ -677,23 +820,26 @@ async fn run_controller_task(
         }
         _ => None,
     };
-    let needs_relay = match &resolved {
-        ResolvedTarget::Ticket(t) => t.addr.relay_urls().next().is_some(),
-        ResolvedTarget::Lan { .. } => lan_fallback_sid.is_some(),
-        ResolvedTarget::Directory { .. } => true,
-    };
-
-    let node = match crate::relay_resolver::build_controller_endpoint(
-        &ctx.data_dir,
+    let bind = crate::intranet::effective_physical_bind_addr(
         &settings,
+        crate::gnb_host::load_gnb_settings(&ctx.data_dir).enabled,
+    );
+    let node = match crate::intranet::build(
+        crate::intranet::Scope::Lan,
+        Arc::clone(&ctx.state),
+        Arc::clone(&ctx.lan_cache),
         &ctx.secret_key,
-        needs_relay,
+        bind,
     )
     .await
     {
         Ok(n) => n,
         Err(err) => {
-            set_session_error(&ctx.state, format!("建立连接端点失败：{err}"));
+            set_session_error(
+                &ctx.state,
+                FailureReason::Transport,
+                format!("建立连接端点失败：{err}"),
+            );
             return;
         }
     };
@@ -705,8 +851,20 @@ async fn run_controller_task(
             &resolved,
             lan_fallback_sid.as_deref(),
         );
-    let gnb_node =
-        crate::gnb_dial::build_zero_relay_endpoint(use_zero_relay, &ctx.secret_key).await;
+    let gnb_node = if use_zero_relay {
+        crate::intranet::build(
+            crate::intranet::Scope::Gnb,
+            Arc::clone(&ctx.state),
+            Arc::clone(&ctx.lan_cache),
+            &ctx.secret_key,
+            None,
+        )
+        .await
+        .map_err(|e| tracing::warn!(error = %e, "无法启动 GNB 会话端点"))
+        .ok()
+    } else {
+        None
+    };
     if ctx.cancelled.load(Ordering::Acquire) {
         if let Some(gn) = gnb_node {
             let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
@@ -718,7 +876,11 @@ async fn run_controller_task(
     let pins = match PinStore::open(&ctx.data_dir) {
         Ok(p) => Some(Arc::new(p)),
         Err(err) => {
-            set_session_error(&ctx.state, format!("身份固定库错误：{err}"));
+            set_session_error(
+                &ctx.state,
+                FailureReason::IdentityChanged,
+                format!("身份固定库错误：{err}"),
+            );
             if let Some(gn) = gnb_node {
                 let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
             }
@@ -731,7 +893,11 @@ async fn run_controller_task(
     let gpu = match pick_render_gpu() {
         Ok(g) => g,
         Err(err) => {
-            set_session_error(&ctx.state, format!("显卡初始化失败：{err}"));
+            set_session_error(
+                &ctx.state,
+                FailureReason::DecodeFailed,
+                format!("显卡初始化失败：{err}"),
+            );
             if let Some(gn) = gnb_node {
                 let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
             }
@@ -782,7 +948,14 @@ async fn run_controller_task(
             let pin_rx = Arc::clone(&pin_rx);
             let requested_perm = ctx.requested_perm;
             let caps = caps.clone();
+            let mut retry = false;
+            let stop = sup_shut_rx.clone();
             move || {
+                let mut stop = stop.clone();
+                if std::mem::replace(&mut retry, true) {
+                    state.trace_event(Stage::Retrying, None, None);
+                    state.trace_event(Stage::Checking, None, None);
+                }
                 let node = node.clone();
                 let gnb_node = gnb_node.clone();
                 let lan_cache = Arc::clone(&lan_cache);
@@ -800,20 +973,36 @@ async fn run_controller_task(
                     upgrade: redial_rx.try_recv().ok(),
                 };
                 async move {
-                    dial_once(
-                        &node,
-                        gnb_node.as_ref(),
-                        attempt,
-                        &lan_cache,
-                        &resolved,
-                        caps,
-                        requested_perm,
-                        pins.as_deref(),
-                        dir_arc.as_deref(),
-                        &state,
-                        &pin_rx,
-                    )
-                    .await
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return Err(ConnectError::Handshake("连接已取消".into())),
+                        result = dial_once(
+                            &node,
+                            gnb_node.as_ref(),
+                            attempt,
+                            &lan_cache,
+                            &resolved,
+                            caps,
+                            requested_perm,
+                            pins.as_deref(),
+                            dir_arc.as_deref(),
+                            &state,
+                            &pin_rx,
+                        ) => result,
+                    };
+                    if let Err(err) = &result
+                        && err.is_transient()
+                    {
+                        state.update(|s| {
+                            if s.session.phase == "reconnecting" {
+                                let reason = s.failure_reason(FailureReason::connection(err));
+                                s.event(Stage::Retrying, None, Some(reason));
+                                s.session.notice =
+                                    format!("{}。正在重试…", friendly_connect_error(err));
+                            }
+                        });
+                    }
+                    result
                 }
             }
         },
@@ -833,19 +1022,23 @@ async fn run_controller_task(
     let mut active_codec = Codec::H264;
     let mut active_target_fps: u16 = 0;
     let mut recorded_recent = false;
+    let mut recovery = RecoveryState::default();
     let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
     let mut file_host: Option<ControllerFileHost> = None;
     let mut gamepad_host: Option<ControllerGamepadHost> = None;
     let mut headless_terminal = ctx.headless_terminal;
     let mut headless_files = ctx.headless_files;
+    let known_mac = known_mac_target(&resolved, &ctx.state);
+    let mut mac_desktop_started = false;
+    let mut video_paused = headless_terminal || headless_files;
     let mut pending_headless_open = false;
     let mut connected_at_ns: u64 = 0;
-    let mut term_state = ControllerTerminalState::default();
+    let mut term_state = ControllerTerminalState::new(Arc::clone(&ctx.state));
     let mut pending_wol_reply: Option<std::sync::mpsc::Sender<Result<String, String>>> = None;
     let mut clip_host = ControllerClipboardHost::new(Arc::clone(&ctx.state));
     // More than one change can be queued before the peer acknowledges the first.
     let mut pending_privacy_changes = 0u32;
-    let mut pending_resume_transfers: Vec<crate::file_resume::TransferSource> = Vec::new();
+    let mut pending_resume_transfers = crate::file_resume::ReconnectTransfers::default();
     let health_target_keys: Vec<String> = match &resolved {
         ResolvedTarget::Directory { short_id, .. } => vec![short_id.clone()],
         ResolvedTarget::Lan { device, .. } => {
@@ -874,14 +1067,14 @@ async fn run_controller_task(
         watch::Sender<bool>,
     )> = None;
 
-    let mut user_disconnected = false;
-    let mut terminal_error: Option<String> = None;
+    let mut terminal_error: Option<(FailureReason, String)> = None;
 
     loop {
         tokio::select! {
             ev = events_rx.recv() => match ev {
                 None => break,
                 Some(SessionEvent::Connected(session)) => {
+                    if ctx.cancelled.load(Ordering::Acquire) { break; }
                     pending_privacy_changes = 0;
                     // Tear down any previous session resources before installing new ones.
                     ctx.macro_replay.cancel_and_release(&ctx.input);
@@ -890,11 +1083,7 @@ async fn run_controller_task(
                         gp.stop().await;
                     }
                     if let Some(mut fh) = file_host.take() {
-                        for src in fh.take_incomplete_sources_for_reconnect() {
-                            if !pending_resume_transfers.contains(&src) {
-                                pending_resume_transfers.push(src);
-                            }
-                        }
+                        pending_resume_transfers.merge(fh.take_incomplete_sources_for_reconnect());
                         fh.teardown();
                     }
                     clip_host.teardown_session();
@@ -905,8 +1094,33 @@ async fn run_controller_task(
                     }
 
                     let session = Arc::new(*session);
+                    if let Err(error) = recovery.verify(session.remote_id(), session.permission(), ctx.requested_perm) {
+                        terminal_error = Some(error);
+                        break;
+                    }
                     let welcome = session.welcome().clone();
                     let can_control = session.permission() == permission::CONTROL;
+                    // Features is stored by the transport, not broadcast. The Mac
+                    // publishes it only when subscribed to desktop requests.
+                    if known_mac && session.peer_features().is_empty() {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                            while session.peer_features().is_empty() && !ctx.cancelled.load(Ordering::Acquire) {
+                                tokio::time::sleep(Duration::from_millis(8)).await;
+                            }
+                        }).await;
+                    }
+                    let flags = session.peer_features().bits();
+                    let mac_host = flags & FEATURE_MAC_HOST != 0;
+                    let can_input = mac_desktop::input_allowed(can_control, flags);
+                    let clipboard_on = can_control && !mac_host && !recovery.clipboard_disabled;
+                    video_paused = headless_terminal || headless_files;
+                    mac_desktop_started = false;
+                    if video_paused {
+                        let _ = session.send_control(ControlMessage::SetVideoPaused { paused: true }).await;
+                    } else if let Some(reason) = mac_desktop::desktop_error(known_mac, flags) {
+                        terminal_error = Some((FailureReason::PermissionDenied, reason.to_owned()));
+                        break;
+                    }
                     frame_dims = (welcome.width, welcome.height);
                     active_display_id = welcome.display.display_id;
                     applied_tier = QualityTier::Hd;
@@ -915,12 +1129,26 @@ async fn run_controller_task(
                     active_codec = welcome.codec;
                     active_target_fps = 0;
                     current_control_rx = Some(session.subscribe_control());
+                    let generation = ctx.state.lock().gnb.generation;
+                    let (_, selected) = session.connection_snapshot(None);
+                    let route = session_route(selected, &ctx.state, &ctx.lan_cache, &session.remote_id());
+                    ctx.state.update(|s| {
+                        s.event(Stage::Authorized, None, None);
+                        clear_session_route(&mut s.session);
+                        if route != yq_core::transport::RouteKind::Gnb || (generation == s.gnb.generation && s.gnb.running) {
+                            s.session.hud_path_kind = route.as_str().to_owned();
+                        }
+                        s.record_selected();
+                        if recorded_recent {
+                            s.event(Stage::Recovered, None, None);
+                        }
+                    });
 
-                    if can_control {
+                    if can_input {
                         match session.open_input().await {
                             Ok(sender) => ctx.input.set(Some(sender)),
                             Err(err) => {
-                                terminal_error = Some(format!("打开输入通道失败：{err}"));
+                                terminal_error = Some((FailureReason::InputFailed, format!("打开输入通道失败：{err}")));
                                 break;
                             }
                         }
@@ -930,18 +1158,20 @@ async fn run_controller_task(
 
                     #[cfg(windows)]
                     {
-                        match build_windows_receiver(&gpu, &session, active_codec, welcome.width, welcome.height) {
-                            Ok(handle) => {
-                                snapshot_rx = Some(handle.snapshot.clone());
-                                receiver = Some(handle);
-                            }
-                            Err(err) => {
-                                terminal_error = Some(format!("启动视频解码管线失败：{err}"));
-                                break;
+                        if needs_desktop_receiver(headless_terminal, headless_files) {
+                            match build_windows_receiver(&gpu, &session, &ctx.state, active_codec, welcome.width, welcome.height) {
+                                Ok(handle) => {
+                                    snapshot_rx = Some(handle.snapshot.clone());
+                                    receiver = Some(handle);
+                                }
+                                Err(err) => {
+                                    terminal_error = Some((FailureReason::DecodeFailed, format!("启动视频解码管线失败：{err}")));
+                                    break;
+                                }
                             }
                         }
-                        if can_control {
-                            clip_host.start_windows_session(&session).await;
+                        if can_control && !mac_host {
+                            clip_host.start_windows_session(&session, clipboard_on).await;
                         }
                     }
                     #[cfg(target_os = "android")]
@@ -959,6 +1189,13 @@ async fn run_controller_task(
                         ));
                     }
 
+                    if mac_host && !video_paused {
+                        if session.send_control(ControlMessage::SetVideoPaused { paused: false }).await.is_err() {
+                            terminal_error = Some((FailureReason::Transport, "无法向 Mac 发送桌面启动请求".to_owned()));
+                            break;
+                        }
+                        mac_desktop_started = true;
+                    }
                     current_session = Some(Arc::clone(&session));
                     let peer = session.peer_features();
                     let quality_supported = peer.has(FEATURE_QUALITY_TIER);
@@ -976,22 +1213,24 @@ async fn run_controller_task(
                     } else {
                         short_id(&session.remote_id())
                     };
-                    term_state.reset();
                     pending_headless_open = false;
                     connected_at_ns = monotonic_ns();
                     ctx.state.update(|s| {
                         s.session.phase = "connected".to_owned();
                         s.session.peer_label = peer_name.clone();
-                        s.session.notice.clear();
+                        s.session.notice = if ctx.requested_perm == permission::CONTROL && session.permission() == permission::VIEW {
+                            "对方已允许仅观看，本次连接无法操作远程键鼠。".to_owned()
+                        } else if mac_host && can_control && !can_input && !video_paused {
+                            mac_desktop::READ_ONLY.to_owned()
+                        } else {
+                            recovery.resume_notice()
+                        };
                         s.session.error.clear();
-                        s.session.read_only = !can_control;
-                        s.session.clipboard_on = can_control;
+                        s.session.read_only = !can_input;
+                        s.session.clipboard_on = clipboard_on;
                         s.session.audio_on = false;
                         s.session.remote_muted = false;
                         s.session.relative_mouse = false;
-                        clear_session_route(&mut s.session);
-                        s.session.fps = 0;
-                        s.session.bitrate_kbps = 0;
                         s.session.quality_tier = QualityTier::Hd.as_str().to_owned();
                         s.session.quality_supported = quality_supported;
                         s.session.privacy_mode = false;
@@ -1000,7 +1239,7 @@ async fn run_controller_task(
                         s.session.headless_terminal = headless_terminal;
                         s.session.headless_files = headless_files;
                         s.session.terminal_supported = terminal_supported;
-                        s.session.terminal = term_state.snapshot();
+                        ControllerTerminalState::reset(&mut s.session.terminal);
                         s.session.width = u32::from(welcome.width);
                         s.session.height = u32::from(welcome.height);
                         s.session.pin_alert = None;
@@ -1017,7 +1256,7 @@ async fn run_controller_task(
                         reset_virtual_display_state(&mut s.session, false);
                         reset_remote_cursor_state(&mut s.session);
                     });
-                    if can_control {
+                    if can_control && !mac_host {
                         gamepad_host = Some(ControllerGamepadHost::start(
                             &ctx.runtime,
                             Arc::clone(&ctx.input),
@@ -1027,18 +1266,13 @@ async fn run_controller_task(
                     }
                     ctx.port_forward.attach_session(&session);
 
-                    if headless_terminal || headless_files {
-                        let _ = session
-                            .send_control(ControlMessage::SetVideoPaused { paused: true })
-                            .await;
-                    }
-                    if headless_terminal {
+                    if recovery.terminal_lost {
+                        term_state.set_error("网络恢复，原终端已断开。请重新打开，之前的命令不会自动执行。".into());
+                    } else if headless_terminal && !recorded_recent {
                         if !can_control {
                             term_state.set_error(REFUSE_READ_ONLY.to_owned());
-                            term_state.sync_to_state(&ctx.state);
                         } else if terminal_supported {
                             let tid = term_state.begin_open();
-                            term_state.sync_to_state(&ctx.state);
                             let _ = session
                                 .send_control(ControlMessage::TerminalOpen {
                                     term_id: tid,
@@ -1048,25 +1282,27 @@ async fn run_controller_task(
                                 .await;
                         } else {
                             let _ = term_state.begin_open();
-                            term_state.sync_to_state(&ctx.state);
                             pending_headless_open = true;
                         }
                     }
 
-                    let mut fh = ControllerFileHost::new_with_clipboard(
-                        Arc::clone(&ctx.state),
-                        Some(Arc::clone(clip_host.coordinator())),
-                    );
-                    let to_resume = std::mem::take(&mut pending_resume_transfers);
-                    fh.queue_reconnect_resume(to_resume);
-                    fh.attach_if_ready(&session);
-                    file_host = Some(fh);
+                    if can_control {
+                        let mut fh = ControllerFileHost::new_with_clipboard(
+                            Arc::clone(&ctx.state),
+                            Some(Arc::clone(clip_host.coordinator())),
+                        );
+                        let to_resume = std::mem::take(&mut pending_resume_transfers);
+                        fh.queue_reconnect_resume(to_resume);
+                        fh.attach_if_ready(&session);
+                        file_host = Some(fh);
+                    }
 
                     if !recorded_recent {
                         recorded_recent = true;
                         let (rec_id, rec_platform) = match &resolved {
                             ResolvedTarget::Directory { short_id, .. } => {
-                                (Some(short_id.clone()), "windows".to_owned())
+                                let platform = if mac_host { "macos-desktop" } else if known_mac { "macos" } else { "windows" };
+                                (Some(short_id.clone()), platform.to_owned())
                             }
                             ResolvedTarget::Lan { device, .. } => {
                                 let plat = if device.platform.trim().is_empty() {
@@ -1092,19 +1328,27 @@ async fn run_controller_task(
                     }
                 }
                 Some(SessionEvent::Down { .. }) => {
+                    if ctx.cancelled.load(Ordering::Acquire) { break; }
                     p2p_upgrader.reset_path();
                     // Do not keep displaying a vanished path while media tears down.
                     ctx.state.update(|s| {
+                        recovery.terminal_lost = matches!(s.session.terminal.phase.as_str(), "opening" | "open");
+                        recovery.privacy_lost = s.session.privacy_mode || pending_privacy_changes != 0;
+                        recovery.forwarding_lost = s.port_forwards.iter().any(|rule| rule.active_conns > 0);
+                        s.session.clipboard_on = false;
+                        s.session.read_only = true;
+                        s.event(Stage::Disconnected, None, Some(FailureReason::ConnectionLost));
                         s.session.phase = "reconnecting".to_owned();
                         s.session.notice = "网络切换中，正在自动重连…".to_owned();
                         clear_session_route(&mut s.session);
                     });
                     ctx.macro_replay.cancel_and_release(&ctx.input);
+                    ctx.input.release_all();
+                    ctx.input.set(None);
                     if let Some(gp) = gamepad_host.take() {
                         gp.stop().await;
                     }
                     ctx.port_forward.teardown();
-                    ctx.input.set(None);
                     current_session = None;
                     current_control_rx = None;
                     applied_tier = QualityTier::Hd;
@@ -1116,19 +1360,15 @@ async fn run_controller_task(
                         let _ = tx.send(Err("远控连接中断，WOL 代发失败".to_owned()));
                     }
                     term_state.close();
-                    term_state.sync_to_state(&ctx.state);
                     if let Some(mut fh) = file_host.take() {
-                        for src in fh.take_incomplete_sources_for_reconnect() {
-                            if !pending_resume_transfers.contains(&src) {
-                                pending_resume_transfers.push(src);
-                            }
-                        }
+                        pending_resume_transfers.merge(fh.take_incomplete_sources_for_reconnect());
                         fh.teardown();
                     }
                     clip_host.teardown_session();
                     #[cfg(windows)]
                     {
                         teardown_windows_session(&mut receiver, &mut audio_handle).await;
+                        VideoSurfaceBridge::global().clear_active();
                         snapshot_rx = None;
                         audio_lat_tx = None;
                     }
@@ -1151,11 +1391,16 @@ async fn run_controller_task(
                     });
                 }
                 Some(SessionEvent::GivenUp(err)) => {
-                    terminal_error = Some(friendly_connect_error(&err));
+                    terminal_error = Some((FailureReason::connection(&err), friendly_connect_error(&err)));
                     break;
                 }
             },
             ctrl = recv_control_opt(&mut current_control_rx) => match ctrl {
+                Some(ControlMessage::FirstInputApplied) => {
+                    if current_session.as_ref().is_some_and(|session| session.permission() == permission::CONTROL) {
+                        ctx.state.trace_event(Stage::FirstInput, None, None);
+                    }
+                }
                 Some(ControlMessage::Features { .. }) => {
                     if let Some(session) = current_session.as_ref() {
                         sync_peer_capabilities(session, &ctx.state, &mut file_host);
@@ -1164,8 +1409,8 @@ async fn run_controller_task(
                             pending_headless_open = false;
                             if session.permission() == permission::CONTROL
                                 && session.peer_features().has(FEATURE_TERMINAL)
+                                && let Some(tid) = term_state.active_term_id()
                             {
-                                let tid = term_state.snapshot().term_id;
                                 let _ = session
                                     .send_control(ControlMessage::TerminalOpen {
                                         term_id: tid,
@@ -1175,7 +1420,6 @@ async fn run_controller_task(
                                     .await;
                             } else {
                                 term_state.set_error("对端版本暂不支持远程终端".to_owned());
-                                term_state.sync_to_state(&ctx.state);
                             }
                         }
                     }
@@ -1195,10 +1439,11 @@ async fn run_controller_task(
                         s.session.height = u32::from(height);
                     });
                     #[cfg(windows)]
-                    if let Some(session) = current_session.as_ref() {
+                    if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref() {
                         rebuild_windows_receiver(
                             &gpu,
                             session,
+                            &ctx.state,
                             active_codec,
                             width,
                             height,
@@ -1215,13 +1460,14 @@ async fn run_controller_task(
                     if should_rebuild_receiver_for_quality(applied_tier, tier) {
                         applied_tier = tier;
                         #[cfg(windows)]
-                        if let Some(session) = current_session.as_ref()
+                        if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref()
                             && frame_dims.0 > 0
                             && frame_dims.1 > 0
                         {
                             rebuild_windows_receiver(
                                 &gpu,
                                 session,
+                                &ctx.state,
                                 active_codec,
                                 frame_dims.0,
                                 frame_dims.1,
@@ -1249,13 +1495,14 @@ async fn run_controller_task(
                         }
                     });
                     #[cfg(windows)]
-                    if let Some(session) = current_session.as_ref()
+                    if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref()
                         && frame_dims.0 > 0
                         && frame_dims.1 > 0
                     {
                         rebuild_windows_receiver(
                             &gpu,
                             session,
+                            &ctx.state,
                             active_codec,
                             frame_dims.0,
                             frame_dims.1,
@@ -1276,13 +1523,14 @@ async fn run_controller_task(
                         };
                     });
                     #[cfg(windows)]
-                    if let Some(session) = current_session.as_ref()
+                    if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref()
                         && frame_dims.0 > 0
                         && frame_dims.1 > 0
                     {
                         rebuild_windows_receiver(
                             &gpu,
                             session,
+                            &ctx.state,
                             active_codec,
                             frame_dims.0,
                             frame_dims.1,
@@ -1327,19 +1575,15 @@ async fn run_controller_task(
                 }
                 Some(ControlMessage::TerminalOpened { term_id, shell }) => {
                     term_state.on_opened(term_id, shell);
-                    term_state.sync_to_state(&ctx.state);
                 }
                 Some(ControlMessage::TerminalRefused { term_id, reason }) => {
                     term_state.on_refused(term_id, reason);
-                    term_state.sync_to_state(&ctx.state);
                 }
                 Some(ControlMessage::TerminalData { term_id, data }) => {
                     term_state.on_data(term_id, &data);
-                    term_state.sync_to_state(&ctx.state);
                 }
                 Some(ControlMessage::TerminalExited { term_id, exit_code }) => {
                     term_state.on_exited(term_id, exit_code);
-                    term_state.sync_to_state(&ctx.state);
                 }
                 Some(ControlMessage::WolRelayResult { ok, message }) => {
                     if let Some(tx) = pending_wol_reply.take() {
@@ -1386,7 +1630,6 @@ async fn run_controller_task(
             },
             cmd = cmd_rx.recv() => match cmd {
                 Some(SessionControlCmd::Disconnect) | None => {
-                    user_disconnected = true;
                     break;
                 }
                 Some(SessionControlCmd::SelectDisplay(id)) => {
@@ -1397,6 +1640,11 @@ async fn run_controller_task(
                     }
                 }
                 Some(SessionControlCmd::Clipboard(cb_cmd)) => {
+                    if let ClipboardHostCmd::SetEnabled(enabled) = &cb_cmd
+                        && current_session.as_ref().is_some_and(|s| s.permission() == permission::CONTROL)
+                    {
+                        recovery.clipboard_disabled = !enabled;
+                    }
                     clip_host.handle_cmd(cb_cmd, current_session.as_ref()).await;
                 }
                 Some(SessionControlCmd::SetRemoteMute(muted)) => {
@@ -1526,31 +1774,52 @@ async fn run_controller_task(
                     }
                 }
                 Some(SessionControlCmd::SetVideoPaused(paused)) => {
+                    let Some(session) = current_session.as_ref() else { continue; };
                     if !paused {
+                        let flags = session.peer_features().bits();
+                        if let Some(reason) = mac_desktop::desktop_error(known_mac, flags) {
+                            ctx.state.update(|s| s.session.notice = reason.to_owned());
+                            continue;
+                        }
+                        #[cfg(windows)]
+                        if !needs_desktop_receiver(headless_terminal, headless_files) && receiver.is_none() {
+                            match build_windows_receiver(&gpu, session, &ctx.state, active_codec, frame_dims.0, frame_dims.1) {
+                                Ok(handle) => {
+                                    snapshot_rx = Some(handle.snapshot.clone());
+                                    receiver = Some(handle);
+                                }
+                                Err(err) => {
+                                    ctx.state.update(|s| {
+                                        s.event(Stage::Unavailable, None, Some(FailureReason::DecodeFailed));
+                                        s.session.notice = format!("桌面解码初始化失败，保留当前会话：{err}");
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
                         headless_terminal = false;
                         headless_files = false;
                         ctx.state.update(|s| {
                             s.session.headless_terminal = false;
                             s.session.headless_files = false;
+                            if session.permission() == permission::CONTROL
+                                && !mac_desktop::input_allowed(true, flags) {
+                                s.session.notice = mac_desktop::READ_ONLY.to_owned();
+                            }
                         });
                     }
-                    if let Some(session) = current_session.as_ref() {
-                        let _ = session
-                            .send_control(ControlMessage::SetVideoPaused { paused })
-                            .await;
-                    }
+                    video_paused = paused;
+                    mac_desktop_started = !paused && session.peer_features().has(FEATURE_MAC_HOST);
+                    let _ = session.send_control(ControlMessage::SetVideoPaused { paused }).await;
                 }
                 Some(SessionControlCmd::TerminalOpen { cols, rows }) => {
                     if let Some(session) = current_session.as_ref() {
                         if session.permission() != permission::CONTROL {
                             term_state.set_error(REFUSE_READ_ONLY.to_owned());
-                            term_state.sync_to_state(&ctx.state);
                         } else if !session.peer_features().has(FEATURE_TERMINAL) {
                             term_state.set_error("对端版本暂不支持远程终端".to_owned());
-                            term_state.sync_to_state(&ctx.state);
                         } else {
                             let tid = term_state.begin_open();
-                            term_state.sync_to_state(&ctx.state);
                             let _ = session
                                 .send_control(ControlMessage::TerminalOpen {
                                     term_id: tid,
@@ -1561,9 +1830,11 @@ async fn run_controller_task(
                         }
                     }
                 }
-                Some(SessionControlCmd::TerminalInput(data)) => {
+                Some(SessionControlCmd::TerminalInput {term_id, data}) => {
                     if let Some(session) = current_session.as_ref()
+                        && session.permission() == permission::CONTROL
                         && let Some(tid) = term_state.active_term_id()
+                        && tid == term_id
                     {
                         for chunk in split_utf8_chunks(data.as_bytes(), TERMINAL_CHUNK_MAX) {
                             let _ = session
@@ -1577,9 +1848,9 @@ async fn run_controller_task(
                 }
                 Some(SessionControlCmd::TerminalClear) => {
                     term_state.clear();
-                    term_state.sync_to_state(&ctx.state);
                 }
                 Some(SessionControlCmd::TerminalClose) => {
+                    pending_headless_open = false;
                     if let Some(tid) = term_state.close()
                         && let Some(session) = current_session.as_ref()
                     {
@@ -1587,7 +1858,6 @@ async fn run_controller_task(
                             .send_control(ControlMessage::TerminalClose { term_id: tid })
                             .await;
                     }
-                    term_state.sync_to_state(&ctx.state);
                 }
                 Some(SessionControlCmd::WolRelay {
                     mac,
@@ -1677,6 +1947,42 @@ async fn run_controller_task(
             },
             _ = stats_ticker.tick() => {
                 if let Some(session) = current_session.as_ref() {
+                    // A raw ticket need not have directory metadata. Also catch
+                    // permission revocation or a failed native capture startup.
+                    let peer = session.peer_features();
+                    if peer.has(FEATURE_MAC_HOST) && session.permission() == permission::CONTROL
+                        && !mac_desktop::input_allowed(true, peer.bits()) && !ctx.state.lock().session.read_only
+                    {
+                        ctx.input.release_all();
+                        ctx.input.set(None);
+                        ctx.state.update(|s| {
+                            s.session.read_only = true;
+                            s.session.notice = mac_desktop::READ_ONLY.to_owned();
+                        });
+                    }
+                    if peer.has(FEATURE_MAC_HOST) && !video_paused {
+                        if let Some(reason) = mac_desktop::desktop_error(true, peer.bits()) {
+                            terminal_error = Some((FailureReason::PermissionDenied, reason.to_owned()));
+                            break;
+                        }
+                        if !mac_desktop_started {
+                            let can_input = mac_desktop::input_allowed(
+                                session.permission() == permission::CONTROL, peer.bits());
+                            if !can_input { ctx.input.set(None); }
+                            ctx.state.update(|s| {
+                                s.session.read_only = !can_input;
+                                s.session.clipboard_on = false;
+                                if !can_input && session.permission() == permission::CONTROL {
+                                    s.session.notice = mac_desktop::READ_ONLY.to_owned();
+                                }
+                            });
+                            if session.send_control(ControlMessage::SetVideoPaused { paused: false }).await.is_err() {
+                                terminal_error = Some((FailureReason::Transport, "无法启动 Mac 桌面".into()));
+                                break;
+                            }
+                            mac_desktop_started = true;
+                        }
+                    }
                     let gnb_generation = ctx.state.lock().gnb.generation;
                     let (info, selected) = session.connection_snapshot(custom_relay_host.as_deref());
                     let (seq, surf_w, surf_h) = VideoSurfaceBridge::global().frame_metrics();
@@ -1717,20 +2023,28 @@ async fn run_controller_task(
                     let rtt_ms = info
                         .rtt_ms
                         .filter(|v| v.is_finite() && *v >= 0.0)
-                        .map(|v| v.round() as u32)
+                        // Reserve zero for absent samples. A fast LAN often measures below 1 ms.
+                        .map(|v| (v.ceil() as u32).max(1))
                         .unwrap_or(0);
                     let fps = if panel.fps.is_finite() && panel.fps >= 0.0 { panel.fps.round() as u32 } else { 0 };
                     let bitrate_kbps = ((panel.decoded_bytes_per_sec.saturating_mul(8)) / 1000)
                         .min(u64::from(u32::MAX)) as u32;
                     sync_peer_capabilities(session, &ctx.state, &mut file_host);
-                    if pending_headless_open
+                    if pending_headless_open && peer.has(FEATURE_MAC_HOST | FEATURE_TERMINAL)
+                        && session.permission() == permission::CONTROL
+                        && let Some(term_id) = term_state.active_term_id()
+                    {
+                        pending_headless_open = false;
+                        let _ = session.send_control(ControlMessage::TerminalOpen {
+                            term_id, cols: 120, rows: 32,
+                        }).await;
+                    } else if pending_headless_open
                         && monotonic_ns().saturating_sub(connected_at_ns) >= 2_000_000_000
                     {
                         pending_headless_open = false;
                         term_state.set_error("对端版本暂不支持远程终端".to_owned());
-                        term_state.sync_to_state(&ctx.state);
                     }
-                    ctx.state.update(|s| {
+                    ctx.state.update_hud(|s| {
                         s.session.signal = sig;
                         s.session.session_time = elapsed;
                         s.session.hud_telemetry = telemetry;
@@ -1740,7 +2054,7 @@ async fn run_controller_task(
                         s.session.bitrate_kbps = bitrate_kbps;
                         s.session.width = w;
                         s.session.height = h;
-                        if s.session.frame_seq == 0 && seq > 0 {
+                        if s.session.frame_seq == 0 && seq > 0 && surf_w > 0 && surf_h > 0 {
                             s.session.frame_seq = seq;
                         }
                         if s.session.phase == "connected" {
@@ -1751,11 +2065,29 @@ async fn run_controller_task(
                             }
                         }
                     });
+                    ctx.state.trace_route_change();
                 }
             }
         }
     }
 
+    if let Some((reason, error)) = terminal_error.take()
+        && !ctx.cancelled.load(Ordering::Acquire)
+    {
+        // Stop timing at the failure, not after draining the media pipeline.
+        set_session_error(&ctx.state, reason, error);
+    } else {
+        ctx.state.update(|s| {
+            s.finish_attempt();
+            let touch_mode = s.session.touch_mode.clone();
+            let mac_key_swap = s.session.mac_key_swap;
+            s.session = SessionSnapshot {
+                touch_mode,
+                mac_key_swap,
+                ..SessionSnapshot::default()
+            };
+        });
+    }
     let _ = sup_shut_tx.send(true);
     ctx.macro_replay.cancel_and_release(&ctx.input);
     if let Some(gp) = gamepad_host.take() {
@@ -1778,32 +2110,6 @@ async fn run_controller_task(
     if let Some(tx) = pending_wol_reply.take() {
         let _ = tx.send(Err("远控会话已断开".to_owned()));
     }
-    drop(_guard);
-    if user_disconnected || ctx.cancelled.load(Ordering::Acquire) {
-        ctx.state.update(|s| {
-            let touch_mode = s.session.touch_mode.clone();
-            let mac_key_swap = s.session.mac_key_swap;
-            s.session = SessionSnapshot {
-                touch_mode,
-                mac_key_swap,
-                ..SessionSnapshot::default()
-            };
-        });
-    } else if let Some(err) = terminal_error {
-        if !ctx.cancelled.load(Ordering::Acquire) {
-            set_session_error(&ctx.state, err);
-        }
-    } else {
-        ctx.state.update(|s| {
-            let touch_mode = s.session.touch_mode.clone();
-            let mac_key_swap = s.session.mac_key_swap;
-            s.session = SessionSnapshot {
-                touch_mode,
-                mac_key_swap,
-                ..SessionSnapshot::default()
-            };
-        });
-    }
 }
 
 struct DialAttempt {
@@ -1814,8 +2120,8 @@ struct DialAttempt {
     upgrade: Option<GnbRedial>,
 }
 
-/// Reuse the initial lookup once. Every reconnect must refresh the address
-/// but must never carry a previous session's credentials to another peer.
+/// Reuse the initial lookup once. If local routes are missing, refresh
+/// without ever sending the previous session's credentials to another peer.
 async fn directory_addr_for_attempt(
     peer: EndpointId,
     first: Option<EndpointAddr>,
@@ -1882,6 +2188,7 @@ async fn dial_once(
     state: &Arc<AppState>,
     pin_rx: &Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<PinAnswer>>>,
 ) -> Result<ControllerSession, ConnectError> {
+    let mut fallback_sid = attempt.lan_fallback_sid;
     let (label, target_addr, password): (String, Option<EndpointAddr>, Option<PasswordInput>) =
         match resolved {
             ResolvedTarget::Ticket(ticket) => {
@@ -1894,21 +2201,62 @@ async fn dial_once(
                 short_id,
                 code,
             } => {
-                let Some(dir) = directory else {
-                    return Err(ConnectError::Transport("目录服务器未配置".into()));
+                let seed = if attempt.first_directory_addr.is_none()
+                    && (attempt.upgrade.is_some()
+                        || crate::gnb_dial::has_local_route(
+                            state,
+                            lan_cache,
+                            *peer,
+                            gnb_node.is_some(),
+                        )) {
+                    // Defer the directory to the dialer's one-shot fallback.
+                    // Re-read sockets after a pin prompt, never freeze them here.
+                    fallback_sid = Some(short_id.clone());
+                    Some(EndpointAddr::new(*peer))
+                } else {
+                    attempt.first_directory_addr
                 };
-                let addr = directory_addr_for_attempt(*peer, attempt.first_directory_addr, async {
-                    let reply = dir
-                        .dir
-                        .lookup(&dir.secret, short_id)
-                        .await
-                        .map_err(|e| ConnectError::Transport(e.to_string()))?;
-                    reply
-                        .endpoint_addr
-                        .filter(|_| reply.online)
-                        .ok_or_else(|| ConnectError::Transport("对方不在线".into()))
+                let addr = directory_addr_for_attempt(*peer, seed, async {
+                    let Some(dir) = directory else {
+                        state.trace_event(
+                            Stage::Unavailable,
+                            None,
+                            Some(FailureReason::DirectoryUnavailable),
+                        );
+                        return Err(ConnectError::Transport("目录服务器未配置".into()));
+                    };
+                    match crate::gnb_dial::lookup_peer(dir, short_id).await {
+                        Ok(Some(addr)) => Ok(addr),
+                        Ok(None) => {
+                            state.trace_event(
+                                Stage::Unavailable,
+                                None,
+                                Some(FailureReason::PeerOffline),
+                            );
+                            Err(ConnectError::Transport("对方不在线".into()))
+                        }
+                        Err(e) => {
+                            if e.is_transient() {
+                                state.trace_event(
+                                    Stage::Unavailable,
+                                    None,
+                                    Some(FailureReason::DirectoryUnavailable),
+                                );
+                            }
+                            Err(e)
+                        }
+                    }
                 })
-                .await?;
+                .await
+                .inspect_err(|e| {
+                    if !e.is_transient() {
+                        state.trace_event(
+                            Stage::Unavailable,
+                            None,
+                            Some(FailureReason::IdentityChanged),
+                        );
+                    }
+                })?;
                 let lbl = addr.id.to_string();
                 let pw = code
                     .clone()
@@ -1933,6 +2281,7 @@ async fn dial_once(
     let mut rx = pin_rx.lock().await;
     while rx.try_recv().is_ok() {}
 
+    let mut first_dial = true;
     let res = connect_trusting_new_key(
         || {
             let captured_keys = Arc::clone(&captured_keys);
@@ -1940,9 +2289,11 @@ async fn dial_once(
             let caps = caps.clone();
             let mut addr_ref = target_addr.clone();
             let upgrade = attempt.upgrade.as_ref();
-            let browsed_epoch = attempt.browsed_epoch;
-            let rebrowse = attempt.rebrowse_on_miss;
-            let fb_sid = attempt.lan_fallback_sid.clone();
+            let after_pin = !std::mem::take(&mut first_dial);
+            let browsed_epoch = attempt.browsed_epoch.filter(|_| !after_pin);
+            let rebrowse =
+                attempt.rebrowse_on_miss || (after_pin && attempt.browsed_epoch.is_some());
+            let mut fb_sid = fallback_sid.clone();
             let pw_ref = password
                 .as_ref()
                 .map(|p| PasswordInput::new(p.expose().to_owned()));
@@ -1951,31 +2302,48 @@ async fn dial_once(
                 // the overlay address from before that potentially long wait.
                 let mut gnb_ref = None;
                 match (resolved, addr_ref.as_mut()) {
-                    (ResolvedTarget::Directory { short_id, .. }, Some(addr))
-                        if gnb_node.is_some() =>
-                    {
-                        gnb_ref = match upgrade {
-                            Some(request) => request.current_addr(&state, addr.id, monotonic_ns()),
-                            None => {
-                                crate::gnb_dial::resolve_gnb_direct_endpoint_addr(
-                                    &state,
-                                    lan_cache,
-                                    short_id,
-                                    addr,
-                                    Some(&node.endpoint.id()),
-                                )
-                                .await
-                            }
-                        };
+                    (ResolvedTarget::Directory { short_id, .. }, Some(addr)) => {
+                        if after_pin {
+                            addr.addrs.clear();
+                            fb_sid = Some(short_id.clone());
+                        }
+                        if lan_cache
+                            .directory_peer(short_id)
+                            .is_some_and(|expected| expected != addr.id)
+                        {
+                            state.trace_event(
+                                Stage::Unavailable,
+                                None,
+                                Some(FailureReason::IdentityChanged),
+                            );
+                            return Err(ConnectError::Handshake(
+                                "目录返回的设备身份已改变，已停止重连".into(),
+                            ));
+                        }
+                        gnb_ref = upgrade.and_then(|request| {
+                            request.current_addr(&state, addr.id, monotonic_ns())
+                        });
                     }
                     (ResolvedTarget::Lan { device, .. }, Some(addr)) => {
                         *addr = match upgrade {
                             Some(request) => request
                                 .current_addr(&state, addr.id, monotonic_ns())
                                 .unwrap_or_else(|| EndpointAddr::new(addr.id)),
+                            // The dialer re-reads live cache observations between routes.
+                            None if lan_cache.get_by_id_b64(&device.id_b64).is_some() => {
+                                EndpointAddr::new(addr.id)
+                            }
                             None => lan_addr_for_attempt(device, lan_cache, browsed_epoch)?,
                         };
-                        if rebrowse && addr.addrs.is_empty() {
+                        if rebrowse
+                            && addr.addrs.is_empty()
+                            && !crate::gnb_dial::has_local_route(
+                                &state,
+                                lan_cache,
+                                addr.id,
+                                gnb_node.is_some(),
+                            )
+                        {
                             *addr = rediscover_lan_peer(lan_cache, addr.id, async {
                                 tokio::task::spawn_blocking(|| discovery::browse(LAN_BROWSE_WINDOW))
                                     .await
@@ -1991,11 +2359,15 @@ async fn dial_once(
                 let on_auth = {
                     let state = Arc::clone(&state);
                     move || {
-                        state.update(|s| s.session.notice = "等待对方确认授权…".to_owned());
+                        state.update(|s| {
+                            s.event(Stage::Authorizing, None, None);
+                            s.session.notice = "等待对方确认授权…".to_owned();
+                        });
                     }
                 };
                 let out = crate::gnb_dial::dial_resolved_target(
                     &state,
+                    lan_cache,
                     node,
                     gnb_node,
                     resolved,
@@ -2007,6 +2379,7 @@ async fn dial_once(
                     requested_perm,
                     pin_pair,
                     pw_ref.as_ref(),
+                    yq_core::protocol::our_features() | yq_core::protocol::FEATURE_INPUT_RECEIPT,
                     on_auth,
                 )
                 .await;
@@ -2056,27 +2429,49 @@ fn sync_peer_capabilities(
     let gamepad_supported = peer.has(FEATURE_GAMEPAD) && can_control;
     let port_forward_supported = peer.has(FEATURE_PORT_FORWARD) && can_control;
     let virtual_display_supported = peer.has(FEATURE_VIRTUAL_DISPLAY) && can_control;
-    state.update(|s| {
-        s.session.quality_supported = quality_supported;
-        s.session.privacy_supported = privacy_supported;
-        s.session.file_supported = file_supported;
-        s.session.terminal_supported = terminal_supported;
-        s.session.color_supported = color_supported;
-        s.session.high_fps_supported = high_fps_supported;
-        s.session.gamepad_supported = gamepad_supported;
-        s.session.port_forward_supported = port_forward_supported;
-        s.session.virtual_display_supported = virtual_display_supported;
-    });
+    {
+        let mut s = state.lock();
+        if s.session.quality_supported != quality_supported {
+            s.session.quality_supported = quality_supported;
+        }
+        if s.session.privacy_supported != privacy_supported {
+            s.session.privacy_supported = privacy_supported;
+        }
+        if s.session.file_supported != file_supported {
+            s.session.file_supported = file_supported;
+        }
+        if s.session.terminal_supported != terminal_supported {
+            s.session.terminal_supported = terminal_supported;
+        }
+        if s.session.color_supported != color_supported {
+            s.session.color_supported = color_supported;
+        }
+        if s.session.high_fps_supported != high_fps_supported {
+            s.session.high_fps_supported = high_fps_supported;
+        }
+        if s.session.gamepad_supported != gamepad_supported {
+            s.session.gamepad_supported = gamepad_supported;
+        }
+        if s.session.port_forward_supported != port_forward_supported {
+            s.session.port_forward_supported = port_forward_supported;
+        }
+        if s.session.virtual_display_supported != virtual_display_supported {
+            s.session.virtual_display_supported = virtual_display_supported;
+        }
+    }
     if file_supported && let Some(fh) = file_host.as_mut() {
         fh.attach_if_ready(session);
     }
 }
 
-fn set_session_error(state: &Arc<AppState>, error: String) {
+fn set_session_error(state: &Arc<AppState>, cause: FailureReason, error: String) {
     state.update(|s| {
         if s.session.phase == "idle" {
             return;
         }
+        let reason = s.failure_reason(cause);
+        s.event(Stage::Failed, None, Some(reason));
+        clear_session_route(&mut s.session);
         s.session.phase = "error".to_owned();
         s.session.error = error;
         s.session.notice.clear();
@@ -2246,6 +2641,48 @@ mod tests {
         assert!(session.hud_telemetry.is_empty());
         assert!(session.signal.is_empty());
         assert_eq!(session.rtt_ms, 0);
+    }
+
+    #[test]
+    fn recovery_checks_original_grant_and_peer_before_restoring_work() {
+        let mut recovery = RecoveryState::default();
+        let peer = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let view = permission::VIEW;
+        let control = permission::CONTROL;
+        assert_eq!(
+            recovery.verify(peer, control, view).unwrap_err().0,
+            FailureReason::PermissionDenied
+        );
+        assert!(recovery.peer.is_none());
+        recovery.verify(peer, view, control).unwrap();
+        recovery.verify(peer, view, control).unwrap();
+        assert_eq!(
+            recovery.verify(other, view, control).unwrap_err().0,
+            FailureReason::IdentityChanged
+        );
+        assert_eq!(
+            recovery.verify(peer, control, control).unwrap_err().0,
+            FailureReason::PermissionDenied
+        );
+        assert_eq!(recovery.peer, Some((peer, view)));
+        assert!(recovery.resume_notice().is_empty());
+        recovery.privacy_lost = true;
+        recovery.terminal_lost = true;
+        recovery.forwarding_lost = true;
+        let note = recovery.resume_notice();
+        for token in ["隐私屏", "终端", "转发"] {
+            assert!(note.contains(token));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_and_terminal_only_sessions_defer_the_desktop_pipeline() {
+        assert!(!needs_desktop_receiver(true, false));
+        assert!(!needs_desktop_receiver(false, true));
+        assert!(!needs_desktop_receiver(true, true));
+        assert!(needs_desktop_receiver(false, false));
     }
 
     #[test]

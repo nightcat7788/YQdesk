@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
+import '../theme/yq_theme.dart';
 
 /// Dual-mode touch layer (`YqTouchMode.pointer` Virtual Trackpad and
 /// `YqTouchMode.direct` Direct Touch + Pinch Zoom) that keeps native desktop
@@ -768,7 +769,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                 left: 14,
                 child: SafeArea(
                   child: Material(
-                    color: const Color(0xE617181B),
+                    color: const Color(0xE61B2027),
                     borderRadius: BorderRadius.circular(999),
                     elevation: 8,
                     child: InkWell(
@@ -783,7 +784,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
-                            color: const Color(0xFFEA580C),
+                            color: YqTheme.primaryHover,
                             width: 1.2,
                           ),
                         ),
@@ -793,7 +794,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                             const Icon(
                               Icons.zoom_out_map_rounded,
                               size: 14,
-                              color: Color(0xFFFDBA74),
+                              color: Color(0xFFB4CEEF),
                             ),
                             const SizedBox(width: 6),
                             Text(
@@ -827,7 +828,7 @@ class _VirtualCursorPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (dragging) {
       final glowPaint = Paint()
-        ..color = const Color(0x66EA580C)
+        ..color = const Color(0x66476997)
         ..style = PaintingStyle.fill;
       canvas.drawCircle(const Offset(6, 6), 10, glowPaint);
     }
@@ -848,10 +849,10 @@ class _VirtualCursorPainter extends CustomPainter {
     canvas.drawPath(path.shift(const Offset(1, 1.5)), shadowPaint);
 
     final fillPaint = Paint()
-      ..color = dragging ? const Color(0xFFFDBA74) : Colors.white
+      ..color = dragging ? YqPalette.dark.navActiveFg : Colors.white
       ..style = PaintingStyle.fill;
     final strokePaint = Paint()
-      ..color = const Color(0xFF18181B)
+      ..color = const Color(0xFF1B2027)
       ..strokeWidth = 1.8
       ..strokeJoin = StrokeJoin.round
       ..style = PaintingStyle.stroke;

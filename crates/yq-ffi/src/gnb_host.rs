@@ -28,7 +28,10 @@ use yq_core::settings::{AccountSessionStore, SettingsStore};
 use crate::auth_store::DirectoryHandle;
 use crate::presence_host::LanDiscoveryCache;
 use crate::service_host::{ServiceCoordinator, read_service_gnb_status};
-use crate::service_ipc::{OwnerGnbSpec, owner_control_path, record_owner_gnb_spec};
+use crate::service_ipc::{
+    OwnerGnbBindings, OwnerGnbSpec, invalidate_owner_gnb_bindings, owner_control_path,
+    record_owner_gnb_lease, record_owner_gnb_spec,
+};
 use crate::state::{
     AppState, DeviceSnapshot, GnbPeerSnapshot, GnbSnapshot, LanDeviceSnapshot, local_host_name,
     normalize_short_id,
@@ -207,6 +210,7 @@ pub(crate) fn configured_gnb_peer_ips(state: &AppState) -> Vec<Ipv4Addr> {
     ips
 }
 
+/// Sorted and unique for the dialer's membership checks.
 pub(crate) fn active_gnb_peer_ips(state: &AppState) -> Vec<Ipv4Addr> {
     let s = state.lock();
     if !crate::gnb_dial::should_attempt_gnb_direct(&s.network_route_mode, s.gnb.running) {
@@ -965,6 +969,11 @@ impl GnbHost {
         }
 
         save_gnb_settings(&self.data_dir, &next)?;
+        // A replacement lease may involve a directory round trip. Never
+        // authorize the previous room's peers while waiting for that result.
+        if next != prev {
+            invalidate_owner_gnb_bindings(self.service.status_root());
+        }
         let probe = self.backend.probe_binaries();
         let delegated = self.service.is_delegated();
 
@@ -1083,12 +1092,18 @@ impl GnbHost {
                         last_service_spec = Some(off_spec);
                     }
                     cached_lease = None;
-                    state.update(|s| {
-                        if s.gnb.generation != generation {
-                            return;
-                        }
-                        if s.gnb.running || s.gnb.enabled {
-                            reset_overlay(s, &lan_cache);
+                    let mut s = state.lock();
+                    let g = &s.gnb;
+                    if g.generation == generation
+                        && (g.running
+                            || g.enabled
+                            || g.busy
+                            || g.binary_found != probe.binary_found
+                            || g.wintun_found != probe.wintun_found
+                            || g.service_managed != delegated)
+                    {
+                        if g.running || g.enabled {
+                            reset_overlay(&mut s, &lan_cache);
                         }
                         s.gnb.binary_found = probe.binary_found;
                         s.gnb.wintun_found = probe.wintun_found;
@@ -1096,7 +1111,7 @@ impl GnbHost {
                         s.gnb.running = false;
                         s.gnb.busy = false;
                         s.gnb.service_managed = delegated;
-                    });
+                    }
                 } else {
                     busy.store(true, Ordering::Release);
                     let step_res = reconcile_enabled_step(
@@ -1117,22 +1132,20 @@ impl GnbHost {
 
                     match step_res {
                         Ok(outcome) => {
-                            let (prev_running, prev_direct) = {
-                                let g = state.lock();
-                                (g.gnb.running, g.gnb.direct_peer_count)
-                            };
+                            let mut refresh_routes = false;
                             state.update(|s| {
                                 // A saved configuration can change while the network/ctl query
                                 // is awaiting I/O. Never publish the previous room's result.
                                 if s.gnb.generation != generation {
                                     return;
                                 }
-                                if s.gnb.running != outcome.running
-                                    || s.gnb.service_managed != delegated
-                                    || s.gnb.local_node_id != outcome.local_node_id
-                                    || s.gnb.virtual_ip != outcome.virtual_ip
-                                    || s.gnb.lease_peers.as_ref() != outcome.lease_peers.as_slice()
-                                {
+                                let changed = outcome.bindings_changed(&s.gnb, delegated);
+                                // A lease can move to another IP while the number of
+                                // direct peers and the process state stay unchanged.
+                                refresh_routes = outcome.running
+                                    && (changed
+                                        || outcome.direct_peer_count > s.gnb.direct_peer_count);
+                                if changed {
                                     reset_overlay(s, &lan_cache);
                                 }
                                 s.gnb.lease_peers = outcome.lease_peers.into();
@@ -1155,14 +1168,15 @@ impl GnbHost {
                                 s.gnb.status_kind = outcome.status_kind;
                             });
                             lan_cache.sync_to_state(&data_dir, &state, &controlling_short_id);
-                            if (outcome.running && !prev_running)
-                                || outcome.direct_peer_count > prev_direct
-                            {
+                            if refresh_routes {
                                 lan_cache.trigger_gnb_network_change();
                             }
                         }
                         Err(err) => {
                             cached_lease = None;
+                            if delegated {
+                                invalidate_owner_gnb_bindings(service.status_root());
+                            }
                             state.update(|s| {
                                 if s.gnb.generation != generation {
                                     return;
@@ -1235,6 +1249,30 @@ struct ReconcileOutcome {
     status_kind: String,
 }
 
+impl ReconcileOutcome {
+    fn bindings_changed(&self, previous: &GnbSnapshot, delegated: bool) -> bool {
+        if previous.running != self.running
+            || previous.service_managed != delegated
+            || previous.local_node_id != self.local_node_id
+            || previous.virtual_ip != self.virtual_ip
+            || previous.lease_peers.as_ref() != self.lease_peers.as_slice()
+        {
+            return true;
+        }
+        // In the absence of a lease the control sample *is* the mesh.
+        // Ignore latency, byte counters, labels and changes in row ordering.
+        if !self.lease_peers.is_empty() {
+            return false;
+        }
+        fn binding(p: &GnbPeerSnapshot) -> (u64, &str) {
+            (p.node_id, p.virtual_ip.trim())
+        }
+        let old = previous.peers.iter().map(binding);
+        let new = self.peers.iter().map(binding);
+        !old.clone().eq(new.clone()) && old.collect::<HashSet<_>>() != new.collect::<HashSet<_>>()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_enabled_step(
     data_dir: &Path,
@@ -1252,6 +1290,8 @@ async fn reconcile_enabled_step(
     let mode = GnbMode::parse(&settings.mode)
         .ok_or_else(|| format!("无效的组网模式：{}", settings.mode))?;
 
+    let mut refreshed = false;
+    let mut expires_unix_ms = 0;
     let (spec, lease_peers) = match mode {
         GnbMode::CustomConf => {
             let parsed = parse_gnb_conf_dir(Path::new(&settings.custom_conf_dir))?;
@@ -1292,8 +1332,12 @@ async fn reconcile_enabled_step(
                 if !account.is_logged_in() {
                     return Err("同账号自动组网需要先登录 YQdesk 账号".to_owned());
                 }
+                expires_unix_ms = account.expires_unix_ms;
                 (account.username, account.expires_unix_ms)
             } else {
+                // Mirrors GNB_ROOM_IDLE_TTL_MS on the directory. Only a
+                // successful directory refresh may extend an idle room.
+                expires_unix_ms = crate::state::unix_ms_now().saturating_add(86_400_000);
                 Default::default()
             };
             let cache_key = format!(
@@ -1313,6 +1357,7 @@ async fn reconcile_enabled_step(
             let lease = if need_fetch {
                 let fetched =
                     fetch_directory_gnb_lease(data_dir, secret_key, mode, settings).await?;
+                refreshed = true;
                 *cached_lease = Some((cache_key, fetched.clone(), Instant::now()));
                 fetched
             } else {
@@ -1368,10 +1413,29 @@ async fn reconcile_enabled_step(
         if let Some(last) = last_service_spec.as_ref() {
             spec.configuration_id = last.configuration_id;
         }
-        if user_initiated || last_service_spec.as_ref() != Some(&spec) {
+        let changed = user_initiated || last_service_spec.as_ref() != Some(&spec);
+        if changed {
             spec.configuration_id =
                 crate::state::unix_ms_now().max(spec.configuration_id.saturating_add(1));
-            record_owner_gnb_spec(service.status_root(), Some(spec.clone()))?;
+        }
+        if changed || refreshed {
+            if load_gnb_settings(data_dir) != *settings {
+                return Err("组网设置已更改，等待新配置".into());
+            }
+            let bindings = (mode != GnbMode::CustomConf).then(|| OwnerGnbBindings {
+                configuration_id: spec.configuration_id,
+                expires_unix_ms,
+                peers: lease_peers
+                    .iter()
+                    .map(|p| GnbMeshPeer {
+                        node_id: p.node_id,
+                        virtual_ip: p.virtual_ip.clone(),
+                        public_key: p.public_key.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+            record_owner_gnb_lease(service.status_root(), &spec, bindings)?;
             *last_service_spec = Some(spec.clone());
         }
         if let Some(svc_gnb) = read_service_gnb_status(service.status_root())
@@ -1765,6 +1829,54 @@ mod tests {
         assert!(recovered.running);
         assert_eq!(recovered.virtual_ip, spec.virtual_ip);
         assert_eq!(recovered.direct_peer_count, 1);
+    }
+
+    #[test]
+    fn a_running_mesh_detects_reassignment_without_direct_count_changes() {
+        let mut previous = GnbSnapshot {
+            running: true,
+            direct_peer_count: 1,
+            peers: vec![
+                GnbPeerSnapshot {
+                    node_id: 2,
+                    virtual_ip: "10.199.0.2".into(),
+                    ..Default::default()
+                },
+                GnbPeerSnapshot {
+                    node_id: 3,
+                    virtual_ip: "10.199.0.3".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut next = ReconcileOutcome {
+            binary_found: true,
+            wintun_found: true,
+            running: true,
+            local_node_id: previous.local_node_id,
+            virtual_ip: previous.virtual_ip.clone(),
+            effective_index_addr: String::new(),
+            direct_peer_count: 1,
+            peers: previous.peers.clone(),
+            lease_peers: Vec::new(),
+            status_message: String::new(),
+            status_kind: String::new(),
+        };
+        next.peers.reverse();
+        next.peers[0].rx_bytes += 42;
+        assert!(!next.bindings_changed(&previous, false));
+        next.peers[0].virtual_ip = "10.199.0.4".into();
+        assert!(next.bindings_changed(&previous, false));
+        next.lease_peers.push(GnbMeshPeer {
+            node_id: 3,
+            virtual_ip: "10.199.0.3".into(),
+            ..Default::default()
+        });
+        previous.lease_peers = next.lease_peers.clone().into();
+        assert!(!next.bindings_changed(&previous, false));
+        next.lease_peers[0].virtual_ip = "10.199.0.4".into();
+        assert!(next.bindings_changed(&previous, false));
     }
 
     #[test]

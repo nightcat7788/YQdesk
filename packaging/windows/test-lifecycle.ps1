@@ -37,13 +37,15 @@ function Get-MachineBaseline {
     }
 }
 . (Join-Path $PSScriptRoot 'test-package-common.ps1')
-function Invoke-InstallerProcess([string]$Exe, [string[]]$Options, [string]$Label, [switch]$ExpectBusy) {
+function Invoke-InstallerProcess([string]$Exe, [string[]]$Options, [string]$Label, [switch]$ExpectBusy, [switch]$ExpectDowngrade) {
     Assert-ClientIdle
     $log = Join-Path $root "$Label.log"
     $params = $quiet + $Options + @('/LOG="' + $log + '"')
     $proc = Start-Process -FilePath $Exe -ArgumentList $params -PassThru -WindowStyle Hidden -Wait
     try { $code = $proc.ExitCode } finally { $proc.Dispose() }
-    if ($ExpectBusy) {
+    if ($ExpectDowngrade) {
+        Assert-DowngradeBlocked $code $log $previous $current
+    } elseif ($ExpectBusy) {
         if ($code -eq 0 -or !(Select-String -LiteralPath $log -SimpleMatch 'YQdesk blocked by busy file: yq-cli.exe' -Quiet)) {
             throw "$Label did not reject a locked file (exit $code). See $log"
         }
@@ -57,15 +59,15 @@ function Assert-OwnedUserRegistration([string]$Dir) {
         throw 'Unexpected current-user installation. Refusing to invoke an unrelated uninstaller.'
     }
 }
-function Install-TestBuild($Package, [string]$Dir, [string]$Label, [switch]$ExpectBusy) {
+function Install-TestBuild($Package, [string]$Dir, [string]$Label, [switch]$ExpectBusy, $Expected = $Package, [switch]$ExpectDowngrade) {
     $options = @('/SP-', '/CURRENTUSER', '/NOCLOSEAPPLICATIONS', '/NORESTARTAPPLICATIONS', '/NOICONS',
         '/TASKS="!desktopicon,!installservice"', ('/DIR="' + $Dir + '"'))
-    Invoke-InstallerProcess $Package.Installer $options $Label -ExpectBusy:$ExpectBusy
+    Invoke-InstallerProcess $Package.Installer $options $Label -ExpectBusy:$ExpectBusy -ExpectDowngrade:$ExpectDowngrade
     Assert-OwnedUserRegistration $Dir
     $registered = Get-ItemProperty -LiteralPath $hkcu
-    if ($registered.DisplayVersion -ne $Package.Version) { throw 'Incorrect registered version' }
-    Assert-InstalledPayload $Package $Dir
-    Write-Host "$Label verified $($Package.Files.Count) installed files and current-user registration"
+    if ($registered.DisplayVersion -ne $Expected.Version) { throw 'Incorrect registered version' }
+    Assert-InstalledPayload $Expected $Dir
+    Write-Host "$Label verified $($Expected.Build), $($Expected.Files.Count) installed files and current-user registration"
 }
 function Invoke-UserLifecycle([string]$Scenario, $First, $Upgrade) {
     Assert-NoUserInstall
@@ -87,13 +89,24 @@ function Invoke-UserLifecycle([string]$Scenario, $First, $Upgrade) {
             } finally { $lockFile.Dispose() }
         } else {
             [IO.File]::WriteAllText($marker, $token)
+            $lockFile = [IO.File]::Open((Join-Path $dir 'yq-cli.exe'), 'Open', 'Read', 'Read')
+            try {
+                Install-TestBuild $Upgrade $dir "$Scenario-blocked-upgrade" -ExpectBusy -Expected $First
+            } finally { $lockFile.Dispose() }
             Install-TestBuild $Upgrade $dir "$Scenario-upgrade"
+            Assert-SetupAction (Join-Path $root "$Scenario-upgrade.log") $First $Upgrade -Repair:($First.Build -ceq $Upgrade.Build)
             if ([IO.File]::ReadAllText($marker) -cne $token) { throw 'Upgrade removed user content' }
+            if ($Scenario -eq 'upgrade' -and (Test-DowngradeGuard $First)) {
+                $before = (Get-FileHash -LiteralPath $uninstaller).Hash
+                Install-TestBuild $First $dir "$Scenario-blocked-downgrade" -ExpectDowngrade -Expected $Upgrade
+                if ((Get-FileHash -LiteralPath $uninstaller).Hash -cne $before) { throw 'Downgrade changed uninstaller' }
+            }
             # Reinstall over one damaged file inside this fixture only.
             $dll = Join-Path $dir 'gnb\wintun.dll'
             if ((Get-Item -LiteralPath $dll).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link' }
             [IO.File]::WriteAllText($dll, 'fixture')
             Install-TestBuild $Upgrade $dir "$Scenario-repair"
+            Assert-SetupAction (Join-Path $root "$Scenario-repair.log") $Upgrade $Upgrade -Repair
         }
     } finally {
         if ((Test-Path -LiteralPath $uninstaller -PathType Leaf) -and (Test-Path -LiteralPath $hkcu)) {
@@ -112,15 +125,27 @@ function Invoke-UserLifecycle([string]$Scenario, $First, $Upgrade) {
 Assert-NoUserInstall
 Assert-ClientIdle
 $current = Read-LocalPackage $OutputDir
+if ($current.Version -cne $current.Build) { throw 'Current installer must register its full build number' }
 $lock = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gnb-win64.json') -Raw | ConvertFrom-Json -AsHashtable
 foreach ($name in $lock.files.Keys) {
     if ($current.Files["gnb/$name"] -cne $lock.files[$name]) { throw "Bad GNB component $name" }
 }
 $previous = if ($PreviousDir) { Read-LocalPackage $PreviousDir } else { $current }
+if ($PreviousDir) { Assert-UpgradePair $previous $current }
 $baseline = @(Get-MachineBaseline) -join '|'
 $token = [guid]::NewGuid().ToString('N')
 $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "YQdesk-lifecycle-$token")).FullName
 Write-Host "Lifecycle test logs in $root"
 Invoke-UserLifecycle 'fresh' $current $null
-Invoke-UserLifecycle 'upgrade' $previous $current
+if ($PreviousDir) {
+    Invoke-UserLifecycle 'upgrade' $previous $current
+} else {
+    Write-Host 'No previous build supplied. Checking same-build repair only.'
+    Invoke-UserLifecycle 'repair' $current $current
+}
+$result = [ordered]@{ phase='CurrentUser'; previous=$previous.Hash; current=$current.Hash
+    previousPortable=$previous.PortableHash; currentPortable=$current.PortableHash
+    previousBuild=$previous.Build; currentBuild=$current.Build; upgradeTested=[bool]$PreviousDir
+    downgradeRejectionTested=([bool]$PreviousDir -and (Test-DowngradeGuard $previous)) }
+$result | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'CurrentUser.json') -Encoding utf8
 Write-Host 'Machine installation and service state unchanged.'

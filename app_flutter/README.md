@@ -14,7 +14,7 @@ app_flutter/
 │       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan/runNetworkDoctor 探测、headlessFiles 建连、标签管理、富剪贴板与 IDataObject 流式同步、虚拟屏/VDD 自动安装、限时分享、AI Skill 一键安装与无 DLL Mock 模式
 │       ├── input/scancode_map.dart       # Flutter PhysicalKeyboardKey -> PC AT Set-1 硬件扫描码映射
 │       ├── models/yq_state.dart          # 不可变状态模型（设备、彩色标签与硬件健康摘要、局域网设备、网络诊断 doctor、安全、会话遥测、headlessFiles、光标形态、画质、虚拟屏与 VDD busy 状态、限时分享、文件传输、virtual_ready 流式剪贴板、AI Skill 状态）
-│       ├── theme/yq_theme.dart           # Titanium Graphite & Signal Amber 深色旗舰 / Warm Sandstone 浅色双主题 Token、中文字体回退栈与等宽样式助手
+│       ├── theme/yq_theme.dart           # 石板灰与雾白双主题、蓝灰主色及状态色、中文字体回退栈与等宽样式助手
 │       ├── screens/
 │       │   ├── home_shell.dart           # 响应式主框架（桌面悬浮胶囊侧导岛 Floating Capsule Rail + 顶部仪器状态栏 + 全局 Ctrl+K 速连快捷键 / 移动端底栏 + 一键三态主题切换）
 │       │   ├── assist_screen.dart        # 远程协助页（非对称 11:9 Bento 驾驶舱双主卡严格等高对齐、下沉式 ID 读数槽、智能粘贴拆分、15 分钟限时只读网页分享生成/复制/撤回胶囊、四态局域网发现与最近连接网格）

@@ -5,6 +5,7 @@ import '../bridge/yq_ffi_bridge.dart';
 import '../models/support_summary.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import '../widgets/connection_trace_panel.dart';
 import '../widgets/status_banner.dart';
 
 enum YqSettingsSection {
@@ -524,7 +525,7 @@ class SettingsScreenState extends State<SettingsScreen> {
               ),
               child: Row(
                 children: [
-                  Icon(Icons.memory_rounded, size: 17, color: p.infoBorder),
+                  Icon(Icons.memory_rounded, size: 17, color: p.infoFg),
                   const SizedBox(width: 8),
                   Text(
                     '硬件状态',
@@ -1002,7 +1003,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                         Icon(
                           Icons.auto_awesome_rounded,
                           size: 14,
-                          color: p.navActiveBorder,
+                          color: p.navActiveFg,
                         ),
                         const SizedBox(width: 6),
                         Flexible(
@@ -1115,7 +1116,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                     child: Icon(
                       Icons.policy_rounded,
                       size: 17,
-                      color: p.infoBorder,
+                      color: p.infoFg,
                     ),
                   ),
                   const SizedBox(width: 9),
@@ -1413,7 +1414,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                             children: [
                               Icon(
                                 Icons.verified_rounded,
-                                color: p.okBorder,
+                                color: p.okFg,
                                 size: 20,
                               ),
                               const SizedBox(width: 12),
@@ -1600,7 +1601,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                       Icon(
                         Icons.desktop_windows_rounded,
                         size: 15,
-                        color: p.okBorder,
+                        color: p.okFg,
                       ),
                       const SizedBox(width: 6),
                       Text(
@@ -1718,9 +1719,14 @@ class SettingsScreenState extends State<SettingsScreen> {
     final p = YqTheme.paletteOf(context);
     return Column(
       children: [
+        KeyedSubtree(
+          key: _routeAnchor,
+          child: _buildRouteModeCard(context, state),
+        ),
+        const SizedBox(height: 16),
         YqSectionCard(
-          title: '目录与中继服务器',
-          subtitle: '配置自建目录服务器地址与团队注册码，实时反馈注册与握手结果',
+          title: '目录服务器',
+          subtitle: '用于账号登录、设备发现和身份验证。',
           trailing: _networkDirty ? _unsavedBadge('network') : null,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1826,11 +1832,6 @@ class SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const SizedBox(height: 16),
-        KeyedSubtree(
-          key: _routeAnchor,
-          child: _buildRouteModeCard(context, state),
-        ),
-        const SizedBox(height: 16),
         YqSectionCard(
           title: '局域网发现',
           subtitle: '同网段内免服务器自动发现并直连其他 YQdesk 设备',
@@ -1861,7 +1862,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                 key: const Key('settings_direct_physical_nic_switch'),
                 contentPadding: EdgeInsets.zero,
                 title: Text(
-                  '物理网卡穿透代理直连',
+                  '优先使用物理网卡',
                   style: TextStyle(
                     color: p.textPrimary,
                     fontSize: 14.5,
@@ -1870,11 +1871,10 @@ class SettingsScreenState extends State<SettingsScreen> {
                 ),
                 subtitle: Text(
                   state.directPhysicalNic
-                      ? (state.gnb.running &&
-                                state.networkRouteMode != 'standard'
-                            ? '已开启（当前 OpenGNB 运行中，已自动保持全网卡监听以兼顾 10.199.0.x 虚拟网段）'
-                            : '已开启：QUIC 优先绑定硬件物理网卡，绕过 Clash / Mihomo / Surge 的 TUN 虚拟路由直连 P2P')
-                      : '关闭中：遵循系统默认路由；若开启代理 TUN 后被迫走中继，可打开此开关',
+                      ? (state.gnb.running && state.usesGnbRoute
+                            ? 'GNB 运行中，同时监听物理网卡和虚拟网卡。'
+                            : '局域网连接优先使用物理网卡，绕过代理的虚拟网卡。')
+                      : '使用系统默认路由。代理影响局域网连接时可开启。',
                   style: TextStyle(color: p.textSecondary, fontSize: 12.5),
                 ),
                 value: state.directPhysicalNic,
@@ -1893,46 +1893,37 @@ class SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 16),
         KeyedSubtree(key: _gnbAnchor, child: _buildGnbCard(context, state)),
         const SizedBox(height: 16),
-        _buildNetworkDoctorCard(context, state.doctor),
+        _buildNetworkDoctorCard(context, state.doctor, state.connectionTrace),
       ],
     );
   }
 
   Widget _buildRouteModeCard(BuildContext context, YqState state) {
     final p = YqTheme.paletteOf(context);
-    final activeMode = switch (state.networkRouteMode) {
-      'standard' => 'standard',
-      'gnb_first' => 'gnb_first',
-      _ => 'auto',
-    };
-    final doctorWeak =
-        state.doctor.grade == 'fair' || state.doctor.grade == 'poor';
-    final String summaryText = switch (activeMode) {
-      'standard' =>
-        '标准直连+中继：跳过 GNB 探测，按「局域网 → 公网 P2P → 自建/公共中继」直连，适合网络良好的日常环境。',
-      'gnb_first' =>
-        state.gnb.running
-            ? 'GNB 专网优先已开启。有可用专网地址时尝试直拨，网络超时后可尝试其他可用路径。'
-            : 'GNB 专网优先需要启用下方的 OpenGNB。未启用时可使用标准连接。',
-      _ =>
-        state.gnb.running
-            ? '自动推荐已联动 OpenGNB。可用时尝试专网直拨，请在会话中查看连接路径。'
-            : (doctorWeak
-                  ? '当前网络受限。可尝试开启下方的 OpenGNB，或检查中继配置。'
-                  : '默认使用标准连接。启用 OpenGNB 后会自动尝试可用的专网路径。'),
+    final gnb = state.gnb;
+    final activeMode = state.usesGnbRoute ? 'gnb_first' : 'standard';
+    final (summaryText, configureLabel) = switch (activeMode) {
+      'standard' => ('仅连接同一局域网内的设备。', null),
+      _ when gnb.running => ('优先局域网直连，无法直连时尝试 GNB 跨网。', null),
+      _ when !gnb.supported => ('此平台暂不支持 GNB 组网，目前只能使用局域网直连。', null),
+      _ when !gnb.binaryFound || !gnb.wintunFound => (
+        '本机缺少 GNB 组件，目前仅可局域网直连。请检查安装情况。',
+        '检查组件',
+      ),
+      _ when gnb.enabled => ('GNB 尚未就绪，目前仅可局域网直连。请检查两端的组网状态。', '检查 GNB 配置'),
+      _ => ('目前仅可局域网直连。跨网连接需两端启用 GNB 并加入同一网络。', '配置 GNB'),
     };
 
-    const options = <(String, String, IconData, Key)>[
-      ('auto', '自动推荐', Icons.auto_awesome_rounded, Key('route_mode_auto_btn')),
+    const options = <(String, YqSessionRoute, IconData, Key)>[
       (
         'standard',
-        '标准直连+中继',
-        Icons.wifi_tethering_rounded,
+        YqSessionRoute.lan,
+        Icons.lan_outlined,
         Key('route_mode_standard_btn'),
       ),
       (
         'gnb_first',
-        'GNB 专网优先',
+        YqSessionRoute.gnb,
         Icons.hub_rounded,
         Key('route_mode_gnb_first_btn'),
       ),
@@ -1940,8 +1931,7 @@ class SettingsScreenState extends State<SettingsScreen> {
 
     return YqSectionCard(
       key: const Key('network_route_mode_card'),
-      title: '连接路由策略',
-      subtitle: '选择建连时优先尝试的路径。实际线路取决于目标类型和网络状况。',
+      title: '连接方式',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1950,7 +1940,7 @@ class SettingsScreenState extends State<SettingsScreen> {
             spacing: 8,
             runSpacing: 8,
             children: [
-              for (final (mode, label, icon, btnKey) in options)
+              for (final (mode, route, icon, btnKey) in options)
                 ChoiceChip(
                   key: btnKey,
                   selected: activeMode == mode,
@@ -1960,7 +1950,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                     color: activeMode == mode ? p.navActiveFg : p.textSecondary,
                   ),
                   label: Text(
-                    label,
+                    route.connectionLabel,
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: activeMode == mode
@@ -1969,9 +1959,10 @@ class SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   onSelected: (_) {
-                    if (activeMode == mode) return;
+                    // A legacy "auto" choice can still be pinned explicitly.
+                    if (state.networkRouteMode == mode) return;
                     final res = widget.bridge.setNetworkRouteMode(mode);
-                    if (res.message.isNotEmpty) {
+                    if (!res.ok && res.message.isNotEmpty) {
                       ScaffoldMessenger.of(context)
                         ..hideCurrentSnackBar()
                         ..showSnackBar(SnackBar(content: Text(res.message)));
@@ -1989,6 +1980,13 @@ class SettingsScreenState extends State<SettingsScreen> {
               height: 1.45,
             ),
           ),
+          if (configureLabel != null)
+            TextButton.icon(
+              key: const Key('route_mode_configure_gnb'),
+              onPressed: () => showGnbSection(route: false),
+              icon: const Icon(Icons.settings_outlined, size: 16),
+              label: Text(configureLabel),
+            ),
         ],
       ),
     );
@@ -2076,8 +2074,8 @@ class SettingsScreenState extends State<SettingsScreen> {
 
     return YqSectionCard(
       key: const Key('network_gnb_card'),
-      title: 'OpenGNB 内网直连 (P2P 虚拟专网)',
-      subtitle: '使用 OpenGNB 和 WinTun 建立虚拟内网。两端加入同一网络后，可在「GNB 内网」查看节点和连接状态。',
+      title: 'GNB 组网',
+      subtitle: '两端加入同一网络后，可在「GNB 内网」查看设备和连接状态。',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -2136,11 +2134,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(
-                        Icons.shield_outlined,
-                        size: 14,
-                        color: p.infoBorder,
-                      ),
+                      Icon(Icons.shield_outlined, size: 14, color: p.infoFg),
                       const SizedBox(width: 6),
                       Flexible(
                         child: Text(
@@ -2172,7 +2166,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '启用 OpenGNB 虚拟专网直连',
+                        '启用 GNB',
                         style: TextStyle(
                           color: p.textPrimary,
                           fontSize: 14,
@@ -2181,9 +2175,11 @@ class SettingsScreenState extends State<SettingsScreen> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        gnb.serviceManaged
-                            ? '当前由 YQdesk 系统服务免弹窗零 UAC 自动守护虚拟网卡进程'
-                            : '开启后为本机配置虚拟内网地址，远控建连遵循上方的连接路由策略',
+                        state.networkRouteMode == 'standard'
+                            ? '跨网连接请在「连接方式」中选择「GNB 跨网」。'
+                            : gnb.serviceManaged
+                            ? '虚拟网卡由 YQdesk 系统服务管理。'
+                            : '开启后为本机分配虚拟内网地址。',
                         style: TextStyle(
                           color: p.textSecondary,
                           fontSize: 12.5,
@@ -2257,7 +2253,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                   Icon(
                     Icons.auto_awesome_rounded,
                     size: 18,
-                    color: p.navActiveBorder,
+                    color: p.navActiveFg,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -2570,6 +2566,7 @@ class SettingsScreenState extends State<SettingsScreen> {
   Widget _buildNetworkDoctorCard(
     BuildContext context,
     YqNetworkDoctorState doctor,
+    YqConnectionTrace? trace,
   ) {
     final p = YqTheme.paletteOf(context);
     final isCompact = MediaQuery.sizeOf(context).width < 560;
@@ -2593,12 +2590,14 @@ class SettingsScreenState extends State<SettingsScreen> {
     return YqSectionCard(
       key: const Key('network_doctor_card'),
       title: '网络诊断',
-      subtitle: '一键并发探测双栈 IPv4/IPv6、目录 HTTPS、自建中继 TCP/UDP 快速通道与局域网发现',
+      subtitle: '检查本机的局域网、目录服务和 GNB 状态。实际线路以连接记录为准。',
       trailing: isCompact ? null : runBtn,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (isCompact) ...[runBtn, const SizedBox(height: 14)],
+          ConnectionTracePanel(trace: trace),
+          const SizedBox(height: 12),
           if (doctor.running)
             Container(
               key: const Key('network_doctor_loading_state'),
@@ -2622,7 +2621,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '正在并发探测 5 项网络链路…',
+                          '正在检查网络环境…',
                           style: TextStyle(
                             color: p.infoFg,
                             fontSize: 13.5,
@@ -2631,7 +2630,7 @@ class SettingsScreenState extends State<SettingsScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '正在校验本机双栈 IPv4/IPv6、目录服务器 HTTPS、自建中继 TCP/UDP 1380B 快速通道与局域网 UDP 48710 端口，请稍候…',
+                          '正在检查局域网发现、目录服务和 GNB 组网状态。',
                           style: TextStyle(
                             color: p.infoFg,
                             fontSize: 12.5,
@@ -2665,13 +2664,13 @@ class SettingsScreenState extends State<SettingsScreen> {
                         child: Icon(
                           Icons.radar_rounded,
                           size: 19,
-                          color: p.infoBorder,
+                          color: p.infoFg,
                         ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          '尚未运行网络诊断。点击「开始网络诊断」将并发检测双栈 IPv4/IPv6、目录 HTTPS、自建中继 TCP/UDP 1380B 快速通道与局域网发现可用性。',
+                          '连接遇到问题时，可运行诊断并查看以下各项结果。',
                           style: TextStyle(
                             color: p.textSecondary,
                             fontSize: 13,
@@ -2688,12 +2687,12 @@ class SettingsScreenState extends State<SettingsScreen> {
                     runSpacing: 6,
                     children:
                         const [
-                              '双栈 IPv4/IPv6',
-                              '目录 HTTPS',
-                              '自建中继 TCP',
-                              '中继 UDP 1380B',
+                              '物理网卡 IPv4',
                               '局域网发现',
-                              '代理 / TUN 穿透',
+                              '目录服务',
+                              'GNB 运行状态',
+                              'GNB 节点',
+                              '代理 / TUN',
                             ]
                             .map(
                               (chip) => Container(
@@ -2815,7 +2814,7 @@ class SettingsScreenState extends State<SettingsScreen> {
       case 'good':
         bannerKind = YqNetworkStatusKind.ok;
         fallbackTitle = '网络链路优良';
-        fallbackAdvice = '当前网络支持低延迟直连与自建中继加速通道。';
+        fallbackAdvice = '网络探测正常。连接后可在会话中查看实际线路。';
         badgeLabel = '优良';
         badgeBg = p.okBg;
         badgeBorder = p.okBorder;
@@ -2823,7 +2822,7 @@ class SettingsScreenState extends State<SettingsScreen> {
       case 'fair':
         bannerKind = YqNetworkStatusKind.info;
         fallbackTitle = '网络链路一般';
-        fallbackAdvice = '部分快速通道受限，已自动启用备用链路兜底。';
+        fallbackAdvice = '部分探测未通过，请检查局域网或 GNB 组网状态。';
         badgeLabel = '一般';
         badgeBg = p.warnBg;
         badgeBorder = p.warnBorder;
@@ -2922,10 +2921,10 @@ class SettingsScreenState extends State<SettingsScreen> {
     final resolvedLabel = item.label.trim().isNotEmpty
         ? item.label.trim()
         : switch (item.id) {
-            'dual_stack' => '双栈网卡 (IPv4 / IPv6)',
-            'directory' => '目录服务器 HTTPS',
-            'relay_tcp' => '自建中继 TCP 通道',
-            'relay_udp' => '自建中继 UDP 快速通道',
+            'lan_interface' => '物理局域网 IPv4',
+            'directory' => '目录服务',
+            'gnb_runtime' => 'GNB 运行状态',
+            'gnb_peer' => 'GNB 节点',
             'lan_beacon' => '局域网发现 (UDP 48710)',
             'proxy_tun' => '代理 / TUN 与直连穿透',
             _ => item.id,
@@ -3211,13 +3210,11 @@ class SettingsScreenState extends State<SettingsScreen> {
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
               decoration: BoxDecoration(
-                color: _diagExportError
-                    ? const Color(0x22EF4444)
-                    : p.navActiveBg,
+                color: _diagExportError ? p.errorBg : p.navActiveBg,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
                   color: _diagExportError
-                      ? const Color(0x66EF4444)
+                      ? p.errorBorder
                       : p.navActiveBorder.withAlpha(140),
                 ),
               ),

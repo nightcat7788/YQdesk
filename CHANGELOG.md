@@ -2,6 +2,40 @@
 
 All notable changes to **YQdesk** are documented in this file.
 
+## 0.5.0+7 · RC1 week 4 · Internal Windows build
+
+- Video delivery now counts frames within the current RTT and feedback interval, shares small encoded FEC buffers with QUIC, and accounts for packet reordering on jittery links.
+- The input queue keeps the leading and latest absolute position of each movement burst while the writer is blocked. Buttons, wheel events, keys and releases stay ordered.
+- Capture timestamps expire even if feedback stops. Directory snapshots share paths and rows. HUD updates can reuse the terminal history.
+- Windows audio capture temporarily raises the blocking worker's scheduling priority and restores it when capture ends. The silence-to-sound test retains its 30 ms limit.
+- The simulated link wakes on demand and records delivery at the inbox. The release test retains its 5 ms limit.
+- Windows Setup checks the installed runner even when the selected directory differs. The lab scripts verify downgrade rejection by supported installers and check both packages across a reboot.
+- Client connections remain limited to LAN and verified GNB.
+
+## 0.5.0+6 · RC1 week 3 · Internal Windows build
+
+- Video headers on independent QUIC streams can progress past an incomplete header. Out-of-order frames share a bounded sequence window across plain video and FEC, and an expired delta cannot invalidate a newer displayed keyframe.
+- Recovery resumes with an independent frame after suppressing encoded deltas. Delivery feedback limits encoder input during sustained congestion. Plain streams allow for frames still in transit so file transfers with delayed feedback can keep video moving.
+- Windows playback retains the most recent 120 trace entries for the HUD. Diagnostic receivers keep the full trace ring.
+- The optional v3 UI poll carries terminal appends and scrollback trimming. Older clients and readers with a stale revision can still request a complete snapshot.
+- Windows Setup reads the previous build from the installed runner for legacy registrations. It checks for downgrades before stopping the service or closing the tray. Upgrade kits cover both older versions and earlier builds of 0.5.0.
+- Connections remain limited to the local network and GNB.
+
+## 0.5.0+5 · RC1 week 2 · Internal Windows build
+
+- Device cards distinguish available LAN and GNB addresses from the route selected after authorization. The session shows the selected route and first frame separately.
+- Connection errors explain the outcome of each attempted route and offer local diagnostics, GNB configuration or a lease refresh. Refreshing does not resend credentials.
+- Reconnect checks the original device and permission, preserves disabled clipboard sync and holds paused transfers for explicit resume. Lost shells require a fresh start.
+- FEC sends reuse parity scratch space. Complete frames bypass background repair, and a recovered stream retains the sequence number of a missed frame for the keyframe report.
+- Windows file and terminal sessions defer the desktop decoder. File progress updates use a smaller optional polling format and leave file listings and terminal history in place.
+
+## 0.5.0+4 · RC1 week 1 · Internal Windows build
+
+- Device cards, GNB, quick search and LAN discovery share identity, platform and authorization checks. A view-only request stays view-only through the password prompt.
+- LAN addresses remain visible alongside GNB addresses. An available physical LAN can still be used when the overlay is unavailable.
+- Network settings show a local timeline for the most recent outgoing connection. It separates candidate checks, selected routes, first texture submission, confirmed input and recovery.
+- The app and CLI check local LAN, discovery, directory, GNB runtime and peers, and proxy conditions. The diagnostics probe does not register a device or contact a relay.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

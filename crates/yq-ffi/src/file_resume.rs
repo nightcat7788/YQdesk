@@ -31,6 +31,31 @@ pub enum TransferSource {
     },
 }
 
+/// Local state only. A paused source must not be re-offered on the wire
+/// until the user explicitly resumes it, even across another transport loss.
+#[derive(Default)]
+pub struct ReconnectTransfers {
+    pub automatic: Vec<TransferSource>,
+    pub paused: Vec<(TransferView, TransferSource)>,
+}
+
+impl ReconnectTransfers {
+    pub fn merge(&mut self, other: Self) {
+        for (view, source) in other.paused {
+            if !self.paused.iter().any(|(v, _)| v.id == view.id) {
+                self.paused.push((view, source));
+            }
+        }
+        for source in other.automatic {
+            if !self.automatic.contains(&source) {
+                self.automatic.push(source);
+            }
+        }
+        self.automatic
+            .retain(|source| !self.paused.iter().any(|(_, stored)| source == stored));
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingPull {
     remote_path: String,
@@ -100,6 +125,7 @@ pub struct TransferResumeRegistry {
     sources: HashMap<TransferId, TransferSource>,
     pending_pulls: VecDeque<PendingPull>,
     user_cancelled: HashSet<TransferId>,
+    paused: HashSet<TransferId>,
 }
 
 impl TransferResumeRegistry {
@@ -142,32 +168,46 @@ impl TransferResumeRegistry {
     /// Associates newly-arrived inbound [`TransferView`]s with pending pull
     /// requests so they can be retried or auto-resumed after a reconnect.
     pub fn bind_views(&mut self, views: &[TransferView]) {
-        if self.pending_pulls.is_empty() {
-            return;
+        if !self.pending_pulls.is_empty() {
+            for view in views {
+                if view.dir != Direction::Recv || self.sources.contains_key(&view.id) {
+                    continue;
+                }
+                let pos = self.pending_pulls.iter().position(|p| {
+                    p.expected_names
+                        .iter()
+                        .any(|cand| cand.eq_ignore_ascii_case(&view.name))
+                });
+                if let Some(idx) = pos
+                    && let Some(pending) = self.pending_pulls.remove(idx)
+                {
+                    self.insert_source(
+                        view.id,
+                        TransferSource::RemotePull {
+                            remote_path: pending.remote_path,
+                        },
+                    );
+                }
+            }
         }
-        for view in views {
-            if view.dir != Direction::Recv || self.sources.contains_key(&view.id) {
+        for v in views {
+            if !self.sources.contains_key(&v.id) || self.user_cancelled.contains(&v.id) {
                 continue;
             }
-            let pos = self.pending_pulls.iter().position(|p| {
-                p.expected_names
-                    .iter()
-                    .any(|cand| cand.eq_ignore_ascii_case(&view.name))
-            });
-            if let Some(idx) = pos
-                && let Some(pending) = self.pending_pulls.remove(idx)
-            {
-                self.insert_source(
-                    view.id,
-                    TransferSource::RemotePull {
-                        remote_path: pending.remote_path,
-                    },
-                );
+            match v.state {
+                TransferState::Paused => {
+                    self.paused.insert(v.id);
+                }
+                TransferState::Failed => {} // A stream error can mask the last pause.
+                _ => {
+                    self.paused.remove(&v.id);
+                }
             }
         }
     }
 
     pub fn mark_cancelled(&mut self, id: TransferId) {
+        self.paused.remove(&id);
         self.user_cancelled.insert(id);
     }
 
@@ -178,21 +218,22 @@ impl TransferResumeRegistry {
     /// Returns the remembered source for an explicit user `file_retry` request
     /// and clears any prior `user_cancelled` mark on `id`.
     pub fn take_retry_source(&mut self, id: TransferId) -> Option<TransferSource> {
+        self.paused.remove(&id);
         self.user_cancelled.remove(&id);
         self.sources.get(&id).cloned()
     }
 
-    /// Collects incomplete, non-user-cancelled transfers to automatically resume
+    /// Separates automatic recovery from transfers held for explicit resume
     /// after a transient session reconnect (`SessionEvent::Down -> Up`).
     pub fn collect_incomplete_for_reconnect(
         &mut self,
         views: &[TransferView],
-    ) -> Vec<TransferSource> {
+    ) -> ReconnectTransfers {
         self.bind_views(views);
         let mut sorted: Vec<&TransferView> = views.iter().collect();
         sorted.sort_by_key(|v| v.queue_seq);
 
-        let mut out: Vec<TransferSource> = Vec::new();
+        let mut out = ReconnectTransfers::default();
         for view in sorted {
             if self.user_cancelled.contains(&view.id) {
                 continue;
@@ -207,18 +248,23 @@ impl TransferResumeRegistry {
             if !should_resume {
                 continue;
             }
-            if let Some(src) = self.sources.get(&view.id)
-                && !out.contains(src)
-            {
-                out.push(src.clone());
+            if let Some(src) = self.sources.get(&view.id) {
+                if self.paused.contains(&view.id) {
+                    let mut held = view.clone();
+                    held.state = TransferState::Paused;
+                    held.error = None;
+                    out.paused.push((held, src.clone()));
+                } else if !out.automatic.contains(src) {
+                    out.automatic.push(src.clone());
+                }
             }
         }
         for pending in self.pending_pulls.drain(..) {
             let src = TransferSource::RemotePull {
                 remote_path: pending.remote_path,
             };
-            if !out.contains(&src) {
-                out.push(src);
+            if !out.automatic.contains(&src) {
+                out.automatic.push(src);
             }
         }
         out
@@ -230,6 +276,7 @@ impl TransferResumeRegistry {
                 && let Some(old) = self.order.pop_front()
             {
                 self.sources.remove(&old);
+                self.paused.remove(&old);
                 self.user_cancelled.remove(&old);
             }
             self.order.push_back(id);
@@ -262,6 +309,38 @@ mod tests {
             queue_seq: seq,
             is_folder: false,
         }
+    }
+
+    #[test]
+    fn a_pause_survives_a_stream_error_and_cancellation_still_wins() {
+        let mut reg = TransferResumeRegistry::default();
+        reg.record_send([1; 16], "a.iso".into(), false, false);
+        reg.record_pending_pull("D:/folder".into());
+        let mut views = [
+            mk_view(1, Direction::Send, "a.iso", TransferState::Paused, None, 1),
+            mk_view(2, Direction::Recv, "folder", TransferState::Paused, None, 2),
+        ];
+        reg.bind_views(&views);
+        views[0].state = TransferState::Failed;
+        views[0].error = Some("connection lost".into());
+        let plan = reg.collect_incomplete_for_reconnect(&views);
+        assert!(plan.automatic.is_empty());
+        assert_eq!(plan.paused.len(), 2);
+        assert!(
+            plan.paused
+                .iter()
+                .all(|(v, _)| v.state == TransferState::Paused && v.error.is_none())
+        );
+        reg.mark_cancelled([1; 16]);
+        views[1].state = TransferState::Transferring;
+        let plan = reg.collect_incomplete_for_reconnect(&views);
+        assert!(plan.paused.is_empty());
+        assert_eq!(
+            plan.automatic,
+            vec![TransferSource::RemotePull {
+                remote_path: "D:/folder".into()
+            }]
+        );
     }
 
     #[test]
@@ -402,7 +481,7 @@ mod tests {
 
         let resume = reg.collect_incomplete_for_reconnect(&views);
         assert_eq!(
-            resume,
+            resume.automatic,
             vec![
                 TransferSource::LocalSend {
                     path: PathBuf::from("C:/a.iso"),

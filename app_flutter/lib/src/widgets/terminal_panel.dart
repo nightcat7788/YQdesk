@@ -48,9 +48,6 @@ class YqTerminalPanel extends StatefulWidget {
 }
 
 class _YqTerminalPanelState extends State<YqTerminalPanel> {
-  static const Color _viewportObsidianBg = Color(0xFF111214);
-  static const Color _viewportObsidianBorder = Color(0xFF2A2C32);
-
   final TextEditingController _inputController = TextEditingController();
   final FocusNode _inputFocusNode = FocusNode(debugLabel: 'TerminalCmdInput');
   final ScrollController _outputScrollController = ScrollController();
@@ -240,9 +237,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
         ? const BorderRadius.horizontal(left: Radius.circular(18))
         : const BorderRadius.vertical(top: Radius.circular(18));
     final specular = YqTheme.glassSpecularHighlight(isDark);
-    final surfaceFill = isDark
-        ? const Color(0xF017181B)
-        : const Color(0xF5FCFBF9);
+    final surfaceFill = p.sidebarBg.withAlpha(isDark ? 240 : 245);
 
     final drawer = ClipRRect(
       borderRadius: radius,
@@ -317,11 +312,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     );
   }
 
-  Widget _buildPanelContent(
-    BuildContext context,
-    YqPalette p,
-    bool isDark,
-  ) {
+  Widget _buildPanelContent(BuildContext context, YqPalette p, bool isDark) {
     final session = widget.session;
     final term = session.terminal;
 
@@ -330,7 +321,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
       children: [
         _buildTopBar(session, term, p, isDark),
         Divider(height: 1, thickness: 1, color: p.border),
-        Expanded(child: _buildBodyForPhase(session, term, p, isDark)),
+        Expanded(child: _buildBodyForPhase(session, term, p)),
       ],
     );
   }
@@ -342,17 +333,13 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     bool isDark,
   ) {
     final shellLabel = term.shell.isNotEmpty ? term.shell : 'Remote Shell';
-    final accentFg = isDark
-        ? const Color(0xFFF97316)
-        : const Color(0xFFEA580C);
+    final accentFg = p.navActiveFg;
 
     return ClipRect(
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
         child: Container(
-          decoration: BoxDecoration(
-            gradient: YqTheme.uuHeroGradient(isDark),
-          ),
+          decoration: BoxDecoration(gradient: YqTheme.uuHeroGradient(isDark)),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Wrap(
             spacing: 10,
@@ -473,7 +460,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     FilledButton.icon(
                       key: const Key('terminal_upgrade_desktop_btn'),
                       style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFFEA580C),
+                        backgroundColor: YqTheme.actionFill,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
@@ -496,7 +483,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     FilledButton.icon(
                       key: const Key('terminal_disconnect_btn'),
                       style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFFDC2626),
+                        backgroundColor: YqTheme.dangerFill,
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 11,
@@ -539,7 +526,6 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     YqSessionState session,
     YqTerminalState term,
     YqPalette p,
-    bool isDark,
   ) {
     switch (term.phase) {
       case YqTerminalPhase.opening:
@@ -555,9 +541,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                   height: 30,
                   child: CircularProgressIndicator(
                     strokeWidth: 2.8,
-                    color: isDark
-                        ? const Color(0xFFF97316)
-                        : const Color(0xFFEA580C),
+                    color: p.navActiveFg,
                   ),
                 ),
                 const SizedBox(height: 14),
@@ -629,7 +613,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                 ),
               ),
             ),
-            Expanded(child: _buildOutputView(term, p, isDark)),
+            Expanded(child: _buildOutputView(term, p)),
           ],
         );
 
@@ -643,11 +627,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    Icons.terminal_rounded,
-                    size: 40,
-                    color: p.textMuted,
-                  ),
+                  Icon(Icons.terminal_rounded, size: 40, color: p.textMuted),
                   const SizedBox(height: 12),
                   Text(
                     session.readOnly
@@ -682,21 +662,19 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
           key: const Key('terminal_state_open'),
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _buildConsoleToolbar(p, isDark),
-            _buildQuickCommandCapsuleBar(p, isDark),
-            Expanded(child: _buildOutputView(term, p, isDark)),
+            _buildConsoleToolbar(p),
+            _buildQuickCommandCapsuleBar(p),
+            Expanded(child: _buildOutputView(term, p)),
             Divider(height: 1, thickness: 1, color: p.border),
-            _buildCommandInputBar(p, isDark),
+            _buildCommandInputBar(p),
           ],
         );
     }
   }
 
-  Widget _buildConsoleToolbar(YqPalette p, bool isDark) {
-    final lockFg = isDark ? const Color(0xFF34D399) : const Color(0xFF059669);
-    final warnAccent = isDark
-        ? const Color(0xFFF59E0B)
-        : const Color(0xFFD97706);
+  Widget _buildConsoleToolbar(YqPalette p) {
+    final lockFg = p.okFg;
+    final warnAccent = p.warnFg;
 
     return Container(
       decoration: BoxDecoration(
@@ -759,9 +737,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                   key: const Key('terminal_terminate_btn'),
                   icon: Icons.power_off_rounded,
                   label: '关闭进程',
-                  accent: isDark
-                      ? const Color(0xFFF87171)
-                      : const Color(0xFFDC2626),
+                  accent: p.errorFg,
                   onTap: widget.onCloseTerminalProcess,
                 ),
             ],
@@ -771,14 +747,8 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     );
   }
 
-  Widget _buildQuickCommandCapsuleBar(YqPalette p, bool isDark) {
+  Widget _buildQuickCommandCapsuleBar(YqPalette p) {
     final enabled = _canInteractTerminal;
-    final amberFg = isDark
-        ? const Color(0xFFFBBF24)
-        : const Color(0xFFB45309);
-    final signalAmberFg = isDark
-        ? const Color(0xFFF97316)
-        : const Color(0xFFEA580C);
 
     return Container(
       key: const Key('terminal_quick_bar'),
@@ -791,11 +761,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
         scrollDirection: Axis.horizontal,
         child: Row(
           children: [
-            Icon(
-              Icons.bolt_rounded,
-              size: 14,
-              color: signalAmberFg,
-            ),
+            Icon(Icons.bolt_rounded, size: 14, color: p.navActiveFg),
             const SizedBox(width: 4),
             Text(
               '快捷指令',
@@ -810,7 +776,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
               key: const Key('terminal_quick_ctrl_c'),
               icon: Icons.stop_circle_outlined,
               label: 'Ctrl+C 中断',
-              accent: amberFg,
+              accent: p.warnFg,
               onTap: enabled ? () => widget.onSendInput('\x03') : null,
             ),
             const SizedBox(width: 6),
@@ -825,7 +791,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
               key: const Key('terminal_quick_net'),
               icon: Icons.hub_outlined,
               label: '网络状态',
-              accent: signalAmberFg,
+              accent: p.navActiveFg,
               onTap: enabled ? _sendQuickNetworkSnapshot : null,
             ),
             const SizedBox(width: 6),
@@ -846,20 +812,16 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     );
   }
 
-  Widget _buildOutputView(
-    YqTerminalState term,
-    YqPalette p,
-    bool isDark,
-  ) {
+  Widget _buildOutputView(YqTerminalState term, YqPalette p) {
     return ColoredBox(
       color: p.canvasBg,
       child: Padding(
         padding: const EdgeInsets.all(8),
         child: DecoratedBox(
           decoration: BoxDecoration(
-            color: _viewportObsidianBg,
+            color: YqPalette.dark.canvasBg,
             borderRadius: BorderRadius.circular(11),
-            border: Border.all(color: _viewportObsidianBorder, width: 1.0),
+            border: Border.all(color: YqPalette.dark.border, width: 1.0),
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(10),
@@ -873,7 +835,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     term.output.isNotEmpty ? term.output : '等待远端终端输出...',
                     key: const Key('terminal_output_text'),
                     style: YqTheme.monoStyle(
-                      color: const Color(0xFFF4F4F5),
+                      color: YqPalette.dark.textPrimary,
                       fontSize: 12.5,
                       fontWeight: FontWeight.w500,
                       height: 1.5,
@@ -888,7 +850,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     child: _isScrolledAwayFromBottom
                         ? Material(
                             key: const Key('terminal_scroll_bottom_btn'),
-                            color: const Color(0xEC2B190E),
+                            color: YqPalette.dark.navActiveBg.withAlpha(236),
                             borderRadius: BorderRadius.circular(999),
                             elevation: 6,
                             child: InkWell(
@@ -902,13 +864,13 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
-                                    color: const Color(0xFFEA580C),
+                                    color: YqPalette.dark.navActiveBorder,
                                   ),
                                 ),
-                                child: const Text(
+                                child: Text(
                                   '↓ 最新输出',
                                   style: TextStyle(
-                                    color: Color(0xFFFDBA74),
+                                    color: YqPalette.dark.navActiveFg,
                                     fontSize: 11,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -927,8 +889,8 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     );
   }
 
-  Widget _buildCommandInputBar(YqPalette p, bool isDark) {
-    final brand = isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
+  Widget _buildCommandInputBar(YqPalette p) {
+    final brand = p.navActiveFg;
     return Container(
       color: p.sidebarBg,
       padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
@@ -985,7 +947,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
           FilledButton(
             key: const Key('terminal_send_btn'),
             style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFFEA580C),
+              backgroundColor: YqTheme.actionFill,
               foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               minimumSize: Size.zero,

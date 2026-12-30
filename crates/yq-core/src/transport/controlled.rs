@@ -1130,12 +1130,22 @@ fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+fn view_control_allowed(message: &ControlMessage, mac_host: bool) -> bool {
+    matches!(
+        message,
+        ControlMessage::KeyframeRequest { .. }
+            | ControlMessage::ReceiverReport(_)
+            | ControlMessage::StreamReport(_)
+    ) || (mac_host && matches!(message, ControlMessage::SetVideoPaused { .. }))
+}
+
 /// Control receive loop: answers `Ping` immediately, records the peer's
 /// `Features` announcement for [`ControlledSession::peer_features`], and
 /// fans everything else out to subscribers. A session whose grant is not
 /// [`permission::CONTROL`] enforces an explicit read-only allowlist — only
 /// `KeyframeRequest`, `ReceiverReport`, and `StreamReport` (in addition to
-/// `Ping` and `Features` handled above) are accepted; all other inbound
+/// `Ping` and `Features` handled above) are accepted. On macOS a viewer also
+/// explicitly starts/stops screen capture via `SetVideoPaused`. All other inbound
 /// control messages are refused and counted with the refused streams. Ends
 /// with a log line on any stream error.
 async fn read_task(
@@ -1169,12 +1179,7 @@ async fn read_task(
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
                 if granted != permission::CONTROL
-                    && !matches!(
-                        msg,
-                        ControlMessage::KeyframeRequest { .. }
-                            | ControlMessage::ReceiverReport(_)
-                            | ControlMessage::StreamReport(_)
-                    )
+                    && !view_control_allowed(&msg, cfg!(target_os = "macos"))
                 {
                     warn!(
                         ?msg,
@@ -1635,6 +1640,22 @@ mod tests {
     use super::*;
     use crate::protocol::{ALPN, Capabilities, Codec, InputEvent, InputKind, write_input};
     use crate::transport::{EndpointConfig, build_endpoint};
+
+    #[test]
+    fn mac_viewers_can_request_only_video_without_control_privileges() {
+        for paused in [true, false] {
+            let msg = ControlMessage::SetVideoPaused { paused };
+            assert!(view_control_allowed(&msg, true));
+            assert!(!view_control_allowed(&msg, false));
+        }
+        for msg in [
+            ControlMessage::SetGamepadEnabled { enabled: true },
+            ControlMessage::SetTargetFps { fps: 60 },
+        ] {
+            assert!(!view_control_allowed(&msg, true));
+            assert!(!view_control_allowed(&msg, false));
+        }
+    }
 
     #[tokio::test]
     async fn plain_delta_frames_finish_in_order_without_serializing_control_or_fec() {

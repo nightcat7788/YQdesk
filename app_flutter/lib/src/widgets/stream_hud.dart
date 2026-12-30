@@ -11,16 +11,36 @@ import 'stream_viewport_controls.dart';
 /// Shared by the expanded HUD, the mobile header and the reconnect banner.
 extension YqRouteStyle on YqSessionRoute {
   Color get badgeColor => switch (this) {
-    YqSessionRoute.lan || YqSessionRoute.gnb => YqTheme.emerald,
-    YqSessionRoute.p2p => const Color(0xFF22C55E),
+    YqSessionRoute.lan || YqSessionRoute.gnb => YqTheme.emeraldBright,
+    YqSessionRoute.p2p => YqTheme.emeraldBright,
     YqSessionRoute.selfRelay ||
-    YqSessionRoute.legacyRelay => const Color(0xFFF59E0B),
-    YqSessionRoute.publicRelay => const Color(0xFFF97316),
+    YqSessionRoute.legacyRelay => const Color(0xFFD1AB73),
+    YqSessionRoute.publicRelay => const Color(0xFFD48D91),
     YqSessionRoute.unknown => const Color(0xFF94A3B8),
   };
 }
 
-/// Titanium Graphite draggable magnetic floating ball + flat Level-1 control
+const _latencyWarning = Color(0xFFDEC290);
+
+extension _LiveNetwork on YqSessionState {
+  // Zero means no sample. Reconnecting snapshots can retain the last RTT.
+  bool get hasRtt => phase == YqSessionPhase.connected && rttMs > 0;
+  bool get highLatency => hasRtt && rttMs >= 150;
+
+  String? formatRtt({bool compact = false}) {
+    if (!hasRtt) return null;
+    final measured = rttMs == 1 ? '≤1' : '$rttMs';
+    return compact ? '${measured}ms' : '$measured ms';
+  }
+
+  Color get signalColor {
+    if (!hasRtt) return YqPalette.dark.textSecondary;
+    if (highLatency) return _latencyWarning;
+    return YqTheme.emerald;
+  }
+}
+
+/// Draggable magnetic floating ball + flat Level-1 control
 /// center + optional compact Network Details overlay rendered above the stream
 /// canvas.
 class YqStreamHud extends StatefulWidget {
@@ -67,6 +87,7 @@ class YqStreamHud extends StatefulWidget {
     this.onSelectViewportScale,
     this.onSelectDropTarget,
     this.onTriggerGnbHotUpgrade,
+    this.onExpansionChanged,
     required this.onRequestDisconnect,
     required this.onTextInputFocusChanged,
   });
@@ -111,6 +132,7 @@ class YqStreamHud extends StatefulWidget {
   final VoidCallback? onToggleBorderless;
   final ValueChanged<double>? onSelectViewportScale;
   final VoidCallback? onTriggerGnbHotUpgrade;
+  final ValueChanged<bool>? onExpansionChanged;
   final ValueChanged<YqDropTarget>? onSelectDropTarget;
   final VoidCallback onRequestDisconnect;
   final ValueChanged<bool> onTextInputFocusChanged;
@@ -151,6 +173,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
   int _expandEpoch = 0;
   int _collapseEpoch = 0;
   Timer? _idleTimer;
+  Record? _ballInputs;
+  Widget? _ballSurface;
 
   final TextEditingController _textController = TextEditingController();
   final FocusNode _textFocusNode = FocusNode(debugLabel: 'HudSendText');
@@ -269,14 +293,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
   String _formatTopTelemetry(YqSessionState session, {bool compact = false}) {
     final fpsVal = session.fps > 0 ? '${session.fps}' : '--';
     if (compact) {
-      final rttCompact = session.rttMs > 0 ? '${session.rttMs}ms' : '--ms';
+      final rttCompact = session.formatRtt(compact: true) ?? '--ms';
       return '${fpsVal}FPS·$rttCompact';
     }
-    final rttVal = session.rttMs > 0 ? '${session.rttMs} ms' : '-- ms';
+    final rttVal = session.formatRtt() ?? '-- ms';
     return '$fpsVal FPS · $rttVal';
   }
 
   void _expandPanel() {
+    widget.onExpansionChanged?.call(true);
     _idleTimer?.cancel();
     setState(() {
       _expanded = true;
@@ -287,6 +312,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   }
 
   void _collapsePanel() {
+    widget.onExpansionChanged?.call(false);
     final hadTextFocus = _textFocusNode.hasFocus;
     _textFocusNode.unfocus();
     setState(() {
@@ -306,19 +332,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
     if (text.isEmpty) return;
     widget.onSendText(text);
     _textController.clear();
-  }
-
-  Color _signalColor(YqSignalLevel signal) {
-    switch (signal) {
-      case YqSignalLevel.good:
-        return YqTheme.emerald;
-      case YqSignalLevel.fair:
-        return const Color(0xFFF59E0B);
-      case YqSignalLevel.poor:
-        return const Color(0xFFEF4444);
-      case YqSignalLevel.none:
-        return const Color(0xFFA1A1AA);
-    }
   }
 
   @override
@@ -388,16 +401,19 @@ class _YqStreamHudState extends State<YqStreamHud> {
           return Stack(
             fit: StackFit.expand,
             children: [
-              if (_showNetworkDetails)
+              if (_showNetworkDetails && !_expanded)
                 Positioned(
-                  top: _edgeMargin,
+                  top: viewport.width < 760 ? 104 : _edgeMargin,
                   left: netCardOnRight ? null : _edgeMargin,
                   right: netCardOnRight ? _edgeMargin : null,
-                  child: _NetworkDetailsCard(
-                    key: const Key('hud_network_details_card'),
-                    session: session,
-                    signalColor: _signalColor(session.signal),
-                    onClose: () => setState(() => _showNetworkDetails = false),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: maxAllowedW,
+                      maxHeight: math.max(0, viewport.height - 170),
+                    ),
+                    child: SingleChildScrollView(
+                      child: _buildNetworkDetails(session),
+                    ),
                   ),
                 ),
               if (!_expanded)
@@ -457,21 +473,29 @@ class _YqStreamHudState extends State<YqStreamHud> {
     );
   }
 
-  Widget _buildFloatingBall(
-    YqSessionState session,
-    Size viewport,
-    double ballW, {
-    required Alignment bloomAlignment,
-    required bool disableAnimations,
-  }) {
+  Widget _buildBallSurface(YqSessionState session, {required bool showRoute}) {
     final activeTransfers = session.fileTransfer.activeTransferCount;
-    final metricText = session.rttMs > 0
-        ? '${session.rttMs}ms'
-        : session.sessionTime;
-
-    final signalColor = _signalColor(session.signal);
-
-    Widget ballVisual = AnimatedScale(
+    final route = showRoute && session.phase == YqSessionPhase.connected
+        ? session.activeRoute
+        : null;
+    // Reuse the ball between identical measurements and while dragging.
+    // Keep only its display values, never the enclosing session snapshot.
+    final inputs = (
+      route,
+      session.hasRtt ? session.rttMs : session.sessionTime,
+      activeTransfers,
+      session.colorMode,
+      session.targetFps,
+      session.privacyMode,
+      session.relativeMouse,
+      _isHovered,
+      _isDragging,
+    );
+    if (_ballInputs == inputs) return _ballSurface!;
+    _ballInputs = inputs;
+    final metricText = session.formatRtt(compact: true) ?? session.sessionTime;
+    final signalColor = session.signalColor;
+    return _ballSurface = AnimatedScale(
       scale: _isHovered && !_isDragging ? 1.03 : 1.0,
       duration: const Duration(milliseconds: 140),
       curve: Curves.easeOutCubic,
@@ -485,9 +509,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
               offset: Offset(0, 6),
             ),
             BoxShadow(
-              color:
-                  (session.privacyMode ? const Color(0xFFF97316) : signalColor)
-                      .withAlpha(_isHovered ? 64 : 28),
+              color: (session.privacyMode ? YqTheme.primaryHover : signalColor)
+                  .withAlpha(_isHovered ? 64 : 28),
               blurRadius: _isHovered ? 16 : 10,
               spreadRadius: -2,
             ),
@@ -510,15 +533,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                     colors: _isHovered
-                        ? const [Color(0xEB23252B), Color(0xF017181B)]
-                        : const [Color(0xDE1B1C20), Color(0xE8141518)],
+                        ? const [Color(0xEB29323E), Color(0xF01B2027)]
+                        : const [Color(0xDE212730), Color(0xE8191E25)],
                   ),
                   border: Border.all(
                     color: session.privacyMode
-                        ? const Color(0xCCF97316)
+                        ? const Color(0xCC8EAFDA)
                         : (_isHovered
-                              ? const Color(0xCCEA580C)
-                              : const Color(0xFF2A2C32)),
+                              ? const Color(0xCC476997)
+                              : YqPalette.dark.border),
                     width: 1.0,
                   ),
                 ),
@@ -527,10 +550,30 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   children: [
                     _SignalDot(color: signalColor),
                     const SizedBox(width: 7),
+                    if (route != null) ...[
+                      Text(
+                        route.connectionLabel,
+                        key: const Key('hud_ball_route'),
+                        style: TextStyle(
+                          color: route.badgeColor,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                    ],
                     Text(
                       metricText,
+                      key: const Key('hud_ball_metric'),
+                      semanticsLabel: session.highLatency
+                          ? '延迟较高，往返延迟 $metricText'
+                          : session.hasRtt
+                          ? '往返延迟 $metricText'
+                          : '会话时长 $metricText',
                       style: YqTheme.monoStyle(
-                        color: const Color(0xFFF4F4F5),
+                        color: session.highLatency
+                            ? _latencyWarning
+                            : YqPalette.dark.textPrimary,
                         fontSize: 12.2,
                         fontWeight: FontWeight.w700,
                       ),
@@ -544,17 +587,17 @@ class _YqStreamHudState extends State<YqStreamHud> {
                           vertical: 1,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF2B190E),
+                          color: YqPalette.dark.navActiveBg,
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
-                            color: const Color(0xAAEA580C),
+                            color: const Color(0xAA476997),
                             width: 1.0,
                           ),
                         ),
                         child: Text(
                           '4:4:4',
                           style: YqTheme.monoStyle(
-                            color: const Color(0xFFFDBA74),
+                            color: YqPalette.dark.navActiveFg,
                             fontSize: 9.5,
                             fontWeight: FontWeight.w800,
                           ),
@@ -570,17 +613,17 @@ class _YqStreamHudState extends State<YqStreamHud> {
                           vertical: 1,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0x2E10B981),
+                          color: const Color(0x2E65A795),
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
-                            color: const Color(0x9910B981),
+                            color: const Color(0x9965A795),
                             width: 1.0,
                           ),
                         ),
                         child: Text(
                           '${session.targetFps}Hz',
                           style: YqTheme.monoStyle(
-                            color: const Color(0xFF6EE7B7),
+                            color: YqTheme.emeraldBright,
                             fontSize: 9.5,
                             fontWeight: FontWeight.w800,
                           ),
@@ -594,7 +637,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         child: Icon(
                           Icons.visibility_off_rounded,
                           size: 14,
-                          color: Color(0xFFFDBA74),
+                          color: Color(0xFFB4CEEF),
                         ),
                       ),
                     ],
@@ -605,7 +648,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         child: Icon(
                           Icons.sports_esports_rounded,
                           size: 14,
-                          color: Color(0xFFFBBF24),
+                          color: Color(0xFFDEC290),
                         ),
                       ),
                     ],
@@ -618,7 +661,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                           vertical: 1,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFFEA580C),
+                          color: YqTheme.actionFill,
                           borderRadius: BorderRadius.circular(999),
                         ),
                         child: Text(
@@ -636,8 +679,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
                       Icons.tune_rounded,
                       size: 14,
                       color: _isHovered
-                          ? const Color(0xFFF4F4F5)
-                          : const Color(0xFFA1A1AA),
+                          ? YqPalette.dark.textPrimary
+                          : YqPalette.dark.textSecondary,
                     ),
                   ],
                 ),
@@ -647,7 +690,19 @@ class _YqStreamHudState extends State<YqStreamHud> {
         ),
       ),
     );
+  }
 
+  Widget _buildFloatingBall(
+    YqSessionState session,
+    Size viewport,
+    double ballW, {
+    required Alignment bloomAlignment,
+    required bool disableAnimations,
+  }) {
+    var ballVisual = _buildBallSurface(
+      session,
+      showRoute: viewport.width >= 760,
+    );
     if (_collapseEpoch > 0 && !disableAnimations) {
       ballVisual = TweenAnimationBuilder<double>(
         key: ValueKey<int>(_collapseEpoch),
@@ -695,16 +750,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
           });
         },
         onPanUpdate: (details) {
-          final liveW = _effectiveBallWidth(session);
-          setState(() {
-            final base =
-                _ballPos ??
-                Offset(
-                  math.max(_edgeMargin, (viewport.width - liveW) / 2.0),
-                  _edgeMargin,
-                );
-            _ballPos = _clampBall(base + details.delta, viewport, liveW);
-          });
+          final base = _ballPos;
+          if (base == null) return;
+          final next = _clampBall(base + details.delta, viewport, ballW);
+          if (next != base) setState(() => _ballPos = next);
         },
         onPanEnd: (_) {
           final liveW = _effectiveBallWidth(session);
@@ -727,6 +776,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildNetworkDetails(YqSessionState session) {
+    return _NetworkDetailsCard(
+      key: const Key('hud_network_details_card'),
+      session: session,
+      signalColor: session.signalColor,
+      onClose: () => setState(() => _showNetworkDetails = false),
     );
   }
 
@@ -764,7 +822,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
             blurRadius: 28,
             offset: Offset(0, 12),
           ),
-          BoxShadow(color: Color(0x1FEA580C), blurRadius: 22, spreadRadius: -6),
+          BoxShadow(color: Color(0x1F476997), blurRadius: 22, spreadRadius: -6),
         ],
       ),
       child: ClipRRect(
@@ -781,15 +839,19 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 gradient: const LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
-                  colors: [Color(0xEB1B1C20), Color(0xF2141518)],
+                  colors: [Color(0xEB212730), Color(0xF2191E25)],
                 ),
-                border: Border.all(color: const Color(0xFF2A2C32), width: 1.0),
+                border: Border.all(color: YqPalette.dark.border, width: 1.0),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _buildTopBar(session),
+                  if (_showNetworkDetails) ...[
+                    const SizedBox(height: 8),
+                    _buildNetworkDetails(session),
+                  ],
                   const SizedBox(height: 8),
                   _buildCategoryFilterBar(),
                   if (showAv) ...[
@@ -854,9 +916,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: const Color(0xFF141518),
+        color: YqPalette.dark.cardSubtleBg,
         borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: const Color(0xFF2A2C32)),
+        border: Border.all(color: YqPalette.dark.border),
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -905,9 +967,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
     final peerGnbIp = session.hudPeerGnbIp.trim();
     final isGnbActive = route == YqSessionRoute.gnb;
     final gnbChipColor = isGnbActive
-        ? YqTheme.emerald
+        ? YqTheme.emeraldBright
         : (session.canUpgradeToGnb
-              ? const Color(0xFFF59E0B)
+              ? const Color(0xFFD1AB73)
               : const Color(0xFF94A3B8));
 
     return LayoutBuilder(
@@ -917,13 +979,14 @@ class _YqStreamHudState extends State<YqStreamHud> {
           key: const Key('hud_top_telemetry_chip'),
           text: _formatTopTelemetry(session, compact: compact),
           compact: compact,
+          highLatency: session.highLatency,
         );
         final gnbIpChip = peerGnbIp.isNotEmpty
             ? Tooltip(
                 message: isGnbActive
-                    ? '正在使用 GNB 内网，对端地址 $peerGnbIp'
+                    ? '正在使用 GNB 跨网，对端地址 $peerGnbIp'
                     : (session.canUpgradeToGnb
-                          ? '已验证对端地址 $peerGnbIp，可切换至 GNB 内网'
+                          ? '已验证对端地址 $peerGnbIp，可切换至 GNB 跨网'
                           : '对端 GNB 地址 $peerGnbIp（$linkLabel）'),
                 child: _HudBadge(
                   key: const Key('hud_top_gnb_ip_chip'),
@@ -936,7 +999,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : null;
 
         final disconnectBtn = Material(
-          color: const Color(0xFFDC2626),
+          color: YqTheme.dangerFill,
           borderRadius: BorderRadius.circular(999),
           child: InkWell(
             key: const Key('hud_disconnect_button'),
@@ -976,7 +1039,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
           children: [
             Row(
               children: [
-                _SignalDot(color: _signalColor(session.signal)),
+                _SignalDot(color: session.signalColor),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -1003,7 +1066,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 ],
                 if (session.readOnly) ...[
                   const SizedBox(width: 5),
-                  const _HudBadge(label: '仅观看', color: Color(0xFFF97316)),
+                  const _HudBadge(label: '仅观看', color: YqTheme.primaryHover),
                 ],
               ],
             ),
@@ -1033,7 +1096,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                       _TopActionChip(
                         key: const Key('hud_gnb_hot_upgrade_btn'),
                         icon: Icons.bolt_rounded,
-                        label: compact ? '切换 GNB' : '切换至 GNB 内网',
+                        label: compact ? '切换 GNB' : '切换至 GNB 跨网',
                         active: true,
                         compact: compact,
                         onTap: widget.onTriggerGnbHotUpgrade!,
@@ -1120,10 +1183,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
         gradient: const LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [Color(0xFF1B1C20), Color(0xFF17181B)],
+          colors: [Color(0xFF212730), YqTheme.uuPanelSurface],
         ),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF2A2C32)),
+        border: Border.all(color: YqPalette.dark.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1143,15 +1206,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     const Icon(
                       Icons.monitor_rounded,
                       size: 14,
-                      color: Color(0xFFA1A1AA),
+                      color: Color(0xFFB1BDCC),
                     ),
                     const SizedBox(width: 6),
                     Container(
                       padding: const EdgeInsets.all(2),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF141518),
+                        color: YqPalette.dark.cardSubtleBg,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: const Color(0xFF2A2C32)),
+                        border: Border.all(color: YqPalette.dark.border),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -1181,13 +1244,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     const Icon(
                       Icons.desktop_windows_rounded,
                       size: 14,
-                      color: Color(0xFFA1A1AA),
+                      color: Color(0xFFB1BDCC),
                     ),
                     const SizedBox(width: 6),
                     Text(
                       resLabel,
                       style: YqTheme.monoStyle(
-                        color: const Color(0xFFF4F4F5),
+                        color: YqPalette.dark.textPrimary,
                         fontSize: 11.8,
                         fontWeight: FontWeight.w600,
                       ),
@@ -1196,7 +1259,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     Text(
                       session.sessionTime,
                       style: YqTheme.monoStyle(
-                        color: const Color(0xFFA1A1AA),
+                        color: YqPalette.dark.textSecondary,
                         fontSize: 11.2,
                         fontWeight: FontWeight.w500,
                       ),
@@ -1211,9 +1274,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   key: const Key('hud_quality_switcher'),
                   padding: const EdgeInsets.all(2),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF141518),
+                    color: YqPalette.dark.cardSubtleBg,
                     borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: const Color(0xFF2A2C32)),
+                    border: Border.all(color: YqPalette.dark.border),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1245,9 +1308,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   key: const Key('hud_vdisplay_switcher'),
                   padding: const EdgeInsets.all(2),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF141518),
+                    color: YqPalette.dark.cardSubtleBg,
                     borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: const Color(0xFF2A2C32)),
+                    border: Border.all(color: YqPalette.dark.border),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1282,9 +1345,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_color_mode_switcher'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF141518),
+                      color: YqPalette.dark.cardSubtleBg,
                       borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: const Color(0xFF2A2C32)),
+                      border: Border.all(color: YqPalette.dark.border),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1315,9 +1378,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_fps_switcher'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF141518),
+                      color: YqPalette.dark.cardSubtleBg,
                       borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: const Color(0xFF2A2C32)),
+                      border: Border.all(color: YqPalette.dark.border),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1347,9 +1410,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_zoom_row'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF141518),
+                      color: YqPalette.dark.cardSubtleBg,
                       borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: const Color(0xFF2A2C32)),
+                      border: Border.all(color: YqPalette.dark.border),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1438,7 +1501,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : Icons.shield_outlined,
         label: '隐私屏',
         active: session.privacyMode,
-        activeAccent: const Color(0xFFF97316),
+        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: privacyTooltip,
         onTap: privacyCanToggle
@@ -1517,7 +1580,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.keyboard_alt_outlined,
         label: '功能按键',
         active: widget.isKeybarOpen,
-        activeAccent: const Color(0xFFF97316),
+        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.readOnly ? '仅观看模式下不可使用虚拟按键条' : '展开/收起底部悬浮修饰键与功能键条',
         onTap: (session.readOnly || widget.onToggleVirtualKeybar == null)
@@ -1531,7 +1594,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : Icons.touch_app_rounded,
         label: session.touchMode == YqTouchMode.pointer ? '触控: 指针' : '触控: 直点',
         active: session.touchMode == YqTouchMode.direct,
-        activeAccent: const Color(0xFF10B981),
+        activeAccent: YqTheme.emerald,
         compactHorizontal: compact,
         tooltip: '在指针虚拟触控板与触屏直点缩放模式之间秒切',
         onTap: widget.onToggleTouchMode == null
@@ -1547,7 +1610,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.swap_horiz_rounded,
         label: 'Mac 键位',
         active: session.macKeySwap,
-        activeAccent: const Color(0xFFEA580C),
+        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可切换键位映射'
@@ -1561,7 +1624,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.sports_esports_rounded,
         label: '游戏鼠标',
         active: session.relativeMouse,
-        activeAccent: const Color(0xFFF59E0B),
+        activeAccent: const Color(0xFFD1AB73),
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可启用游戏鼠标'
@@ -1581,7 +1644,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.gamepad_rounded,
         label: 'XInput 手柄',
         active: widget.isGamepadOpen || session.gamepadEnabled,
-        activeAccent: const Color(0xFF22C55E),
+        activeAccent: YqTheme.emerald,
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可使用手柄透传'
@@ -1600,7 +1663,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.grid_view_rounded,
         label: '云键位',
         active: widget.isKeymapOpen,
-        activeAccent: const Color(0xFFF97316),
+        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可使用云键位映射'
@@ -1614,7 +1677,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.fiber_smart_record_rounded,
         label: '快捷键录制',
         active: false,
-        activeAccent: const Color(0xFFF43F5E),
+        activeAccent: const Color(0xFFD48D91),
         compactHorizontal: compact,
         tooltip: session.readOnly ? '仅观看模式下不可录制或执行快捷键宏' : '录制、管理并一键回放多键组合宏',
         onTap: (session.readOnly || widget.onOpenMacroRecorder == null)
@@ -1633,7 +1696,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.terminal_rounded,
         label: '远程终端',
         active: widget.isTerminalDrawerOpen,
-        activeAccent: const Color(0xFFF97316),
+        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可打开远程终端'
@@ -1650,7 +1713,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.lan_rounded,
         label: '端口映射',
         active: widget.isPortForwardDrawerOpen,
-        activeAccent: const Color(0xFFEA580C),
+        activeAccent: YqTheme.primaryHover,
         badgeCount: widget.activePortForwardCount,
         compactHorizontal: compact,
         tooltip: session.readOnly
@@ -1670,7 +1733,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.power_settings_new_rounded,
         label: '远程唤醒',
         active: false,
-        activeAccent: const Color(0xFF10B981),
+        activeAccent: YqTheme.emerald,
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可通过远端节点代发唤醒包'
@@ -1725,9 +1788,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Container(
       padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
-        color: const Color(0xFF141518),
+        color: YqPalette.dark.cardSubtleBg,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF2A2C32)),
+        border: Border.all(color: YqPalette.dark.border),
       ),
       child: Wrap(
         spacing: 6,
@@ -1735,10 +1798,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
         children: shortcuts
             .map(
               (entry) => ActionChip(
-                backgroundColor: const Color(0xFF1B1C20),
-                side: const BorderSide(color: Color(0xFF2A2C32)),
+                backgroundColor: YqPalette.dark.cardBg,
+                side: const BorderSide(color: Color(0xFF303944)),
                 labelStyle: const TextStyle(
-                  color: Color(0xFFF4F4F5),
+                  color: Color(0xFFE9EEF5),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
@@ -1762,15 +1825,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
             decoration: const InputDecoration(
               isDense: true,
               filled: true,
-              fillColor: Color(0xFF141518),
+              fillColor: Color(0xFF191E25),
               hintText: '输入要发送到远端的文本（支持中文/密码）',
-              hintStyle: TextStyle(color: Color(0xFF71717A), fontSize: 12),
+              hintStyle: TextStyle(color: Color(0xFF929FB0), fontSize: 12),
               border: OutlineInputBorder(
-                borderSide: BorderSide(color: Color(0xFF2A2C32)),
+                borderSide: BorderSide(color: Color(0xFF303944)),
                 borderRadius: BorderRadius.all(Radius.circular(8)),
               ),
               focusedBorder: OutlineInputBorder(
-                borderSide: BorderSide(color: Color(0xFFEA580C)),
+                borderSide: BorderSide(color: YqTheme.primaryHover),
                 borderRadius: BorderRadius.all(Radius.circular(8)),
               ),
               contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 9),
@@ -1781,7 +1844,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         const SizedBox(width: 8),
         FilledButton(
           style: FilledButton.styleFrom(
-            backgroundColor: const Color(0xFFEA580C),
+            backgroundColor: YqTheme.actionFill,
             foregroundColor: Colors.white,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           ),
@@ -1831,17 +1894,16 @@ class _NetworkDetailsCard extends StatelessWidget {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(13),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: RepaintBoundary(
           child: Material(
-            color: const Color(0xE617181B),
+            color: YqTheme.uuPanelSurface,
             borderRadius: BorderRadius.circular(13),
             child: Container(
               constraints: const BoxConstraints(maxWidth: 320),
               padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(13),
-                border: Border.all(color: const Color(0xFF2A2C32), width: 1.0),
+                border: Border.all(color: YqPalette.dark.border, width: 1.0),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1861,16 +1923,21 @@ class _NetworkDetailsCard extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(width: 10),
-                      Text(
-                        session.resolvedLinkLabel,
-                        style: TextStyle(
-                          color: session.activeRoute.badgeColor,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
+                      Flexible(
+                        child: Text(
+                          session.resolvedLinkLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: session.activeRoute.badgeColor,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 6),
                       InkWell(
+                        key: const Key('hud_network_details_close'),
                         borderRadius: BorderRadius.circular(6),
                         onTap: onClose,
                         child: const Padding(
@@ -1878,7 +1945,7 @@ class _NetworkDetailsCard extends StatelessWidget {
                           child: Icon(
                             Icons.close_rounded,
                             size: 14,
-                            color: Color(0xFFA1A1AA),
+                            color: Color(0xFFB1BDCC),
                           ),
                         ),
                       ),
@@ -1898,8 +1965,8 @@ class _NetworkDetailsCard extends StatelessWidget {
                         value: _formatBitrate(session.bitrateKbps),
                       ),
                       _MetricPair(
-                        label: 'RTT',
-                        value: session.rttMs > 0 ? '${session.rttMs} ms' : '--',
+                        label: '往返延迟 RTT',
+                        value: session.formatRtt() ?? '暂无数据',
                       ),
                       _MetricPair(
                         label: '画质',
@@ -1927,12 +1994,27 @@ class _NetworkDetailsCard extends StatelessWidget {
                         ),
                     ],
                   ),
-                  if (session.hudTelemetry.isNotEmpty) ...[
+                  if (session.highLatency) ...[
+                    const SizedBox(height: 5),
+                    Text(
+                      session.qualitySupported &&
+                              session.qualityTier != YqQualityTier.smooth
+                          ? '延迟较高，可尝试切换至「流畅」画质。'
+                          : '延迟较高，请检查两端的网络连接。',
+                      key: const Key('hud_latency_advice'),
+                      style: const TextStyle(
+                        color: _latencyWarning,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                  if (session.phase == YqSessionPhase.connected &&
+                      session.hudTelemetry.isNotEmpty) ...[
                     const SizedBox(height: 5),
                     Text(
                       session.hudTelemetry,
                       style: YqTheme.monoStyle(
-                        color: const Color(0xFFFDBA74),
+                        color: YqPalette.dark.navActiveFg,
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
                       ),
@@ -1961,14 +2043,16 @@ class _MetricPair extends StatelessWidget {
       children: [
         Text(
           '$label ',
-          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11),
+          style: const TextStyle(color: Color(0xFFB1BDCC), fontSize: 11),
         ),
-        Text(
-          value,
-          style: YqTheme.monoStyle(
-            color: Colors.white,
-            fontSize: 11.2,
-            fontWeight: FontWeight.w700,
+        Flexible(
+          child: Text(
+            value,
+            style: YqTheme.monoStyle(
+              color: Colors.white,
+              fontSize: 11.2,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ),
       ],
@@ -2017,12 +2101,12 @@ class _HudSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Icon(icon, size: 12.5, color: const Color(0xFFF97316)),
+        Icon(icon, size: 12.5, color: YqTheme.primaryHover),
         const SizedBox(width: 5),
         Text(
           title,
           style: const TextStyle(
-            color: Color(0xFFA1A1AA),
+            color: Color(0xFFB1BDCC),
             fontSize: 11,
             fontWeight: FontWeight.w700,
             letterSpacing: 0.4,
@@ -2071,21 +2155,23 @@ class _FilterTabPillState extends State<_FilterTabPill> {
               borderRadius: BorderRadius.circular(8),
               gradient: widget.selected
                   ? const LinearGradient(
-                      colors: [Color(0xFFF97316), Color(0xFFEA580C)],
+                      colors: [YqTheme.actionFill, YqTheme.primaryDark],
                     )
                   : null,
               color: !widget.selected && _hovered
-                  ? const Color(0xFF23252B)
+                  ? YqPalette.dark.cardHoverBg
                   : null,
               border: Border.all(
                 color: widget.selected
-                    ? const Color(0x88FDBA74)
-                    : (_hovered ? const Color(0xFF3F424B) : Colors.transparent),
+                    ? const Color(0x88B4CEEF)
+                    : (_hovered
+                          ? YqPalette.dark.borderStrong
+                          : Colors.transparent),
               ),
               boxShadow: widget.selected
                   ? const [
                       BoxShadow(
-                        color: Color(0x40EA580C),
+                        color: Color(0x40476997),
                         blurRadius: 8,
                         offset: Offset(0, 2),
                       ),
@@ -2101,8 +2187,8 @@ class _FilterTabPillState extends State<_FilterTabPill> {
                   color: widget.selected
                       ? Colors.white
                       : (_hovered
-                            ? const Color(0xFFF4F4F5)
-                            : const Color(0xFFA1A1AA)),
+                            ? YqPalette.dark.textPrimary
+                            : YqPalette.dark.textSecondary),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                 ),
@@ -2149,7 +2235,7 @@ class _HudBadge extends StatelessWidget {
                 color: color,
                 shape: BoxShape.circle,
                 boxShadow: [
-                  BoxShadow(color: color.withAlpha(170), blurRadius: 5),
+                  BoxShadow(color: color.withAlpha(55), blurRadius: 5),
                 ],
               ),
             ),
@@ -2179,10 +2265,12 @@ class _HudTelemetryMonoChip extends StatelessWidget {
   const _HudTelemetryMonoChip({
     super.key,
     required this.text,
+    required this.highLatency,
     this.compact = false,
   });
 
   final String text;
+  final bool highLatency;
   final bool compact;
 
   @override
@@ -2193,16 +2281,16 @@ class _HudTelemetryMonoChip extends StatelessWidget {
         vertical: compact ? 2.0 : 2.5,
       ),
       decoration: BoxDecoration(
-        color: const Color(0xFF141518),
+        color: YqPalette.dark.cardSubtleBg,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: const Color(0xFF2A2C32)),
+        border: Border.all(color: YqPalette.dark.border),
       ),
       child: Text(
-        text,
+        highLatency ? '延迟较高 · $text' : text,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: YqTheme.monoStyle(
-          color: const Color(0xFFD4D4D8),
+          color: highLatency ? _latencyWarning : const Color(0xFFCDD6E2),
           fontSize: compact ? 9.2 : 10.5,
           fontWeight: FontWeight.w700,
         ),
@@ -2230,7 +2318,7 @@ class _TopActionChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: active ? const Color(0xFF2B190E) : const Color(0xFF1B1C20),
+      color: active ? YqPalette.dark.navActiveBg : YqPalette.dark.cardBg,
       borderRadius: BorderRadius.circular(999),
       child: InkWell(
         borderRadius: BorderRadius.circular(999),
@@ -2243,7 +2331,7 @@ class _TopActionChip extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
             border: Border.all(
-              color: active ? const Color(0xFFEA580C) : const Color(0xFF2A2C32),
+              color: active ? YqTheme.primary : YqPalette.dark.border,
             ),
           ),
           child: Row(
@@ -2253,14 +2341,14 @@ class _TopActionChip extends StatelessWidget {
                 icon,
                 size: compact ? 12 : 13,
                 color: active
-                    ? const Color(0xFFFDBA74)
-                    : const Color(0xFFD4D4D8),
+                    ? YqPalette.dark.navActiveFg
+                    : const Color(0xFFCDD6E2),
               ),
               SizedBox(width: compact ? 3 : 4),
               Text(
                 label,
                 style: TextStyle(
-                  color: active ? Colors.white : const Color(0xFFD4D4D8),
+                  color: active ? Colors.white : const Color(0xFFCDD6E2),
                   fontSize: compact ? 10.2 : 11,
                   fontWeight: FontWeight.w600,
                 ),
@@ -2294,7 +2382,7 @@ class _TopIconBtn extends StatelessWidget {
     return Tooltip(
       message: tooltip,
       child: Material(
-        color: active ? const Color(0xFF2B190E) : const Color(0xFF1B1C20),
+        color: active ? YqPalette.dark.navActiveBg : YqPalette.dark.cardBg,
         borderRadius: BorderRadius.circular(8),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
@@ -2304,15 +2392,15 @@ class _TopIconBtn extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(8),
               border: Border.all(
-                color: active
-                    ? const Color(0xFFEA580C)
-                    : const Color(0xFF2A2C32),
+                color: active ? YqTheme.primary : YqPalette.dark.border,
               ),
             ),
             child: Icon(
               icon,
               size: compact ? 14 : 15,
-              color: active ? const Color(0xFFFDBA74) : const Color(0xFFF4F4F5),
+              color: active
+                  ? YqPalette.dark.navActiveFg
+                  : YqPalette.dark.textPrimary,
             ),
           ),
         ),
@@ -2363,14 +2451,14 @@ class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
                 borderRadius: BorderRadius.circular(6),
                 gradient: widget.selected
                     ? const LinearGradient(
-                        colors: [Color(0xFFF97316), Color(0xFFEA580C)],
+                        colors: [YqTheme.actionFill, YqTheme.primaryDark],
                       )
                     : null,
                 color: !widget.selected && _hovered
-                    ? const Color(0xFF23252B)
+                    ? YqPalette.dark.cardHoverBg
                     : null,
                 boxShadow: widget.selected
-                    ? const [BoxShadow(color: Color(0x40EA580C), blurRadius: 6)]
+                    ? const [BoxShadow(color: Color(0x40476997), blurRadius: 6)]
                     : null,
               ),
               child: Text(
@@ -2379,8 +2467,8 @@ class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
                   color: widget.selected
                       ? Colors.white
                       : (_hovered
-                            ? const Color(0xFFF4F4F5)
-                            : const Color(0xFFA1A1AA)),
+                            ? YqPalette.dark.textPrimary
+                            : YqPalette.dark.textSecondary),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                 ),
@@ -2436,14 +2524,14 @@ class _QualityTierPillState extends State<_QualityTierPill> {
               borderRadius: BorderRadius.circular(999),
               gradient: widget.selected && widget.enabled
                   ? const LinearGradient(
-                      colors: [Color(0xFFF97316), Color(0xFFEA580C)],
+                      colors: [YqTheme.actionFill, YqTheme.primaryDark],
                     )
                   : null,
               color: widget.selected && !widget.enabled
-                  ? const Color(0xFF2A2C32)
-                  : (activeHover ? const Color(0xFF23252B) : null),
+                  ? YqPalette.dark.border
+                  : (activeHover ? YqPalette.dark.cardHoverBg : null),
               boxShadow: widget.selected && widget.enabled
-                  ? const [BoxShadow(color: Color(0x40EA580C), blurRadius: 7)]
+                  ? const [BoxShadow(color: Color(0x40476997), blurRadius: 7)]
                   : null,
             ),
             child: Text(
@@ -2454,8 +2542,8 @@ class _QualityTierPillState extends State<_QualityTierPill> {
                           ? Colors.white
                           : (activeHover
                                 ? Colors.white
-                                : const Color(0xFFD4D4D8)))
-                    : const Color(0xFF71717A),
+                                : const Color(0xFFCDD6E2)))
+                    : YqPalette.dark.textMuted,
                 fontSize: 11.5,
                 fontWeight: FontWeight.w700,
               ),
@@ -2475,7 +2563,7 @@ class _ActionTile extends StatefulWidget {
     required this.active,
     required this.tooltip,
     required this.onTap,
-    this.activeAccent = const Color(0xFFF97316),
+    this.activeAccent = YqTheme.primaryHover,
     this.badgeCount = 0,
     this.badgeKey,
     this.compactHorizontal = false,
@@ -2503,23 +2591,27 @@ class _ActionTileState extends State<_ActionTile> {
     final enabled = widget.onTap != null;
     final hovered = enabled && _hovered;
     final bg = !enabled
-        ? const Color(0xFF141518)
+        ? YqPalette.dark.cardSubtleBg
         : (widget.active
               ? widget.activeAccent.withAlpha(hovered ? 70 : 48)
-              : (hovered ? const Color(0xFF23252B) : const Color(0xFF1B1C20)));
+              : (hovered ? YqPalette.dark.cardHoverBg : YqPalette.dark.cardBg));
     final border = !enabled
-        ? const Color(0xFF202227)
+        ? const Color(0xFF252D38)
         : (widget.active
               ? widget.activeAccent
-              : (hovered ? const Color(0xFF3F424B) : const Color(0xFF2A2C32)));
+              : (hovered
+                    ? YqPalette.dark.borderStrong
+                    : YqPalette.dark.border));
     final fg = !enabled
-        ? const Color(0xFF52525B)
-        : (widget.active || hovered ? Colors.white : const Color(0xFFF4F4F5));
+        ? const Color(0xFF737E8F)
+        : (widget.active || hovered
+              ? Colors.white
+              : YqPalette.dark.textPrimary);
     final iconColor = !enabled
-        ? const Color(0xFF52525B)
+        ? const Color(0xFF737E8F)
         : (widget.active
               ? widget.activeAccent
-              : (hovered ? Colors.white : const Color(0xFFD4D4D8)));
+              : (hovered ? Colors.white : const Color(0xFFCDD6E2)));
 
     return Tooltip(
       message: widget.tooltip,
@@ -2609,7 +2701,7 @@ class _ActionTileState extends State<_ActionTile> {
                           vertical: 1,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFFEA580C),
+                          color: YqTheme.primaryHover,
                           borderRadius: BorderRadius.circular(999),
                         ),
                         child: Text(

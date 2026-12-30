@@ -55,11 +55,10 @@
 //!    fps of the trailing second). It is also the one place that sends
 //!    [`ControlMessage::KeyframeRequest`]: woken when the break point
 //!    advances (the break paths bump a `watch` epoch), it asks for the newest
-//!    recorded break point — no two requests closer than
-//!    [`KEYFRAME_REQUEST_FLOOR`], and no closer than the backoff interval,
-//!    which starts at [`KEYFRAME_RETRY`], doubles with every request nobody
-//!    answers (capped at [`KEYFRAME_RETRY_MAX`]), is not shortened by a new
-//!    break point, and returns to its start when a keyframe decodes. It also
+//!    recorded break point. Only an independently recovered chain can
+//!    ask again after [`NEW_BREAK_FLOOR`]. Unanswered requests back off
+//!    from [`KEYFRAME_RETRY`] up to [`KEYFRAME_RETRY_MAX`], even as the
+//!    break point advances. It also
 //!    watches `session.wait_closed()`: when the connection closes every unit
 //!    stops.
 //!
@@ -121,10 +120,13 @@ const SYNCED: u64 = u64::MAX - 1;
 /// 起步态：还没解码过任何关键帧，任何解码成功的关键帧都能重新同步。
 const NO_BREAK: u64 = u64::MAX;
 
-/// 下限：任意两条关键帧请求之间至少隔这么久。解码线程卡死时（2 秒
 /// 重试：还在等同一个断点的关键帧时，隔这么久再要一次——被等的那个关键帧
 /// 本身也可能在途中被挤掉，请求发出后可能石沉大海。
 const KEYFRAME_RETRY: Duration = Duration::from_millis(200);
+
+/// After a successful IDR a new hole no longer shares the old retry timer.
+/// Still allow at most one request per 100 ms, even on a very lossy link.
+const NEW_BREAK_FLOOR: Duration = Duration::from_millis(100);
 
 /// 无回音的关键帧请求的重试间隔上界（200 → 400 → 800 → 封顶 1600 ms）。
 /// 链路载不动一条关键帧时每条请求都是一帧全尺寸的浪费，倍增把浪费压住；
@@ -138,7 +140,7 @@ pub const STATS_STALE_NS: u64 = 500_000_000;
 /// Maximum out-of-order completed frames held briefly so small P-frames
 /// finishing ahead of a large in-flight keyframe (or a few milliseconds ahead
 /// of an adjacent stream) decode in exact reference order.
-const MAX_REORDER_FRAMES: usize = 32;
+pub(super) const MAX_REORDER_FRAMES: usize = 32;
 
 /// Upper bound on how long `decode_loop` waits for a missing predecessor
 /// P-frame when `frame_deadline` is configured very large in synthetic tests.
@@ -276,6 +278,45 @@ pub(crate) struct CompleteFrame {
     pub(crate) recv_done_ns: u64,
 }
 
+/// A missing header can be in flight on a different QUIC stream. Bit i
+/// denotes a missing sequence `highest - 1 - i`. No payload is buffered here:
+/// the decoder already bounds both reorder depth and waiting time.
+#[derive(Default)]
+struct HeaderWindow {
+    highest: Option<u64>,
+    missing: u32,
+}
+
+impl HeaderWindow {
+    fn accept(&mut self, seq: u64, keyframe: bool, awaiting: bool) -> Option<u64> {
+        let Some(prev) = self.highest else {
+            self.highest = Some(seq);
+            return (!keyframe).then(|| seq.saturating_sub(1));
+        };
+        if seq <= prev {
+            if (1..=MAX_REORDER_FRAMES as u64).contains(&(prev - seq)) {
+                self.missing &= !(1 << (prev - seq - 1));
+            }
+            return None;
+        }
+        self.highest = Some(seq);
+        let step = seq - prev;
+        // A new keyframe supersedes the reorder buffer. Report a real gap
+        // once before that reset. Keep advancing breaks during recovery.
+        let oldest = u32::BITS - self.missing.leading_zeros();
+        if keyframe || awaiting || step > (MAX_REORDER_FRAMES as u64 - u64::from(oldest)) {
+            self.missing = 0;
+            if !awaiting && oldest != 0 {
+                return Some(prev.saturating_sub(u64::from(oldest) + 1));
+            }
+            return (step > 1).then_some(prev);
+        }
+        self.missing =
+            self.missing.checked_shl(step as u32).unwrap_or(0) | ((1_u32 << (step - 1)) - 1);
+        None
+    }
+}
+
 /// State shared by the six execution units.
 pub(crate) struct Pipeline {
     stop_tx: watch::Sender<bool>,
@@ -293,7 +334,7 @@ pub(crate) struct Pipeline {
     pub(crate) complete: DecoderSlot<CompleteFrame>,
     pub(crate) received: AtomicU64,
     decoded: AtomicU64,
-    /// Out-of-order stale frames dropped by the decode thread (folded with
+    /// Out-of-order stale frames dropped before or during decode (folded with
     /// [`DecoderSlot::evicted`] into `ReceiverReport::dropped_stale`).
     dropped_stale: AtomicU64,
     /// 解码成功的帧负载字节累计：接收码率按报告周期之间的差值折算成每秒。
@@ -317,7 +358,7 @@ pub(crate) struct Pipeline {
     pub(crate) last_seq: AtomicU64,
     /// Shared highest accepted sequence across both plain video and FEC shard
     /// streams so `FecMode::Auto` transitions do not trigger spurious sync breaks.
-    accepted_seq: Mutex<Option<u64>>,
+    accepted_seq: Mutex<HeaderWindow>,
     /// Sequence number of the newest frame handed to the presenter.
     last_decoded_seq: AtomicU64,
     /// 解码并呈现成功的关键帧里最新的 seq（`StreamReport.last_keyframe_seq`）。
@@ -337,10 +378,9 @@ pub(crate) struct Pipeline {
     /// 经 [`Pipeline::resync`] 清回 [`SYNCED`]；“在等关键帧”是派生读
     /// [`Pipeline::awaiting`]。
     sync_state: AtomicU64,
-    /// 断点推进的唤醒通道：[`Pipeline::break_sync`] 在断点前进时 +1，report
-    /// 任务在它的 select 臂上等变化——它是唯一发 `KeyframeRequest` 的地方。
-    /// `send_modify` 同步执行，不依赖异步上下文。
-    request_epoch_tx: watch::Sender<u64>,
+    /// 唤醒 report 任务时一并保留断点。后续关键帧可能已在解码线程恢复同步，
+    /// 此时仍要上报这次缺口，但不再为它重试。
+    request_point_tx: watch::Sender<u64>,
     /// Submission timestamps of presented frames, pruned by the report task.
     submitted_times: Mutex<Vec<u64>>,
     /// Freeze meter, fed by the decode thread's render reclaim (confirmed
@@ -356,6 +396,7 @@ pub(crate) struct Pipeline {
     /// Traces of rendered frames, oldest first, capped at
     /// [`TRACE_RING_CAPACITY`]; drained by `ReceiverHandle::drain_traces`.
     traces: Mutex<VecDeque<FrameTrace>>,
+    trace_limit: usize,
     /// Presented frames still waiting for their render confirmation.
     pending: Mutex<Vec<FrameTrace>>,
     /// Read tasks of the in-flight streams; joined by `ReceiverHandle::join`.
@@ -383,18 +424,27 @@ impl Pipeline {
     /// shard streams (`assembly_task`): updates `last_seq` and fires
     /// `break_sync` only on true sequence gaps or a non-keyframe first frame.
     pub(crate) fn record_accepted_seq(&self, seq: u64, is_keyframe: bool) {
-        let mut guard = lock_shared(&self.accepted_seq);
-        match *guard {
-            Some(prev) if seq > prev.saturating_add(1) => {
-                self.break_sync(prev);
-            }
-            None if !is_keyframe => {
-                self.break_sync(seq.saturating_sub(1));
-            }
-            _ => {}
+        let mut window = lock_shared(&self.accepted_seq);
+        let point = window.accept(seq, is_keyframe, self.awaiting());
+        self.last_seq
+            .store(window.highest.unwrap_or(seq), Ordering::Relaxed);
+        drop(window);
+        if let Some(point) = point {
+            self.break_sync(point);
         }
-        *guard = Some(guard.map_or(seq, |p| p.max(seq)));
-        self.last_seq.store(guard.unwrap_or(seq), Ordering::Relaxed);
+    }
+
+    /// A slow repair can finish *after* a newer keyframe was presented.
+    /// Reject it before it can displace a needed reference in the one-frame
+    /// slot. Header arrival alone is not a proof that the frame is obsolete.
+    pub(super) fn discard_presented(&self, seq: u64) -> bool {
+        let last = self.last_decoded_seq.load(Ordering::Relaxed);
+        // Sequence zero is valid, and is also the initial report value.
+        if seq <= last && (last != 0 || self.decoded.load(Ordering::Relaxed) != 0) {
+            self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     /// Marks the stream out of sync from `after_seq + 1` on. Returns whether
@@ -404,6 +454,12 @@ impl Pipeline {
     pub(crate) fn break_sync(&self, after_seq: u64) -> bool {
         // 断点钳到两个哨兵之下：对端送来的 after_seq 不得伪装成“无断点”，
         // 也不能与已同步态相撞
+        // A late read/sweep from the previous GOP must not undo a keyframe
+        // already presented. Serialize this check with the keyframe commit.
+        let _guard = lock_shared(&self.accepted_seq);
+        if self.last_decoded_keyframe_seq.load(Ordering::Relaxed) > after_seq {
+            return false;
+        }
         let point = after_seq.min(SYNCED - 1);
         let mut current = self.sync_state.load(Ordering::Relaxed);
         loop {
@@ -424,8 +480,7 @@ impl Pipeline {
                     if advanced {
                         // 唤醒请求路径（report 任务的 select 臂）；接收者全部
                         // 退场也安全
-                        self.request_epoch_tx
-                            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                        self.request_point_tx.send_replace(point);
                     }
                     return advanced;
                 }
@@ -441,6 +496,9 @@ impl Pipeline {
     /// 之后记下的断点重新武装请求，要么断点先落、这次清除被拒（断点所在
     /// 位置在关键帧处或其后 ⇒ 不清除）。没有第三种顺序。
     fn resync(&self, keyframe_seq: u64) {
+        let _guard = lock_shared(&self.accepted_seq);
+        self.last_decoded_keyframe_seq
+            .store(keyframe_seq, Ordering::Relaxed);
         let mut current = self.sync_state.load(Ordering::Relaxed);
         loop {
             match current {
@@ -504,6 +562,27 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
     presenter: P,
     cfg: ReceiverConfig,
 ) -> Result<ReceiverHandle, NoRuntime> {
+    start_receiver(session, decoder, presenter, cfg, TRACE_RING_CAPACITY)
+}
+
+/// Starts the same pipeline for interactive playback. Retain exactly the HUD
+/// sample window. Use [`run_receiver`] for long diagnostic trace collection.
+pub fn run_playback_receiver<D: Decoder + 'static, P: Presenter + 'static>(
+    session: Arc<ControllerSession>,
+    decoder: D,
+    presenter: P,
+    cfg: ReceiverConfig,
+) -> Result<ReceiverHandle, NoRuntime> {
+    start_receiver(session, decoder, presenter, cfg, SNAPSHOT_TRACE_WINDOW)
+}
+
+fn start_receiver<D: Decoder + 'static, P: Presenter + 'static>(
+    session: Arc<ControllerSession>,
+    decoder: D,
+    presenter: P,
+    cfg: ReceiverConfig,
+    trace_limit: usize,
+) -> Result<ReceiverHandle, NoRuntime> {
     if tokio::runtime::Handle::try_current().is_err() {
         return Err(NoRuntime);
     }
@@ -511,7 +590,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
     let running = AtomicBool::new(true);
     let (snapshot_tx, snapshot_rx) = watch::channel(ReceiverSnapshot::default());
     let (first_frame_tx, first_frame_rx) = watch::channel(None);
-    let (request_epoch_tx, request_epoch_rx) = watch::channel(0u64);
+    let (request_point_tx, request_point_rx) = watch::channel(NO_BREAK);
     let pipeline = Arc::new(Pipeline {
         stop_tx,
         running,
@@ -532,19 +611,20 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         sender_silent_since: Mutex::new(None),
         last_stats_ns: AtomicU64::new(0),
         last_seq: AtomicU64::new(0),
-        accepted_seq: Mutex::new(None),
+        accepted_seq: Mutex::new(HeaderWindow::default()),
         last_decoded_seq: AtomicU64::new(0),
         last_decoded_keyframe_seq: AtomicU64::new(0),
         // 起步就在等关键帧（NO_BREAK 态）：解码器要过几百毫秒才建好，起步
         // 积压里的 P 帧没有它引用的帧，解出来也只是垃圾
         sync_state: AtomicU64::new(NO_BREAK),
-        request_epoch_tx,
+        request_point_tx,
         submitted_times: Mutex::new(Vec::new()),
         freeze_meter: Mutex::new(FreezeMeter::new(Duration::from_nanos(1_000_000_000 / 60))),
         freeze_totals: Mutex::new(FreezeReport::default()),
         presented: AtomicU64::new(0),
         keyframe_requests: AtomicU64::new(0),
         traces: Mutex::new(VecDeque::new()),
+        trace_limit,
         pending: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
         fatal: Mutex::new(None),
@@ -603,7 +683,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         Arc::clone(&session),
         Arc::clone(&pipeline),
         stop_rx.clone(),
-        request_epoch_rx,
+        request_point_rx,
         cfg,
     ));
 
@@ -850,6 +930,9 @@ async fn read_task(
             pipeline
                 .completed_bytes
                 .fetch_add(u64::from(payload_len), Ordering::Relaxed);
+            if pipeline.discard_presented(header.seq) {
+                return;
+            }
             // 槽满时挤掉旧帧：DecoderSlot 的挤掉计数就是 dropped_stale。被挤掉
             // 的帧没进过解码器，它之后的 P 帧链就断了：按失步记断点（断点
             // 前进会唤醒请求路径）；请求本身由 report 任务统一发（R35b）
@@ -885,6 +968,45 @@ async fn read_task(
     }
 }
 
+/// The budget belongs to the missing predecessor, not the current head of
+/// the reorder map. Later completions can move that head backwards.
+#[derive(Default)]
+struct GapWait {
+    started: Option<Instant>,
+    checked_pending: bool,
+}
+
+enum GapAction<T> {
+    Wait(Duration),
+    Recheck(T),
+    Expired,
+}
+
+impl GapWait {
+    fn check<T>(
+        &mut self,
+        arrived_at: Instant,
+        now: Instant,
+        patience: Duration,
+        slot: &DecoderSlot<T>,
+    ) -> GapAction<T> {
+        let started = *self.started.get_or_insert(arrived_at);
+        let remaining = patience.saturating_sub(now.saturating_duration_since(started));
+        if !remaining.is_zero() {
+            return GapAction::Wait(POLL.min(remaining).max(Duration::from_millis(1)));
+        }
+        // While a waiter was being scheduled, the missing frame might have
+        // landed behind its reserved completion. Check once without waiting.
+        if !self.checked_pending {
+            self.checked_pending = true;
+            if let Some(frame) = slot.try_take() {
+                return GapAction::Recheck(frame);
+            }
+        }
+        GapAction::Expired
+    }
+}
+
 /// Unit 3: decodes the newest complete frame and presents it; unit 4's render
 /// reclaim runs at the top of every loop iteration, idle ones included.
 fn decode_loop<D: Decoder, P: Presenter>(
@@ -913,6 +1035,7 @@ fn decode_loop<D: Decoder, P: Presenter>(
     let mut consecutive_present: u32 = 0;
     let mut last_decoded: Option<u64> = None;
     let mut reorder: BTreeMap<u64, (CompleteFrame, Instant)> = BTreeMap::new();
+    let mut gap = GapWait::default();
     let mut next_wait = POLL;
 
     let enqueue = |frame: CompleteFrame,
@@ -981,7 +1104,8 @@ fn decode_loop<D: Decoder, P: Presenter>(
             };
             let is_keyframe = front.coded.header.is_keyframe();
             let sync_now = pipeline.sync_state.load(Ordering::Relaxed);
-            let elapsed = arrived_at.elapsed();
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(*arrived_at);
 
             let action = if last_decoded.is_some_and(|last| seq <= last) {
                 FrontAction::Drop { count_stale: true }
@@ -990,16 +1114,20 @@ fn decode_loop<D: Decoder, P: Presenter>(
             } else if sync_now == SYNCED {
                 if last_decoded == Some(seq.saturating_sub(1)) {
                     FrontAction::Decode
-                } else if elapsed >= gap_patience {
-                    if let Some(last) = last_decoded {
-                        pipeline.break_sync(last);
-                    }
-                    FrontAction::Drop { count_stale: false }
                 } else {
-                    FrontAction::Wait(
-                        POLL.min(gap_patience.saturating_sub(elapsed))
-                            .max(Duration::from_millis(1)),
-                    )
+                    match gap.check(*arrived_at, now, gap_patience, &pipeline.complete) {
+                        GapAction::Wait(wait) => FrontAction::Wait(wait),
+                        GapAction::Recheck(frame) => {
+                            enqueue(frame, last_decoded, &mut reorder);
+                            continue;
+                        }
+                        GapAction::Expired => {
+                            if let Some(last) = last_decoded {
+                                pipeline.break_sync(last);
+                            }
+                            FrontAction::Drop { count_stale: false }
+                        }
+                    }
                 }
             } else if sync_now == NO_BREAK {
                 let hold = Duration::from_secs(1);
@@ -1040,6 +1168,7 @@ fn decode_loop<D: Decoder, P: Presenter>(
                 Ok(texture) => {
                     consecutive_decode = 0;
                     last_decoded = Some(seq);
+                    gap = GapWait::default();
                     let decode_done_ns = monotonic_ns();
                     // 解码器还在缓冲（例如关键帧前的 P 帧），没有纹理可呈现
                     let Some(texture) = texture else {
@@ -1073,9 +1202,6 @@ fn decode_loop<D: Decoder, P: Presenter>(
                             // 的清除吞掉。解码成功的序号同时记下：StreamReport 报
                             // 它，请求的退避见它回头
                             if frame.coded.header.is_keyframe() {
-                                pipeline
-                                    .last_decoded_keyframe_seq
-                                    .store(frame.coded.header.seq, Ordering::Relaxed);
                                 pipeline.resync(frame.coded.header.seq);
                             }
                         }
@@ -1194,7 +1320,7 @@ fn feed_freeze(pipeline: &Pipeline, presented_ns: u64) {
 fn record_rendered(pipeline: &Pipeline, trace: FrameTrace) {
     {
         let mut traces = lock_shared(&pipeline.traces);
-        if traces.len() >= TRACE_RING_CAPACITY {
+        if traces.len() >= pipeline.trace_limit {
             traces.pop_front();
         }
         traces.push_back(trace);
@@ -1227,7 +1353,8 @@ async fn report_task(
     // 的退避间隔、上一条请求发出时最新解码成功的关键帧序号
     let mut last_request_ns: Option<Instant> = None;
     let mut retry_interval = KEYFRAME_RETRY;
-    let mut keyframe_at_request: Option<u64> = None;
+    let mut deferred: Option<Instant> = None;
+    let mut last_request: Option<KeyRequest> = None;
     // 接收码率的上一轮读数：decoded_bytes 与那一轮的时刻。第一轮没有上一轮，
     // 码率是 0；之后每轮按两轮的差值与经过的时间折算成每秒。
     let mut last_decoded: Option<(u64, Instant)> = None;
@@ -1237,6 +1364,24 @@ async fn report_task(
     let mut control_open = true;
     while !closed && !stopping {
         tokio::select! {
+            // A report tick can miss the backoff deadline by almost one
+            // complete reporting period. Wake only for a deferred request,
+            // re-read the live break point and never send an extra report.
+            _ = async {
+                if let Some(at) = deferred {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+            }, if deferred.is_some() => {
+                deferred = request_keyframes(
+                    &session,
+                    &pipeline,
+                    None,
+                    &mut last_request_ns,
+                    &mut retry_interval,
+                    &mut last_request,
+                ).await;
+                continue;
+            }
             _ = ticker.tick() => {
                 // 统计断流即作废静止判据，避免死链被误判成静态画面。
                 let last_stats = pipeline.last_stats_ns.load(Ordering::Relaxed);
@@ -1244,13 +1389,14 @@ async fn report_task(
                     *lock_shared(&pipeline.sender_silent_since) = None;
                     fresh_sent_fps = None;
                 }
-                // 每次报告前都跑一遍请求步骤：被下限压住的点在下一个 tick 再问
-                request_keyframes(
+                // 每次报告前也重新检查，避免遗漏断点变化。
+                deferred = request_keyframes(
                     &session,
                     &pipeline,
+                    None,
                     &mut last_request_ns,
                     &mut retry_interval,
-                    &mut keyframe_at_request,
+                    &mut last_request,
                 )
                 .await;
             }
@@ -1296,12 +1442,14 @@ async fn report_task(
             }
             _ = request_rx.changed() => {
                 // 断点前进的即时唤醒：只跑请求步骤，不构建报告
-                request_keyframes(
+                let point = *request_rx.borrow_and_update();
+                deferred = request_keyframes(
                     &session,
                     &pipeline,
+                    Some(point),
                     &mut last_request_ns,
                     &mut retry_interval,
-                    &mut keyframe_at_request,
+                    &mut last_request,
                 )
                 .await;
                 continue;
@@ -1454,41 +1602,76 @@ async fn report_task(
     }
 }
 
-/// 请求步骤（R35b）：唯一发出 [`ControlMessage::KeyframeRequest`] 的地方。
-/// 等待关键帧时向最新断点要一条；任意两条请求之间至少隔
-/// [`KEYFRAME_REQUEST_FLOOR`]，也至少隔当前的退避间隔 `retry_interval`——它
-/// 从 [`KEYFRAME_RETRY`] 起，每发出一条没人回答的请求就翻倍，封顶
-/// [`KEYFRAME_RETRY_MAX`]；断点前进不缩短它（那条间隔是上一场失败教出来
-/// 的），关键帧一解码就回到起点。被压住的点不算丢：下一个报告 tick 会带着
-/// 同一（或更新的）断点重新评估。
+/// 新断点的首次通知不依赖 report 与解码线程的调度顺序。周期重试只看实时状态。
+fn request_point(state: u64, notified: Option<u64>) -> Option<u64> {
+    match state {
+        SYNCED => notified,
+        NO_BREAK => None,
+        point => Some(point),
+    }
+}
+
+// The existing retry floor is unchanged. Only an unresolved gap can
+// schedule a wakeup. A notification for a recovered gap is one-shot.
+fn deferred_retry(state: u64, last: Instant, interval: Duration, now: Instant) -> Option<Instant> {
+    let at = last + interval;
+    (request_point(state, None).is_some() && now < at).then_some(at)
+}
+
+#[derive(Clone, Copy)]
+struct KeyRequest {
+    decoded: u64,
+    after: u64,
+}
+
+impl KeyRequest {
+    /// A later key is an answer only if it covered the requested break.
+    /// A key still in flight when another delta expires may be too old.
+    fn answered_by(self, key: u64) -> bool {
+        key > self.decoded && key > self.after
+    }
+}
+
+fn request_spacing(
+    previous: Option<KeyRequest>,
+    key: u64,
+    state: u64,
+    retry: Duration,
+) -> Duration {
+    if state < SYNCED && state >= key && previous.is_some_and(|r| r.answered_by(key)) {
+        NEW_BREAK_FLOOR
+    } else {
+        retry
+    }
+}
+
+/// Only this task sends requests. Keep retry backoff separate from the
+/// first request after a successful recovery followed by a new break.
 async fn request_keyframes(
     session: &ControllerSession,
     pipeline: &Pipeline,
+    notified: Option<u64>,
     last_request_ns: &mut Option<Instant>,
     retry_interval: &mut Duration,
-    keyframe_at_request: &mut Option<u64>,
-) {
-    // 一次读取同时回答“在等吗”和“等的是哪一点”：SYNCED 无事可做，NO_BREAK
-    // 还没有具体断点可指（发送端本就以关键帧开流），其余值就是最新断点
+    previous: &mut Option<KeyRequest>,
+) -> Option<Instant> {
     let state = pipeline.sync_state.load(Ordering::Relaxed);
     // 上一条请求之后又解码成功过一条关键帧（或此刻已同步）：上一场等待结束
     // 了，退避从头开始。按解码出来的序号判断而不只看 SYNCED——解码与紧随其
     // 后的新断点落在同一拍里时，SYNCED 那一瞬没人看见，回头路也不能丢
     let decoded_keyframe = pipeline.last_decoded_keyframe_seq.load(Ordering::Relaxed);
-    if state == SYNCED || *keyframe_at_request != Some(decoded_keyframe) {
+    if state == SYNCED || previous.is_none_or(|r| r.answered_by(decoded_keyframe)) {
         *retry_interval = KEYFRAME_RETRY;
     }
-    if state == SYNCED || state == NO_BREAK {
-        return;
+    let wanted = request_point(state, notified)?;
+    let now = Instant::now();
+    let spacing = request_spacing(*previous, decoded_keyframe, state, *retry_interval);
+    if let Some(last) = *last_request_ns
+        && now.saturating_duration_since(last) < spacing
+    {
+        return deferred_retry(state, last, spacing, now);
     }
-    let wanted = state;
-    // 从没请求过算“很久以前”：下限和退避都拦不住第一次
-    let since = last_request_ns.map(|at| at.elapsed());
-    // 退避对任意两条请求都生效，断点换新也不缩短（retry_interval >= 200 ms）
-    if since.is_some_and(|since| since < *retry_interval) {
-        return;
-    }
-    *last_request_ns = Some(Instant::now());
+    *last_request_ns = Some(now);
     if let Err(err) = session
         .send_control(ControlMessage::KeyframeRequest { after_seq: wanted })
         .await
@@ -1500,9 +1683,15 @@ async fn request_keyframes(
         pipeline.keyframe_requests.fetch_add(1, Ordering::Relaxed);
         // 按请求次数翻倍，不区分断点新旧：断点连续前进的慢链路上，只有按次
         // 翻倍能把间隔真正抬起来
-        *keyframe_at_request = Some(decoded_keyframe);
-        *retry_interval = (*retry_interval * 2).min(KEYFRAME_RETRY_MAX);
+        *previous = Some(KeyRequest {
+            decoded: decoded_keyframe,
+            after: wanted,
+        });
+        if state != SYNCED {
+            *retry_interval = (*retry_interval * 2).min(KEYFRAME_RETRY_MAX);
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -1512,6 +1701,125 @@ mod tests {
         FLAG_KEYFRAME, FrameHeader, MAX_VIDEO_FRAME_BYTES, MAX_VIDEO_FRAME_DIM,
         VIDEO_PAYLOAD_STREAM_INIT_CAP,
     };
+
+    #[test]
+    fn reverse_completions_do_not_restart_the_same_gap_budget() {
+        let mut gap = GapWait::default();
+        let slot = DecoderSlot::<u64>::new();
+        let start = Instant::now();
+        let patience = Duration::from_millis(75);
+        // After decoding 10, receive 14, 13, 12 in reverse order. We are
+        // still waiting for 11 throughout, despite three distinct heads.
+        for ms in [0, 30, 60] {
+            let elapsed = Duration::from_millis(ms);
+            let now = start + elapsed;
+            assert!(matches!(
+                gap.check(now, now, patience, &slot),
+                GapAction::Wait(wait) if wait == patience - elapsed
+            ));
+        }
+        let deadline = start + patience;
+        assert!(matches!(
+            gap.check(start + Duration::from_millis(60), deadline, patience, &slot),
+            GapAction::Expired
+        ));
+    }
+
+    #[test]
+    fn expired_gap_checks_the_pending_slot_once_without_extending_the_deadline() {
+        let mut gap = GapWait::default();
+        let slot = DecoderSlot::new();
+        let start = Instant::now();
+        let patience = Duration::from_millis(75);
+        let deadline = start + patience;
+        assert_eq!(slot.put(11), None);
+        assert!(matches!(
+            gap.check(start, deadline, patience, &slot),
+            GapAction::Recheck(11)
+        ));
+        // An unrelated or stale frame must not allow a busy producer to
+        // keep the receiver in the retry path indefinitely.
+        assert_eq!(slot.put(15), None);
+        assert!(matches!(
+            gap.check(deadline, deadline, patience, &slot),
+            GapAction::Expired
+        ));
+        assert_eq!(slot.try_take(), Some(15));
+    }
+
+    #[test]
+    fn header_gaps_within_the_reorder_window_can_heal_before_decode() {
+        let mut window = HeaderWindow::default();
+        for (seq, keyframe) in [
+            (0, true),
+            (4, false),
+            (2, false),
+            (3, false),
+            (1, false),
+            (5, true),
+        ] {
+            assert_eq!(window.accept(seq, keyframe, false), None);
+        }
+        assert_eq!(window.accept(7, false, false), None);
+        assert_eq!(window.accept(8, true, false), Some(5));
+        assert_eq!(window.accept(10, false, true), Some(8));
+        assert_eq!(window.accept(u64::MAX, false, false), Some(10));
+        assert_eq!(window.accept(0, false, false), None);
+    }
+
+    #[test]
+    fn a_new_hole_after_a_recovered_chain_has_its_own_request_floor() {
+        let prior = Some(KeyRequest {
+            decoded: 3,
+            after: 8,
+        });
+        let retry = KEYFRAME_RETRY * 4;
+        // Newer than 3 does not imply the previous request was answered.
+        for key in [3, 5, 8] {
+            assert_eq!(request_spacing(prior, key, 10, retry), retry);
+        }
+        for state in [8, NO_BREAK, SYNCED] {
+            assert_eq!(request_spacing(prior, 9, state, retry), retry);
+        }
+        let spacing = request_spacing(prior, 9, 9, retry);
+        assert_eq!(spacing, Duration::from_millis(100));
+        let start = Instant::now();
+        let due = start + spacing;
+        assert_eq!(
+            deferred_retry(9, start, spacing, due - Duration::from_nanos(1)),
+            Some(due)
+        );
+        assert_eq!(deferred_retry(9, start, spacing, due), None);
+        assert_eq!(deferred_retry(SYNCED, start, spacing, start), None);
+        let sent = Some(KeyRequest {
+            decoded: 9,
+            after: 9,
+        });
+        assert_eq!(request_spacing(sent, 9, 14, retry), retry);
+    }
+
+    #[test]
+    fn deferred_requests_follow_exact_backoff_and_cancel_after_sync() {
+        let start = Instant::now();
+        for ms in [200, 400, 800, 1600] {
+            let backoff = Duration::from_millis(ms);
+            let due = start + backoff;
+            let before = due - Duration::from_nanos(1);
+            assert_eq!(deferred_retry(7, start, backoff, before), Some(due));
+            assert_eq!(deferred_retry(7, start, backoff, due), None);
+            assert_eq!(deferred_retry(SYNCED, start, backoff, before), None);
+            assert_eq!(deferred_retry(NO_BREAK, start, backoff, before), None);
+        }
+    }
+
+    #[test]
+    fn a_gap_resolved_before_report_still_notifies_once_but_never_retries() {
+        assert_eq!(request_point(SYNCED, Some(6)), Some(6));
+        assert_eq!(request_point(SYNCED, None), None);
+        assert_eq!(request_point(8, Some(6)), Some(8));
+        assert_eq!(request_point(8, None), Some(8));
+        assert_eq!(request_point(NO_BREAK, None), None);
+    }
 
     fn base_header() -> FrameHeader {
         FrameHeader {

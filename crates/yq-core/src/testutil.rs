@@ -301,6 +301,24 @@ pub async fn connected_pair_announcing(
     controller_flags: u64,
     controlled_flags: u64,
 ) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
+    let (remote, local, _) =
+        connected_pair_announcing_with_endpoints(permission, controller_flags, controlled_flags)
+            .await;
+    (remote, local)
+}
+
+/// Like [`connected_pair_announcing`], also returning the two endpoint
+/// handles so long-lived integration tests can explicitly close both after
+/// draining their worker tasks and before dropping the test runtime.
+pub async fn connected_pair_announcing_with_endpoints(
+    permission: u8,
+    controller_flags: u64,
+    controlled_flags: u64,
+) -> (
+    Arc<ControlledSession>,
+    Arc<ControllerSession>,
+    [iroh::Endpoint; 2],
+) {
     let controlled = build_endpoint(&EndpointConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         accept: true,
@@ -315,6 +333,7 @@ pub async fn connected_pair_announcing(
     .await
     .expect("testutil: binding the controller endpoint");
 
+    let controlled_endpoint = controlled.endpoint.clone();
     let addr = controlled.addr.clone();
     let accept = tokio::spawn(async move {
         match accept_controller_within(
@@ -349,7 +368,11 @@ pub async fn connected_pair_announcing(
     let remote = accept
         .await
         .expect("testutil: the loopback accept task panicked");
-    (remote, Arc::new(session))
+    (
+        remote,
+        Arc::new(session),
+        [controlled_endpoint, controller.endpoint],
+    )
 }
 
 /// [`connected_pair_with_permission`] 以只读权限连接（原 `connected_pair` 的语义）。

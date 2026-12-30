@@ -2,8 +2,11 @@
 //!
 //! Both tests are `#[ignore]`d because they require a live Windows desktop
 //! session and a hardware video encoder GPU.
+//!
+//! Match the SDR DXGI capture pool. A shader-resource-only texture is not a
+//! valid CreateVideoProcessorInputView source. Zero bind flags are valid.
 
-use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_FLAG};
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_FLAG, D3D11_RESOURCE_MISC_FLAG};
 use yq_core::platform::{CapturedFrame, Encoder, ScaleTier};
 use yq_core::protocol::{Codec, DisplayInfo};
 use yq_platform_windows::encoder::MfEncoder;
@@ -30,7 +33,7 @@ fn a_scaled_rebuild_produces_a_keyframe_at_the_scaled_size() {
         &gpu.device,
         1920,
         1080,
-        D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BIND_FLAG(0),
         D3D11_RESOURCE_MISC_FLAG(0),
     )
     .expect("create source texture");
@@ -53,7 +56,7 @@ fn intra_refresh_claims_and_sets_without_failing() {
         &gpu.device,
         1920,
         1080,
-        D3D11_BIND_SHADER_RESOURCE,
+        D3D11_BIND_FLAG(0),
         D3D11_RESOURCE_MISC_FLAG(0),
     )
     .expect("create source texture");

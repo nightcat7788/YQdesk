@@ -1,0 +1,1453 @@
+{
+  "description": "YQdesk RC1 week 4 timing trials before the final timing fixes.",
+  "notes": [
+    "Two tests per round. load_workers counts compression workers only. Background compilation and binary hashes differed. The batches are not a controlled A/B comparison.",
+    "The packet deadline is inclusive (lateness <= 5 ms). The post-silence audio deadline is strict (turnaround < 30 ms).",
+    "Failed samples are paired with failure blocks in chronological order. All 17 audio failures are cross-checked against four recorded packet metrics. Each failed round had exactly one failed test.",
+    "Batch 1 packet failures aborted on the first late packet. Their elapsed times bound the corresponding maxima from below. Worst lateness and median round P95 are null wherever complete packet data is missing.",
+    "Source packet metrics are integer microseconds. The original summaries exclude rounds that lack packet metrics. See statistics for failure-inclusive results. Successful audio timings were not logged.",
+    "No test counts are deduplicated across rounds or builds. The isolated batch uses the same executable as batch 2."
+  ],
+  "statistics": {
+    "rounds": 120,
+    "rounds_passed": 96,
+    "rounds_failed": 24,
+    "tests_run": 240,
+    "tests_passed": 216,
+    "tests_failed": 24,
+    "packet": {
+      "passed": 113,
+      "failed": 7,
+      "rounds_with_complete_packet_metrics": 113,
+      "median_round_p95_us": null,
+      "worst_us": null,
+      "worst_lower_bound_us": 22816.5
+    },
+    "audio": {
+      "passed": 103,
+      "failed": 17,
+      "max_failed_ms": 179.7018,
+      "median_failed_ms": 73.8795
+    }
+  },
+  "batches": [
+    {
+      "source": "rc1-week4-timing-busy.json",
+      "source_sha256": "48aac265902c531b8a794feb6c82e20ed80c4ed932d48a6845b2de65ed2bb252",
+      "failure_log_sha256": "b9638403c5ab846899842ec6ff91885406c0277ad556fc42f58c8e2573098f40",
+      "additional_load": "Four parallel compilation jobs also active.",
+      "statistics": {
+        "rounds": 40,
+        "rounds_passed": 33,
+        "rounds_failed": 7,
+        "tests_run": 80,
+        "tests_passed": 73,
+        "tests_failed": 7,
+        "packet": {
+          "passed": 33,
+          "failed": 7,
+          "rounds_with_complete_packet_metrics": 33,
+          "median_round_p95_us": null,
+          "worst_us": null,
+          "worst_lower_bound_us": 22816.5
+        },
+        "audio": {
+          "passed": 40,
+          "failed": 0,
+          "max_failed_ms": null,
+          "median_failed_ms": null
+        }
+      },
+      "binary_sha256": "08b72f51c4cf2e9b8682e17a26ae7fe283eb3d91bb873dd29bb88498991cbba0",
+      "logical_processors": 14,
+      "cases": [
+        "transport::impair::tests::a_packet_joined_behind_a_later_head_is_not_held_to_the_head",
+        "audio::sender::tests::a_quiet_poll_turns_around_without_an_extra_sleep"
+      ],
+      "runs": [
+        {
+          "load_workers": 0,
+          "rounds": 20,
+          "samples": [
+            {
+              "round": 1,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1079,
+              "max_us": 1080
+            },
+            {
+              "round": 2,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1313,
+              "max_us": 1350
+            },
+            {
+              "round": 3,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 743,
+              "max_us": 1445
+            },
+            {
+              "round": 4,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 999,
+              "max_us": 1240
+            },
+            {
+              "round": 5,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1091,
+              "max_us": 1793
+            },
+            {
+              "round": 6,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 153,
+              "max_us": 584
+            },
+            {
+              "round": 7,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 2694,
+              "max_us": 4119
+            },
+            {
+              "round": 8,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1620,
+              "max_us": 2299
+            },
+            {
+              "round": 9,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 4077,
+              "max_us": 4475
+            },
+            {
+              "round": 10,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 220,
+              "max_us": 1993
+            },
+            {
+              "round": 11,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 114,
+              "max_us": 794
+            },
+            {
+              "round": 12,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1275,
+              "max_us": 1281
+            },
+            {
+              "round": 13,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 801,
+              "max_us": 1205
+            },
+            {
+              "round": 14,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 894,
+              "max_us": 1270
+            },
+            {
+              "round": 15,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1136,
+              "max_us": 1138
+            },
+            {
+              "round": 16,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1177,
+              "max_us": 1655
+            },
+            {
+              "round": 17,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 4559,
+              "max_us": 4560
+            },
+            {
+              "round": 18,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 457,
+              "max_us": 701
+            },
+            {
+              "round": 19,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 2002,
+              "max_us": 3210
+            },
+            {
+              "round": 20,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1654,
+              "max_us": 2368
+            }
+          ],
+          "failures": 0,
+          "duration_s": 2.016,
+          "compression_blocks": 0,
+          "source_packet_metrics_for_complete_rounds_only": {
+            "median_p95_us": 1113.5,
+            "worst_us": 4560
+          },
+          "statistics": {
+            "rounds": 20,
+            "rounds_passed": 20,
+            "rounds_failed": 0,
+            "tests_run": 40,
+            "tests_passed": 40,
+            "tests_failed": 0,
+            "packet": {
+              "passed": 20,
+              "failed": 0,
+              "rounds_with_complete_packet_metrics": 20,
+              "median_round_p95_us": 1113.5,
+              "worst_us": 4560,
+              "worst_lower_bound_us": null
+            },
+            "audio": {
+              "passed": 20,
+              "failed": 0,
+              "max_failed_ms": null,
+              "median_failed_ms": null
+            }
+          }
+        },
+        {
+          "load_workers": 6,
+          "rounds": 20,
+          "samples": [
+            {
+              "round": 1,
+              "passed": false,
+              "failure": {
+                "log_failure_index": 1,
+                "kind": "packet_late",
+                "metric": "first packet above the 5 ms lateness limit",
+                "elapsed_ms": 18.6701,
+                "elapsed_ns": 18670100
+              }
+            },
+            {
+              "round": 2,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 3814,
+              "max_us": 3815
+            },
+            {
+              "round": 3,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1796,
+              "max_us": 2052
+            },
+            {
+              "round": 4,
+              "passed": false,
+              "failure": {
+                "log_failure_index": 2,
+                "kind": "packet_late",
+                "metric": "first packet above the 5 ms lateness limit",
+                "elapsed_ms": 5.622171,
+                "elapsed_ns": 5622171
+              }
+            },
+            {
+              "round": 5,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1702,
+              "max_us": 3044
+            },
+            {
+              "round": 6,
+              "passed": false,
+              "failure": {
+                "log_failure_index": 3,
+                "kind": "packet_late",
+                "metric": "first packet above the 5 ms lateness limit",
+                "elapsed_ms": 22.8165,
+                "elapsed_ns": 22816500
+              }
+            },
+            {
+              "round": 7,
+              "passed": false,
+              "failure": {
+                "log_failure_index": 4,
+                "kind": "packet_late",
+                "metric": "first packet above the 5 ms lateness limit",
+                "elapsed_ms": 7.033222,
+                "elapsed_ns": 7033222
+              }
+            },
+            {
+              "round": 8,
+              "passed": false,
+              "failure": {
+                "log_failure_index": 5,
+                "kind": "packet_late",
+                "metric": "first packet above the 5 ms lateness limit",
+                "elapsed_ms": 5.1357,
+                "elapsed_ns": 5135700
+              }
+            },
+            {
+              "round": 9,
+              "passed": false,
+              "failure": {
+                "log_failure_index": 6,
+                "kind": "packet_late",
+                "metric": "first packet above the 5 ms lateness limit",
+                "elapsed_ms": 5.8882,
+                "elapsed_ns": 5888200
+              }
+            },
+            {
+              "round": 10,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1701,
+              "max_us": 2420
+            },
+            {
+              "round": 11,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 3018,
+              "max_us": 3737
+            },
+            {
+              "round": 12,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1937,
+              "max_us": 4178
+            },
+            {
+              "round": 13,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 2776,
+              "max_us": 3203
+            },
+            {
+              "round": 14,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 981,
+              "max_us": 1891
+            },
+            {
+              "round": 15,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 2890,
+              "max_us": 2891
+            },
+            {
+              "round": 16,
+              "passed": false,
+              "failure": {
+                "log_failure_index": 7,
+                "kind": "packet_late",
+                "metric": "first packet above the 5 ms lateness limit",
+                "elapsed_ms": 6.053257,
+                "elapsed_ns": 6053257
+              }
+            },
+            {
+              "round": 17,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 806,
+              "max_us": 1817
+            },
+            {
+              "round": 18,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1209,
+              "max_us": 2173
+            },
+            {
+              "round": 19,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 3074,
+              "max_us": 3077
+            },
+            {
+              "round": 20,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1656,
+              "max_us": 2117
+            }
+          ],
+          "failures": 7,
+          "duration_s": 2.578,
+          "compression_blocks": 26364,
+          "source_packet_metrics_for_complete_rounds_only": {
+            "median_p95_us": 1796,
+            "worst_us": 4178
+          },
+          "statistics": {
+            "rounds": 20,
+            "rounds_passed": 13,
+            "rounds_failed": 7,
+            "tests_run": 40,
+            "tests_passed": 33,
+            "tests_failed": 7,
+            "packet": {
+              "passed": 13,
+              "failed": 7,
+              "rounds_with_complete_packet_metrics": 13,
+              "median_round_p95_us": null,
+              "worst_us": null,
+              "worst_lower_bound_us": 22816.5
+            },
+            "audio": {
+              "passed": 20,
+              "failed": 0,
+              "max_failed_ms": null,
+              "median_failed_ms": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "source": "rc1-week4-timing.json",
+      "source_sha256": "dc0398b4f43ac18d1ea7e791a875c67e2e00e2090a765e20a4fe06f7e85bce71",
+      "failure_log_sha256": "8deccc23598958da4392557965c3bb0d855adecaedd695237871eb0a01e898c7",
+      "additional_load": "Multiple concurrent build batches, including debug workspace linking and parallel A/B builds.",
+      "statistics": {
+        "rounds": 40,
+        "rounds_passed": 23,
+        "rounds_failed": 17,
+        "tests_run": 80,
+        "tests_passed": 63,
+        "tests_failed": 17,
+        "packet": {
+          "passed": 40,
+          "failed": 0,
+          "rounds_with_complete_packet_metrics": 40,
+          "median_round_p95_us": 1066.0,
+          "worst_us": 1431,
+          "worst_lower_bound_us": null
+        },
+        "audio": {
+          "passed": 23,
+          "failed": 17,
+          "max_failed_ms": 179.7018,
+          "median_failed_ms": 73.8795
+        }
+      },
+      "binary_sha256": "f1abafe775438434b5d97ddb8ca6764bc93d74b96b6c22aa2f82c822f0b9b16f",
+      "logical_processors": 14,
+      "cases": [
+        "transport::impair::tests::a_packet_joined_behind_a_later_head_is_not_held_to_the_head",
+        "audio::sender::tests::a_quiet_poll_turns_around_without_an_extra_sleep"
+      ],
+      "runs": [
+        {
+          "load_workers": 0,
+          "rounds": 20,
+          "samples": [
+            {
+              "round": 1,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1050,
+              "max_us": 1051
+            },
+            {
+              "round": 2,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1054,
+              "max_us": 1072
+            },
+            {
+              "round": 3,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1053,
+              "max_us": 1069
+            },
+            {
+              "round": 4,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1090,
+              "max_us": 1091
+            },
+            {
+              "round": 5,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1074,
+              "max_us": 1074
+            },
+            {
+              "round": 6,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1244,
+              "max_us": 1245
+            },
+            {
+              "round": 7,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1129,
+              "max_us": 1132
+            },
+            {
+              "round": 8,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1043,
+              "max_us": 1044
+            },
+            {
+              "round": 9,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1078,
+              "max_us": 1082
+            },
+            {
+              "round": 10,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1058,
+              "max_us": 1064
+            },
+            {
+              "round": 11,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 25,
+              "max_us": 73
+            },
+            {
+              "round": 12,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1182,
+              "max_us": 1195
+            },
+            {
+              "round": 13,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1138,
+              "max_us": 1156
+            },
+            {
+              "round": 14,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1081,
+              "max_us": 1082
+            },
+            {
+              "round": 15,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1067,
+              "max_us": 1083
+            },
+            {
+              "round": 16,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1166,
+              "max_us": 1166
+            },
+            {
+              "round": 17,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1060,
+              "max_us": 1063
+            },
+            {
+              "round": 18,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1049,
+              "max_us": 1053
+            },
+            {
+              "round": 19,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1287,
+              "max_us": 1288
+            },
+            {
+              "round": 20,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1057,
+              "max_us": 1058
+            }
+          ],
+          "failures": 0,
+          "duration_s": 1.828,
+          "compression_blocks": 0,
+          "source_packet_metrics_for_complete_rounds_only": {
+            "median_p95_us": 1070.5,
+            "worst_us": 1288
+          },
+          "statistics": {
+            "rounds": 20,
+            "rounds_passed": 20,
+            "rounds_failed": 0,
+            "tests_run": 40,
+            "tests_passed": 40,
+            "tests_failed": 0,
+            "packet": {
+              "passed": 20,
+              "failed": 0,
+              "rounds_with_complete_packet_metrics": 20,
+              "median_round_p95_us": 1070.5,
+              "worst_us": 1288,
+              "worst_lower_bound_us": null
+            },
+            "audio": {
+              "passed": 20,
+              "failed": 0,
+              "max_failed_ms": null,
+              "median_failed_ms": null
+            }
+          }
+        },
+        {
+          "load_workers": 6,
+          "rounds": 20,
+          "samples": [
+            {
+              "round": 1,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1428,
+              "max_us": 1431,
+              "failure": {
+                "log_failure_index": 1,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 89.5978,
+                "elapsed_ns": 89597800
+              }
+            },
+            {
+              "round": 2,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1114,
+              "max_us": 1115,
+              "failure": {
+                "log_failure_index": 2,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 48.548,
+                "elapsed_ns": 48548000
+              }
+            },
+            {
+              "round": 3,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1075,
+              "max_us": 1076,
+              "failure": {
+                "log_failure_index": 3,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 76.8588,
+                "elapsed_ns": 76858800
+              }
+            },
+            {
+              "round": 4,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1069,
+              "max_us": 1069
+            },
+            {
+              "round": 5,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1061,
+              "max_us": 1061
+            },
+            {
+              "round": 6,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1064,
+              "max_us": 1064,
+              "failure": {
+                "log_failure_index": 4,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 96.8695,
+                "elapsed_ns": 96869500
+              }
+            },
+            {
+              "round": 7,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1066,
+              "max_us": 1067,
+              "failure": {
+                "log_failure_index": 5,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 179.7018,
+                "elapsed_ns": 179701800
+              }
+            },
+            {
+              "round": 8,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1060,
+              "max_us": 1060,
+              "failure": {
+                "log_failure_index": 6,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 115.9545,
+                "elapsed_ns": 115954500
+              }
+            },
+            {
+              "round": 9,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1075,
+              "max_us": 1075,
+              "failure": {
+                "log_failure_index": 7,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 44.0472,
+                "elapsed_ns": 44047200
+              }
+            },
+            {
+              "round": 10,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1057,
+              "max_us": 1062,
+              "failure": {
+                "log_failure_index": 8,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 30.432,
+                "elapsed_ns": 30432000
+              }
+            },
+            {
+              "round": 11,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1046,
+              "max_us": 1049
+            },
+            {
+              "round": 12,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1040,
+              "max_us": 1053,
+              "failure": {
+                "log_failure_index": 9,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 45.1931,
+                "elapsed_ns": 45193100
+              }
+            },
+            {
+              "round": 13,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1372,
+              "max_us": 1372,
+              "failure": {
+                "log_failure_index": 10,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 73.8795,
+                "elapsed_ns": 73879500
+              }
+            },
+            {
+              "round": 14,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1074,
+              "max_us": 1075,
+              "failure": {
+                "log_failure_index": 11,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 39.1364,
+                "elapsed_ns": 39136400
+              }
+            },
+            {
+              "round": 15,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 23,
+              "max_us": 30,
+              "failure": {
+                "log_failure_index": 12,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 49.5758,
+                "elapsed_ns": 49575800
+              }
+            },
+            {
+              "round": 16,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1066,
+              "max_us": 1067,
+              "failure": {
+                "log_failure_index": 13,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 114.9887,
+                "elapsed_ns": 114988700
+              }
+            },
+            {
+              "round": 17,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1073,
+              "max_us": 1074,
+              "failure": {
+                "log_failure_index": 14,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 34.6013,
+                "elapsed_ns": 34601300
+              }
+            },
+            {
+              "round": 18,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1045,
+              "max_us": 1063,
+              "failure": {
+                "log_failure_index": 15,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 81.4787,
+                "elapsed_ns": 81478700
+              }
+            },
+            {
+              "round": 19,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1056,
+              "max_us": 1057,
+              "failure": {
+                "log_failure_index": 16,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 67.8428,
+                "elapsed_ns": 67842800
+              }
+            },
+            {
+              "round": 20,
+              "passed": false,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1058,
+              "max_us": 1058,
+              "failure": {
+                "log_failure_index": 17,
+                "kind": "audio_timeout",
+                "metric": "post-silence audio turnaround",
+                "elapsed_ms": 98.0321,
+                "elapsed_ns": 98032100
+              }
+            }
+          ],
+          "failures": 17,
+          "duration_s": 8.156,
+          "compression_blocks": 95489,
+          "source_packet_metrics_for_complete_rounds_only": {
+            "median_p95_us": 1065.0,
+            "worst_us": 1431
+          },
+          "statistics": {
+            "rounds": 20,
+            "rounds_passed": 3,
+            "rounds_failed": 17,
+            "tests_run": 40,
+            "tests_passed": 23,
+            "tests_failed": 17,
+            "packet": {
+              "passed": 20,
+              "failed": 0,
+              "rounds_with_complete_packet_metrics": 20,
+              "median_round_p95_us": 1065.0,
+              "worst_us": 1431,
+              "worst_lower_bound_us": null
+            },
+            "audio": {
+              "passed": 3,
+              "failed": 17,
+              "max_failed_ms": 179.7018,
+              "median_failed_ms": 73.8795
+            }
+          }
+        }
+      ]
+    },
+    {
+      "source": "rc1-week4-timing-isolated.json",
+      "source_sha256": "04963c1e349aa2720c4e1d5ced6de8a43fcb6d932cda7dd569b3003c2972ea1a",
+      "failure_log_sha256": null,
+      "additional_load": "Isolated timing runs without the additional build jobs.",
+      "statistics": {
+        "rounds": 40,
+        "rounds_passed": 40,
+        "rounds_failed": 0,
+        "tests_run": 80,
+        "tests_passed": 80,
+        "tests_failed": 0,
+        "packet": {
+          "passed": 40,
+          "failed": 0,
+          "rounds_with_complete_packet_metrics": 40,
+          "median_round_p95_us": 1044.0,
+          "worst_us": 1119,
+          "worst_lower_bound_us": null
+        },
+        "audio": {
+          "passed": 40,
+          "failed": 0,
+          "max_failed_ms": null,
+          "median_failed_ms": null
+        }
+      },
+      "binary_sha256": "f1abafe775438434b5d97ddb8ca6764bc93d74b96b6c22aa2f82c822f0b9b16f",
+      "logical_processors": 14,
+      "cases": [
+        "transport::impair::tests::a_packet_joined_behind_a_later_head_is_not_held_to_the_head",
+        "audio::sender::tests::a_quiet_poll_turns_around_without_an_extra_sleep"
+      ],
+      "runs": [
+        {
+          "load_workers": 0,
+          "rounds": 20,
+          "samples": [
+            {
+              "round": 1,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1040,
+              "max_us": 1041
+            },
+            {
+              "round": 2,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1042,
+              "max_us": 1044
+            },
+            {
+              "round": 3,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1062,
+              "max_us": 1063
+            },
+            {
+              "round": 4,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1040,
+              "max_us": 1041
+            },
+            {
+              "round": 5,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1040,
+              "max_us": 1050
+            },
+            {
+              "round": 6,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1032,
+              "max_us": 1055
+            },
+            {
+              "round": 7,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 27,
+              "max_us": 27
+            },
+            {
+              "round": 8,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 38,
+              "max_us": 40
+            },
+            {
+              "round": 9,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1051,
+              "max_us": 1052
+            },
+            {
+              "round": 10,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1053,
+              "max_us": 1054
+            },
+            {
+              "round": 11,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1051,
+              "max_us": 1052
+            },
+            {
+              "round": 12,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1045,
+              "max_us": 1047
+            },
+            {
+              "round": 13,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1038,
+              "max_us": 1041
+            },
+            {
+              "round": 14,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1034,
+              "max_us": 1036
+            },
+            {
+              "round": 15,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1041,
+              "max_us": 1053
+            },
+            {
+              "round": 16,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1029,
+              "max_us": 1034
+            },
+            {
+              "round": 17,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1047,
+              "max_us": 1049
+            },
+            {
+              "round": 18,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1051,
+              "max_us": 1054
+            },
+            {
+              "round": 19,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1037,
+              "max_us": 1038
+            },
+            {
+              "round": 20,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1041,
+              "max_us": 1059
+            }
+          ],
+          "failures": 0,
+          "duration_s": 1.657,
+          "compression_blocks": 0,
+          "source_packet_metrics_for_complete_rounds_only": {
+            "median_p95_us": 1040.5,
+            "worst_us": 1063
+          },
+          "statistics": {
+            "rounds": 20,
+            "rounds_passed": 20,
+            "rounds_failed": 0,
+            "tests_run": 40,
+            "tests_passed": 40,
+            "tests_failed": 0,
+            "packet": {
+              "passed": 20,
+              "failed": 0,
+              "rounds_with_complete_packet_metrics": 20,
+              "median_round_p95_us": 1040.5,
+              "worst_us": 1063,
+              "worst_lower_bound_us": null
+            },
+            "audio": {
+              "passed": 20,
+              "failed": 0,
+              "max_failed_ms": null,
+              "median_failed_ms": null
+            }
+          }
+        },
+        {
+          "load_workers": 6,
+          "rounds": 20,
+          "samples": [
+            {
+              "round": 1,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 31,
+              "max_us": 32
+            },
+            {
+              "round": 2,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1098,
+              "max_us": 1119
+            },
+            {
+              "round": 3,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1051,
+              "max_us": 1052
+            },
+            {
+              "round": 4,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1047,
+              "max_us": 1048
+            },
+            {
+              "round": 5,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1043,
+              "max_us": 1047
+            },
+            {
+              "round": 6,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1103,
+              "max_us": 1103
+            },
+            {
+              "round": 7,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1043,
+              "max_us": 1044
+            },
+            {
+              "round": 8,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1052,
+              "max_us": 1053
+            },
+            {
+              "round": 9,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1038,
+              "max_us": 1042
+            },
+            {
+              "round": 10,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1043,
+              "max_us": 1062
+            },
+            {
+              "round": 11,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1064,
+              "max_us": 1064
+            },
+            {
+              "round": 12,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1039,
+              "max_us": 1040
+            },
+            {
+              "round": 13,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1048,
+              "max_us": 1059
+            },
+            {
+              "round": 14,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1049,
+              "max_us": 1052
+            },
+            {
+              "round": 15,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1061,
+              "max_us": 1061
+            },
+            {
+              "round": 16,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1045,
+              "max_us": 1065
+            },
+            {
+              "round": 17,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1049,
+              "max_us": 1050
+            },
+            {
+              "round": 18,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1046,
+              "max_us": 1047
+            },
+            {
+              "round": 19,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1070,
+              "max_us": 1086
+            },
+            {
+              "round": 20,
+              "passed": true,
+              "delivered": 60,
+              "early": 51,
+              "p95_us": 1042,
+              "max_us": 1043
+            }
+          ],
+          "failures": 0,
+          "duration_s": 1.734,
+          "compression_blocks": 26256,
+          "source_packet_metrics_for_complete_rounds_only": {
+            "median_p95_us": 1047.5,
+            "worst_us": 1119
+          },
+          "statistics": {
+            "rounds": 20,
+            "rounds_passed": 20,
+            "rounds_failed": 0,
+            "tests_run": 40,
+            "tests_passed": 40,
+            "tests_failed": 0,
+            "packet": {
+              "passed": 20,
+              "failed": 0,
+              "rounds_with_complete_packet_metrics": 20,
+              "median_round_p95_us": 1047.5,
+              "worst_us": 1119,
+              "worst_lower_bound_us": null
+            },
+            "audio": {
+              "passed": 20,
+              "failed": 0,
+              "max_failed_ms": null,
+              "median_failed_ms": null
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

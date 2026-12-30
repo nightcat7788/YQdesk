@@ -1,6 +1,6 @@
 [package]
 name = "yq-cli"
-version = "0.3.0"
+version = "0.5.0"
 edition.workspace = true
 publish = false
 
@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 yq-core.workspace = true
+yq-ffi.workspace = true
 clap.workspace = true
 tokio.workspace = true
 iroh.workspace = true

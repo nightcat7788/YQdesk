@@ -254,8 +254,8 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         return YqCommandResult(
           ok: true,
           message: enabled
-              ? '已开启物理网卡穿透代理直连，新会话将优先绕过 TUN 虚拟路由'
-              : '已关闭物理网卡穿透代理直连，恢复系统默认路由',
+              ? '局域网连接将优先使用物理网卡'
+              : '已恢复系统默认路由',
         );
 
       case 'set_network_route_mode':
@@ -268,12 +268,13 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           _ => 'auto',
         };
         _state = _state.copyWith(networkRouteMode: normalized);
-        final msg = switch (normalized) {
-          'standard' => '已切换为「标准直连+中继」模式：严格跳过 GNB 探测，直走 QUIC/中继',
-          'gnb_first' => '已切换为「GNB 专网优先」模式：优先 2.5s 零中继直拨并启用中继→GNB 热切',
-          _ => '已切换为「自动推荐」模式：未开 GNB 零开销直连，开启 GNB 后自动优先直拨',
-        };
-        return YqCommandResult(ok: true, message: msg);
+        final route = _state.usesGnbRoute
+            ? YqSessionRoute.gnb
+            : YqSessionRoute.lan;
+        return YqCommandResult(
+          ok: true,
+          message: '已选择「${route.connectionLabel}」',
+        );
 
       case 'trigger_gnb_hot_upgrade':
         if (!_state.session.isActive) {
@@ -292,10 +293,10 @@ extension _YqFfiBridgeMock on YqFfiBridge {
                 : (_state.gnb.virtualIp.isNotEmpty
                       ? _state.gnb.virtualIp
                       : '10.199.0.1'),
-            notice: '已切换至 OpenGNB 零中继直连',
+            notice: '已切换至 GNB 跨网',
           ),
         );
-        return const YqCommandResult(ok: true, message: '正在切换至 OpenGNB 零中继直连…');
+        return const YqCommandResult(ok: true, message: '正在切换至 GNB 跨网…');
 
       case 'set_lan_discovery':
         final enabled = cmd['enabled'] == true;
@@ -2105,22 +2106,30 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             ? parsedServer.host
             : Uri.parse(kYqBuiltinServerUrl).host;
         final lanOk = _state.lanDiscovery;
+        final checkGnb = _state.usesGnbRoute;
+        final gnbRunning = _state.gnb.running;
+        final hasPeers = gnbRunning && _state.gnb.directPeerCount > 0;
+        final healthy = lanOk && (!checkGnb || hasPeers);
         _state = _state.copyWith(
           doctor: YqNetworkDoctorState(
             running: false,
-            grade: 'good',
-            summary:
-                '网络链路优良：双栈连通，自建中继 TCP/UDP 1380B 快速通道与 BBRv3 加速均已就绪',
-            advice:
-                '当前网络支持 P2P 直连与自建中继 UDP 1380B 低延迟转发，无需额外调整防火墙配置。',
+            grade: healthy ? 'good' : 'fair',
+            summary: healthy ? '已启用的网络检查均正常。' : '部分网络检查未通过。',
+            advice: '连接后可在会话中查看实际线路。',
             checkedUnixMs: DateTime.now().millisecondsSinceEpoch,
             items: [
               const YqDoctorItem(
-                id: 'dual_stack',
-                label: '双栈网卡 (IPv4 / IPv6)',
+                id: 'lan_interface',
+                label: '物理局域网 IPv4',
                 status: 'ok',
                 latencyMs: 0,
-                detail: 'IPv4 已就绪 · 全局可路由 IPv6 已启用',
+                detail: '物理网卡已有局域网 IPv4 地址',
+              ),
+              YqDoctorItem(
+                id: 'lan_beacon',
+                label: '局域网发现 (UDP 48710)',
+                status: lanOk ? 'ok' : 'warn',
+                detail: lanOk ? 'UDP 48710 局域网广播与发现端口可用' : '局域网自动发现当前已在设置中关闭',
               ),
               YqDoctorItem(
                 id: 'directory',
@@ -2129,28 +2138,25 @@ extension _YqFfiBridgeMock on YqFfiBridge {
                 latencyMs: 18,
                 detail: 'HTTPS /health 连通正常 ($hostLabel)',
               ),
-              const YqDoctorItem(
-                id: 'relay_tcp',
-                label: '自建中继 TCP 通道',
-                status: 'ok',
-                latencyMs: 15,
-                detail: '/api/v1/relay 解析成功，中继端口 TCP 握手正常',
-              ),
-              const YqDoctorItem(
-                id: 'relay_udp',
-                label: '自建中继 UDP 快速通道',
-                status: 'ok',
-                latencyMs: 12,
-                detail: 'YQUDP01 探针可达 · 1380B 满载 MTU 无分片截断',
+              YqDoctorItem(
+                id: 'gnb_runtime',
+                label: 'GNB 运行状态',
+                status: !checkGnb || gnbRunning ? 'ok' : 'warn',
+                detail: !checkGnb
+                    ? '当前未启用 GNB 跨网'
+                    : gnbRunning
+                    ? 'GNB 正在运行'
+                    : 'GNB 未运行',
               ),
               YqDoctorItem(
-                id: 'lan_beacon',
-                label: '局域网发现 (UDP 48710)',
-                status: lanOk ? 'ok' : 'warn',
-                latencyMs: 0,
-                detail: lanOk
-                    ? 'UDP 48710 局域网广播与发现端口可用'
-                    : '局域网自动发现当前已在设置中关闭',
+                id: 'gnb_peer',
+                label: 'GNB 节点',
+                status: !checkGnb || hasPeers ? 'ok' : 'warn',
+                detail: !checkGnb
+                    ? '已跳过节点检查'
+                    : hasPeers
+                    ? '检测到已打通的 GNB 节点'
+                    : '尚未检测到已打通的 GNB 节点',
               ),
               YqDoctorItem(
                 id: 'proxy_tun',
@@ -2158,7 +2164,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
                 status: 'ok',
                 latencyMs: 0,
                 detail: _state.directPhysicalNic
-                    ? '已开启「物理网卡穿透直连」，P2P/局域网优先绕过代理 TUN'
+                    ? '已开启「优先使用物理网卡」，局域网直连时优先绕过代理 TUN'
                     : '未检测到代理 TUN/Fake-IP 劫持，直连通道干净',
               ),
             ],

@@ -28,7 +28,7 @@ use yq_core::settings::AuthStateFile;
 
 use crate::auth_store::{
     FfiAuthState, generate_temp_code, has_fixed_password, list_trusted_devices,
-    load_or_create_machine_node_key, load_security, recent_device_snapshots,
+    load_or_create_machine_node_key, recent_device_snapshots, security_from_settings,
 };
 use crate::controlled_host::{
     ControlledBridge, ControlledHostOptions, spawn_controlled_host_with_options,
@@ -651,15 +651,24 @@ impl ServiceCoordinator {
         }
         let watcher_coord = Arc::clone(&coord);
         rt_handle.spawn(async move {
-            let mut ticker = tokio::time::interval(WATCHER_POLL_INTERVAL);
+            // Delegation already received a synchronous first poll. Keep
+            // the immediate probe for every other startup.
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + WATCHER_POLL_INTERVAL,
+                WATCHER_POLL_INTERVAL,
+            );
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut already_polled = initial_delegated;
             loop {
+                if already_polled {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = ticker.tick() => {}
+                    }
+                }
                 let c = Arc::clone(&watcher_coord);
                 let _ = tokio::task::spawn_blocking(move || c.refresh_once()).await;
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = ticker.tick() => {}
-                }
+                already_polled = true;
             }
         });
 
@@ -770,8 +779,16 @@ impl ServiceCoordinator {
     pub fn refresh_once(&self) {
         let scm = query_scm_service_status();
         let binary_found = find_service_binary().is_some();
-        let status_file = read_service_status(&self.status_root);
-        let owner_code = read_owner_code(&self.status_root);
+        // Only an active service can supply an owner code. Never touch
+        // credentials for a stopped service or a missing/stale heartbeat.
+        let status_file = if scm.supported && scm.running {
+            read_service_status(&self.status_root).filter(|st| is_status_fresh(st, unix_ms_now()))
+        } else {
+            None
+        };
+        let owner_code = status_file
+            .as_ref()
+            .and_then(|_| read_owner_code(&self.status_root));
         self.apply_snapshot(scm, binary_found, status_file, owner_code, unix_ms_now());
     }
 
@@ -795,12 +812,15 @@ impl ServiceCoordinator {
         let prev_delegated = self.delegated_flag.swap(delegated, Ordering::AcqRel);
 
         if !prev_delegated && delegated {
+            // Installation can happen after desktop startup, when the
+            // owner-only control channel did not yet exist.
+            self.notify_account_sync();
             let _ = self.delegated_tx.send(true);
             self.controlled.set_allow_remote(false);
             self.controlled.request_disconnect();
         }
 
-        let local_code = self.auth_state.current_code();
+        let local_code = (prev_delegated && !delegated).then(|| self.auth_state.current_code());
         let delegated_allow = if delegated && let Some(ref st) = fresh_status {
             let eff = match access.pending_service_change {
                 Some((desired, since)) => {
@@ -820,53 +840,69 @@ impl ServiceCoordinator {
             None
         };
 
-        self.state.update(|s| {
-            s.needs_access_setup = !delegated && access.choice.is_none();
-            s.service.supported = scm.supported;
-            s.service.installed = scm.installed;
-            s.service.running = delegated;
-            s.service.state = scm.state.to_owned();
-            s.service.binary_found = binary_found;
+        // A mutable dereference advances the UI revision. A service heartbeat
+        // without a visible change must leave it untouched.
+        {
+            let mut s = self.state.lock();
+            macro_rules! assign {
+                ($field:expr, $value:expr) => {{
+                    let value = $value;
+                    if $field != value {
+                        $field = value;
+                    }
+                }};
+            }
+            assign!(s.needs_access_setup, !delegated && access.choice.is_none());
+            assign!(s.service.supported, scm.supported);
+            assign!(s.service.installed, scm.installed);
+            assign!(s.service.running, delegated);
+            if s.service.state != scm.state {
+                s.service.state = scm.state.to_owned();
+            }
+            assign!(s.service.binary_found, binary_found);
 
-            if delegated && let Some(ref st) = fresh_status {
-                s.service.active_desktop = st.active_desktop.clone();
-                s.service.console_session_id = st.console_session_id;
-                s.service.account_username = st.account_username.clone();
-                s.service.account_bound = st.account_bound;
+            if delegated && let Some(st) = fresh_status {
+                assign!(s.service.active_desktop, st.active_desktop);
+                assign!(s.service.console_session_id, st.console_session_id);
+                assign!(s.service.account_username, st.account_username);
+                assign!(s.service.account_bound, st.account_bound);
                 if !st.device_id.is_empty() {
-                    s.device_id = st.device_id.clone();
+                    assign!(s.device_id, st.device_id);
                 }
                 if let Some(allow_val) = delegated_allow {
-                    s.allow_remote = allow_val;
+                    assign!(s.allow_remote, allow_val);
                 }
-                s.being_controlled = st.being_controlled;
+                assign!(s.being_controlled, st.being_controlled);
                 if !st.network_status.is_empty() {
-                    s.network_status = st.network_status.clone();
-                    s.network_status_kind = st.network_status_kind.clone();
-                    let online =
-                        st.network_status_kind == "success" || st.network_status_kind == "ok";
-                    s.footer_online = online;
-                    s.footer_status = if online {
-                        "系统服务在线 · 守护中".to_owned()
+                    let online = matches!(st.network_status_kind.as_str(), "success" | "ok");
+                    assign!(s.network_status, st.network_status);
+                    assign!(s.network_status_kind, st.network_status_kind);
+                    assign!(s.footer_online, online);
+                    let footer = if online {
+                        "系统服务在线 · 守护中"
                     } else {
-                        "系统服务守护中".to_owned()
+                        "系统服务守护中"
                     };
+                    if s.footer_status != footer {
+                        s.footer_status = footer.to_owned();
+                    }
                 }
-
-                // Owner-only code: show service's temporary code if readable,
-                // otherwise leave blank so UI hints using fixed password.
-                s.device_code = owner_code
-                    .map(|oc| oc.temp_code)
-                    .filter(|c| !c.trim().is_empty())
-                    .unwrap_or_default();
+                // Never retain an owner-only code once it becomes unreadable.
+                assign!(
+                    s.device_code,
+                    owner_code
+                        .map(|oc| oc.temp_code)
+                        .filter(|c| !c.trim().is_empty())
+                        .unwrap_or_default()
+                );
             } else {
-                s.allow_remote = access.choice.unwrap_or(false);
-                s.service.active_desktop.clear();
-                s.service.console_session_id = 0;
-                s.service.account_username.clear();
-                s.service.account_bound = false;
-                if prev_delegated {
-                    s.device_code = local_code;
+                assign!(s.allow_remote, access.choice.unwrap_or(false));
+                assign!(s.service.active_desktop, String::new());
+                assign!(s.service.console_session_id, 0);
+                assign!(s.service.account_username, String::new());
+                assign!(s.service.account_bound, false);
+                if let Some(code) = local_code {
+                    s.device_code = code;
                     s.being_controlled = false;
                     s.footer_online = false;
                     s.footer_status = if s.server_url.trim().is_empty() {
@@ -876,7 +912,7 @@ impl ServiceCoordinator {
                     };
                 }
             }
-        });
+        }
         if prev_delegated && !delegated {
             // Publish the GUI policy before waking its endpoint task.
             self.controlled
@@ -972,6 +1008,101 @@ impl ServiceCoordinator {
     }
 }
 
+/// A recent service sample proves only local readiness. Import endpoint keys
+/// exclusively from the owner-only lease for the same launch, never from ctl.
+fn agent_lease<'a>(
+    owner: &'a crate::service_ipc::OwnerControlFile,
+    spec: &crate::service_ipc::OwnerGnbSpec,
+    now: u64,
+) -> Option<&'a [yq_core::gnb::GnbMeshPeer]> {
+    let bindings = owner.gnb_bindings.as_ref()?;
+    if bindings.configuration_id != spec.configuration_id || bindings.expires_unix_ms <= now {
+        return None;
+    }
+    match spec.mode.as_str() {
+        "account" => {
+            let account = owner.account_sync.as_ref()?;
+            if account.username.trim().is_empty()
+                || account.session_token.trim().is_empty()
+                || account.expires_unix_ms != bindings.expires_unix_ms
+            {
+                return None;
+            }
+        }
+        "room" => {}
+        _ => return None,
+    }
+    let (_, routes) = yq_core::gnb::parse_and_validate_gnb_node_route(&spec.node_route).ok()?;
+    if bindings.peers.is_empty()
+        || bindings.peers.len() > routes.len()
+        || !bindings.peers.iter().all(|p| {
+            let Ok(ip) = p.virtual_ip.parse::<std::net::Ipv4Addr>() else {
+                return false;
+            };
+            routes
+                .iter()
+                .any(|r| r.node_id == p.node_id && r.virtual_ip == ip)
+        })
+    {
+        return None;
+    }
+    Some(&bindings.peers)
+}
+
+/// Returns whether the listening endpoint needs to refresh its advertised
+/// interfaces. A change of peer keys alone takes effect via the shared state.
+pub(crate) fn update_agent_network(
+    state: &AppState,
+    owner: Option<&crate::service_ipc::OwnerControlFile>,
+    sample: Option<&ServiceGnbStatus>,
+    now: u64,
+) -> bool {
+    let route = owner
+        .and_then(|o| o.network_route_mode.as_deref())
+        .map(yq_core::settings::normalize_network_route_mode);
+    let live = owner.and_then(|o| {
+        let spec = o.gnb.as_ref()?;
+        let sample = sample
+            .filter(|s| s.running && crate::gnb_host::service_sample_matches(spec, s, now))?;
+        let peers = if spec.mode == "custom_conf" {
+            &[][..] // no directory-provided bindings for user-supplied routes
+        } else {
+            agent_lease(o, spec, now)?
+        };
+        Some((spec, sample, peers))
+    });
+    let mut reload = false;
+    state.update(|s| {
+        if let Some(mode) = route
+            && s.network_route_mode != mode
+        {
+            s.network_route_mode = mode.to_owned();
+            reload = true;
+        }
+        let g = &mut s.gnb;
+        if let Some((spec, sample, peers)) = live {
+            reload |= !g.running
+                || g.virtual_ip != sample.virtual_ip
+                || g.generation != spec.configuration_id;
+            if g.lease_peers.as_ref() != peers {
+                g.lease_peers = peers.into();
+            }
+            g.enabled = true;
+            g.running = true;
+            g.service_managed = true;
+            g.generation = spec.configuration_id;
+            g.mode.clone_from(&spec.mode);
+            g.virtual_ip.clone_from(&sample.virtual_ip);
+            g.local_node_id = sample.local_node_id;
+            g.peers.clone_from(&sample.peers);
+        } else if g.running || g.enabled {
+            *g = Default::default();
+            reload = true;
+        }
+    });
+    reload
+}
+
 /// Reusable headless `LocalSystem` service agent entrypoint called by
 /// `yq-service.exe --agent --data-dir <ProgramData\YQdesk>`.
 ///
@@ -985,6 +1116,10 @@ pub fn run_headless_service_agent(
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(crate::runtime::io_workers(
+            std::thread::available_parallelism().map_or(2, usize::from),
+            true,
+        ))
         .enable_all()
         .thread_name("yq-svc-agent")
         .build()
@@ -1018,7 +1153,7 @@ pub async fn run_headless_service_agent_async(
     let node_key = load_or_create_machine_node_key(&private_dir)?;
     let endpoint_id = node_key.key.public();
 
-    let settings = crate::auth_store::load_or_seed_builtin_settings(&private_dir);
+    let (mut settings, account) = crate::auth_store::load_startup_settings(&private_dir);
     let initial_ctrl = crate::service_ipc::read_owner_control(&root_dir);
     let initial_allow = initial_ctrl
         .as_ref()
@@ -1031,7 +1166,7 @@ pub async fn run_headless_service_agent_async(
     if initial_overlay != settings.overlay_show {
         let _ = crate::auth_store::save_overlay_show(&private_dir, initial_overlay);
     }
-    let security = load_security(&private_dir);
+    let security = security_from_settings(&private_dir, &settings);
     let trusted_list = list_trusted_devices(&private_dir);
     let recent_list = recent_device_snapshots(&settings);
 
@@ -1075,10 +1210,14 @@ pub async fn run_headless_service_agent_async(
             security.dual,
             security.refresh.clone(),
         );
-        s.server_url = settings.server_url.clone();
-        s.registration_code = settings.registration_code.clone();
+        s.account = account;
+        s.server_url = std::mem::take(&mut settings.server_url);
+        s.registration_code = std::mem::take(&mut settings.registration_code);
         s.lan_discovery = settings.lan_discovery;
-        s.machine_alias = settings.device_alias.clone();
+        s.network_route_mode =
+            yq_core::settings::normalize_network_route_mode(&settings.network_route_mode)
+                .to_owned();
+        s.machine_alias = std::mem::take(&mut settings.device_alias);
         s.overlay_show = initial_overlay;
         s.security = SecuritySnapshot {
             auth_code: security.code,
@@ -1093,7 +1232,15 @@ pub async fn run_headless_service_agent_async(
         };
         s.recent_devices = recent_list;
     });
-    crate::account_host::sync_account_state_from_disk(&private_dir, &state);
+    // The agent loop can run indefinitely. Never keep the startup
+    // settings vectors or a second owner payload across these awaits.
+    drop(settings);
+    update_agent_network(
+        &state,
+        initial_ctrl.as_ref(),
+        read_service_gnb_status(&root_dir).as_ref(),
+        unix_ms_now(),
+    );
     crate::vdisplay_host::refresh_local_vdd(&state);
 
     let (_never_delegated_tx, never_delegated_rx) = watch::channel(false);
@@ -1121,6 +1268,7 @@ pub async fn run_headless_service_agent_async(
         initial_allow,
         initial_overlay,
     );
+    drop(initial_ctrl);
     let mut ticker = tokio::time::interval(AGENT_STATUS_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ctrl_ticker = tokio::time::interval(crate::service_ipc::OWNER_CONTROL_POLL_INTERVAL);
@@ -1148,32 +1296,35 @@ pub async fn run_headless_service_agent_async(
                 .and_then(|c| c.gnb.as_ref())
                 .is_some_and(|spec| crate::gnb_host::service_sample_matches(spec, sample, now_ms))
         });
-        let gnb_running = svc_gnb.as_ref().is_some_and(|g| g.running);
-        if state.lock().gnb.running != gnb_running {
-            state.update(|s| s.gnb.running = gnb_running);
+        if update_agent_network(&state, owner.as_ref(), svc_gnb.as_ref(), now_ms) {
+            controlled.reload_presence();
         }
+        drop(owner);
 
         let active_desktop = current_active_desktop_name();
-        let snap = state.snapshot();
+        let has_fixed_password = has_fixed_password(&private_dir);
+        let snap = state.lock();
         let status = ServiceStatusFile {
             running: true,
             pid,
             console_session_id,
             active_desktop,
-            device_id: snap.device_id,
+            device_id: snap.device_id.clone(),
             allow_remote: snap.allow_remote,
             being_controlled: snap.being_controlled,
-            has_fixed_password: has_fixed_password(&private_dir),
-            network_status: snap.network_status,
-            network_status_kind: snap.network_status_kind,
-            account_username: snap.account.username,
+            has_fixed_password,
+            network_status: snap.network_status.clone(),
+            network_status_kind: snap.network_status_kind.clone(),
+            account_username: snap.account.username.clone(),
             account_bound: snap.account.this_device_bound,
             gnb: svc_gnb,
             updated_unix_ms: now_ms,
         };
+        drop(snap);
         if let Err(err) = write_service_status(&root_dir, &status) {
             tracing::warn!(error = %err, "写入 service_status.json 失败");
         }
+        drop(status);
 
         let current_code = auth_state.current_code();
         if current_code != last_written_code {
@@ -1244,6 +1395,101 @@ fn current_active_desktop_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegated_gnb_identity_tracks_live_configuration_and_owner_only_keys() {
+        use crate::service_ipc::{
+            OwnerAccountSync, OwnerControlFile, OwnerGnbBindings, OwnerGnbSpec, read_owner_control,
+            record_owner_gnb_lease, record_owner_logout, write_owner_control,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let spec = OwnerGnbSpec {
+            enabled: true,
+            configuration_id: 17,
+            mode: "account".into(),
+            node_id: 1001,
+            virtual_ip: "10.199.0.1".into(),
+            node_route: "1001|10.199.0.1|255.255.0.0,1002|10.199.0.2|255.255.0.0".into(),
+            ..Default::default()
+        };
+        let sample = ServiceGnbStatus {
+            configuration_id: 17,
+            running: true,
+            binary_found: true,
+            wintun_found: true,
+            pid: 5,
+            status_kind: "ok".into(),
+            local_node_id: 1001,
+            virtual_ip: spec.virtual_ip.clone(),
+            updated_unix_ms: 100_000,
+            ..Default::default()
+        };
+        let owner = OwnerControlFile {
+            network_route_mode: Some("auto".into()),
+            account_sync: Some(OwnerAccountSync {
+                username: "test".into(),
+                session_token: "test".into(),
+                expires_unix_ms: 200_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let peer = iroh::SecretKey::from([11; 32]).public();
+        let bindings = OwnerGnbBindings {
+            configuration_id: 17,
+            expires_unix_ms: 200_000,
+            peers: vec![yq_core::gnb::GnbMeshPeer {
+                node_id: 1002,
+                virtual_ip: "10.199.0.2".into(),
+                public_key: peer.to_string(),
+                ..Default::default()
+            }],
+        };
+        write_owner_control(dir.path(), &owner).unwrap();
+        record_owner_gnb_lease(dir.path(), &spec, Some(bindings)).unwrap();
+        let owner = read_owner_control(dir.path()).unwrap();
+        let state = AppState::default();
+        let refresh = |ctrl: &OwnerControlFile, now| {
+            update_agent_network(&state, Some(ctrl), Some(&sample), now)
+        };
+        assert!(refresh(&owner, 105_000));
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.gnb.virtual_ip, "10.199.0.1");
+        assert_eq!(
+            crate::gnb_host::lease_ip(&snapshot.gnb, &peer),
+            Some("10.199.0.2".parse().unwrap())
+        );
+        assert!(
+            !serde_json::to_string(&snapshot)
+                .unwrap()
+                .contains(&peer.to_string())
+        );
+        assert!(!refresh(&owner, 105_000));
+        assert!(refresh(&owner, 105_001));
+        assert!(state.lock().gnb.lease_peers.is_empty());
+        let mut expired = sample.clone();
+        expired.updated_unix_ms = 200_000;
+        update_agent_network(&state, Some(&owner), Some(&expired), 200_000);
+        assert!(!state.lock().gnb.running);
+        let mut wrong = owner.clone();
+        wrong.gnb_bindings.as_mut().unwrap().configuration_id = 999;
+        refresh(&wrong, 100_000);
+        assert!(!state.lock().gnb.running);
+        let mut replaced = owner.clone();
+        replaced.gnb_bindings.as_mut().unwrap().peers[0].virtual_ip = "10.199.0.9".into();
+        refresh(&replaced, 100_000);
+        assert!(!state.lock().gnb.running);
+        let mut standard = owner.clone();
+        standard.network_route_mode = Some("standard".into());
+        refresh(&owner, 100_000);
+        assert!(refresh(&standard, 100_000));
+        assert_eq!(state.lock().network_route_mode, "standard");
+        let logged_out = record_owner_logout(dir.path()).unwrap();
+        assert!(logged_out.gnb_bindings.is_none());
+        refresh(&logged_out, 100_000);
+        assert!(state.lock().gnb.virtual_ip.is_empty());
+        assert!(state.lock().gnb.lease_peers.is_empty());
+    }
 
     #[test]
     fn status_and_owner_code_roundtrip_and_freshness_window() {
@@ -1426,9 +1672,18 @@ mod tests {
             running_scm.clone(),
             true,
             Some(fresh_status.clone()),
-            Some(owner_code),
+            Some(owner_code.clone()),
             51_000,
         );
+        let revision = state.revision();
+        coord.apply_snapshot(
+            running_scm.clone(),
+            true,
+            Some(fresh_status.clone()),
+            Some(owner_code),
+            51_001,
+        );
+        assert_eq!(state.revision(), revision, "unchanged service heartbeat");
 
         assert!(*delegated_rx.borrow());
         assert!(!*allow_rx.borrow(), "GUI controlled bridge must pause");
