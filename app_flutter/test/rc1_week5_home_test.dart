@@ -88,6 +88,42 @@ void main() {
   }
 
   testWidgets(
+    'typed id with an old Mac hint still negotiates a view-only desktop',
+    (tester) async {
+      final bridge = await _home(
+        tester,
+        state: const YqState(
+          account: YqAccountState(loggedIn: true, thisDeviceBound: true),
+          devices: [
+            YqDeviceItem(
+              id: '100000001',
+              name: 'Mac Studio',
+              platform: 'macos',
+              online: true,
+              controlled: false,
+              accountBound: true,
+            ),
+          ],
+        ),
+      );
+      await tester.enterText(target, '100000001');
+      await tester.tap(find.text('仅观看'));
+      await tester.pumpAndSettle();
+      expect(find.text('对方暂不支持桌面'), findsNothing);
+      await tester.tap(_key('connect_partner_button'));
+      await tester.pumpAndSettle();
+      final request = bridge.mockDispatchedCommands.singleWhere(
+        (c) => c['op'] == 'connect',
+      );
+      expect(request['permission'], 'view');
+      expect(request['target'], '100000001');
+      expect(request['headlessFiles'], isFalse);
+      expect(request['headlessTerminal'], isFalse);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
     'prefill keeps view permission, clears credentials and waits for submit',
     (tester) async {
       final bridge = await _home(tester);
