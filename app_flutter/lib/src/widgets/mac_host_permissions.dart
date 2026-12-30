@@ -103,6 +103,7 @@ class _MacHostPermissionsState extends State<MacHostPermissions>
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           Icon(Icons.security_rounded, size: 18, color: p.textSecondary),
+          const Text('Mac 桌面被控'),
           Text(_error ?? status, style: TextStyle(color: p.textPrimary)),
           if (supported && !screen)
             TextButton(

@@ -28,6 +28,7 @@ app="$out/YQdesk.app"
 ditto "app_flutter/build/macos/Build/Products/Release/yqdesk_flutter.app" "$app"
 plist="$app/Contents/Info.plist"
 plutil -insert YQDesktopControl -bool true "$plist"
+install -m 644 LICENSE "$app/Contents/Resources/YQdesk-LICENSE.txt"
 exe="$(plutil -extract CFBundleExecutable raw -o - "$plist")"
 lib="$app/Contents/Frameworks/libyq_ffi.dylib"
 install -m 755 "$CARGO_TARGET_DIR/$target/release/libyq_ffi.dylib" "$lib"
@@ -63,4 +64,18 @@ if grep -q 'com.apple.security.app-sandbox' "$out/entitlements.plist"; then
   exit 1
 fi
 ditto -c -k --sequesterRsrc --keepParent "$app" "$out/YQdesk-macos-$(uname -m).zip"
-shasum -a 256 "$out"/*.zip
+(
+  cd "$out"
+  archive="YQdesk-macos-$(uname -m).zip"
+  # Check the actual archive, including the native library and code signature.
+  unzip -tq "$archive"
+  unzip -Z1 "$archive" > entries.txt
+  grep -Fxq 'YQdesk.app/Contents/Frameworks/libyq_ffi.dylib' entries.txt
+  grep -Fxq 'YQdesk.app/Contents/Resources/YQdesk-LICENSE.txt' entries.txt
+  if grep -Eiq '(^|/)([^/]*gnb[^/]*/(src|libs|conf)/|[^/]*gnb[^/]*\.(c|h|cpp|hpp)$|[^/]*\.(zip|key|pem|p12|pfx|conf)$)' entries.txt; then
+    echo "Private or source material in the Mac payload" >&2
+    exit 1
+  fi
+  shasum -a 256 "$archive" | tee SHA256SUMS.txt
+  shasum -a 256 -c SHA256SUMS.txt
+)

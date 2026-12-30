@@ -42,7 +42,7 @@ const _state = YqState(
 
 void main() {
   testWidgets(
-    'only new Macs advertise desktop and stale actions lose permission',
+    'Mac hints allow negotiation and changed targets invalidate pending actions',
     (tester) async {
       final access = DeviceDirectory(_state).access(_mac);
       expect(access.canDesktop, isTrue);
@@ -50,10 +50,14 @@ void main() {
       expect(access.target, isNotEmpty);
       final old = _state.copyWith(devices: [_mac.copyWith(platform: 'macos')]);
       expect(access.stillValid(old), isFalse);
-      expect(
-        DeviceDirectory(old).access(old.devices.first).canDesktop,
-        isFalse,
-      );
+      final legacy = DeviceDirectory(old).access(old.devices.first);
+      expect(legacy.canDesktop, isTrue);
+      expect(legacy.needsMacHandshake, isTrue);
+      expect(access.needsMacHandshake, isFalse);
+      expect(legacy.stillValid(_state), isFalse);
+      expect(DeviceAccess.desktopRestriction('linux'), isNotNull);
+      expect(DeviceAccess.desktopRestriction('android'), isNotNull);
+      expect(DeviceAccess.desktopRestriction('ios'), isNotNull);
       expect(DeviceAccess.platformLabel(_mac.platform), 'macOS');
       expect(_mac.connectionName, 'macOS 设备');
     },

@@ -125,9 +125,12 @@ void main() {
         expect(_onCard('475960368', '本机'), findsNothing);
         expect(_onCard('475960368', 'GNB 待确认'), findsOneWidget);
         expect(_onCard('475960368', 'QUIC · 低延迟就绪'), findsNothing);
-        expect(find.byKey(const Key('device_desktop_475960368')), findsNothing);
-        expect(_onCard('475960368', '对方暂不支持桌面'), findsOneWidget);
-        expect(_onCard('475960368', '文件传输'), findsOneWidget);
+        expect(
+          find.byKey(const Key('device_desktop_475960368')),
+          findsOneWidget,
+        );
+        expect(_onCard('475960368', '对方暂不支持桌面'), findsNothing);
+        expect(_onCard('475960368', '尝试远程桌面'), findsOneWidget);
         expect(_onCard('475960368', '轻量终端'), findsOneWidget);
       }
       expect(bridge.state.devices.last.name, '本机');

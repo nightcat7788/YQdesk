@@ -88,12 +88,33 @@ void main() {
     expect(find.byKey(const Key('devices_filter_gnb')), findsNothing);
   });
 
+  testWidgets(
+    'stale Mac directory label tries desktop without granting access',
+    (tester) async {
+      final mac = _desktop.copyWith(platform: 'macos');
+      final bridge = await _devices(tester, _state.copyWith(devices: [mac]));
+      expect(find.text('尝试远程桌面'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('device_desktop_111222333')));
+      await tester.pumpAndSettle();
+      final request = bridge.mockDispatchedCommands.singleWhere(
+        (c) => c['op'] == 'connect',
+      );
+      expect(request['target'], mac.id);
+      expect(request['headlessFiles'], isNot(true));
+      expect(request['headlessTerminal'], isNot(true));
+    },
+  );
+
   testWidgets('Mac file shortcut opens only the file workbench', (
     tester,
   ) async {
     final mac = _desktop.copyWith(platform: 'macos');
     final bridge = await _devices(tester, _state.copyWith(devices: [mac]));
-    await tester.tap(find.byKey(const Key('device_files_111222333')));
+    await tester.tap(find.byKey(const Key('device_more_menu_111222333')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const Key('device_menu_headless_files_111222333')),
+    );
     await tester.pumpAndSettle();
     expect(bridge.state.session.headlessFiles, isTrue);
     expect(bridge.state.session.headlessTerminal, isFalse);
@@ -393,19 +414,22 @@ void main() {
   testWidgets(
     'Ctrl+K and device wall disable offline and unsupported desktops',
     (tester) async {
-      final mac = _desktop.copyWith(name: '本机', platform: 'macos');
+      final unsupported = _desktop.copyWith(
+        name: 'Linux PC',
+        platform: 'linux',
+      );
       final bridge = await _devices(
         tester,
-        _state.copyWith(devices: [mac, _lan.copyWith(online: false)]),
+        _state.copyWith(devices: [unsupported, _lan.copyWith(online: false)]),
       );
-      expect(find.text('macOS 设备'), findsOneWidget);
+      expect(find.text('Linux PC'), findsOneWidget);
       expect(find.byKey(const Key('device_desktop_111222333')), findsNothing);
       expect(find.text('对方暂不支持桌面'), findsOneWidget);
       final button = tester.widget<FilledButton>(
         find.byKey(const Key('device_files_111222333')),
       );
       expect(button.onPressed, isNotNull);
-      await tester.tap(find.text('macOS 设备'));
+      await tester.tap(find.text('Linux PC'));
       await tester.pumpAndSettle();
       expect(bridge.mockDispatchedCommands, isEmpty);
       expect(

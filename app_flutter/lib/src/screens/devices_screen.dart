@@ -1941,7 +1941,11 @@ class _DeviceWallCard extends StatelessWidget {
                 size: 16,
               ),
               label: Text(
-                isPureLan ? '验证码连接' : '远程桌面',
+                isPureLan
+                    ? '验证码连接'
+                    : access.needsMacHandshake
+                    ? '尝试远程桌面'
+                    : '远程桌面',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),

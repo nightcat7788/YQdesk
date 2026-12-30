@@ -196,7 +196,10 @@ class DeviceAccess {
   bool get needsPassword =>
       _directory.state.requiresAccountPassword ||
       (device.isLan && !device.accountBound);
+  // Permission to try the authenticated handshake, not a grant of screen access.
   bool get canDesktop => desktopUnavailable == null;
+  bool get needsMacHandshake =>
+      canDesktop && device.platform.trim().toLowerCase() == 'macos';
   String? get desktopUnavailable =>
       unavailable ?? desktopRestriction(device.platform);
 
@@ -212,12 +215,13 @@ class DeviceAccess {
       isMacPlatform(platform) ? 'macOS' : platform;
 
   static String? desktopRestriction(String platform) {
-    // Older peers can omit their platform, in which case the native handshake
-    // remains authoritative. Legacy Macs only serve files and PTY.
+    // Old directories keep the first 'macos' label even after a host upgrade.
+    // The native controller requires FEATURE_MAC_HOST and FEATURE_MAC_SCREEN
+    // from the authenticated peer, including for view-only connections.
     return localDesktopRestriction ??
         switch (platform.trim().toLowerCase()) {
-          'macos-desktop' => null,
-          'macos' || 'linux' || 'ios' || 'android' => '对方暂不支持桌面',
+          'macos' || 'macos-desktop' => null,
+          'linux' || 'ios' || 'android' => '对方暂不支持桌面',
           _ => null,
         };
   }
