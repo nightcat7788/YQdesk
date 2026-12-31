@@ -24,6 +24,7 @@ import '../widgets/port_forward_drawer.dart';
 import '../widgets/session_repair.dart';
 import '../widgets/stream_hud.dart';
 import '../widgets/stream_viewport_controls.dart';
+import '../widgets/viewport_minimap.dart';
 import '../widgets/terminal_panel.dart';
 import '../widgets/touch_trackpad_layer.dart';
 import '../widgets/virtual_keybar.dart';
@@ -100,6 +101,8 @@ class _StreamScreenState extends State<StreamScreen>
   Record? _nativePixelTarget;
   bool get _nativePixels => _nativePixelTarget != null;
   Offset _viewportPan = Offset.zero;
+  Record? _viewportTarget;
+  bool _mapOpen = false;
   YqDropTarget _dropTarget = YqDropTarget.clipboard;
   bool _isFileDrawerOpen = false;
   bool _isTerminalDrawerOpen = false;
@@ -183,14 +186,21 @@ class _StreamScreenState extends State<StreamScreen>
         _lastSessionPhase != YqSessionPhase.connected;
     _lastSessionPhase = session.phase;
     final isHeadless = session.headlessTerminal || session.headlessFiles;
-    if (_nativePixels &&
+    if (_viewportTarget != null &&
         (session.phase != YqSessionPhase.connected ||
             isHeadless ||
-            !_sharpText(session) ||
-            _nativePixelTarget != _pixelTarget(session))) {
+            (_nativePixels && !_sharpText(session)) ||
+            _viewportTarget != _pixelTarget(session))) {
       _nativePixelTarget = null;
+      _viewportTarget = null;
+      _viewportScale = 1;
+      _mapOpen = false;
       _viewportPan = Offset.zero;
     }
+    if (session.relativeMouse ||
+        session.remoteCursorLocked ||
+        !widget.bridge.hasDesktopFrame)
+      _mapOpen = false;
     if (becameConnected && _textureId == null) _resetTextureRetries();
     _syncTexture(session);
     _syncMacCanvas();
@@ -569,7 +579,10 @@ class _StreamScreenState extends State<StreamScreen>
         case AppLifecycleState.paused:
           visibility.cancelPending();
       }
-      setState(() => _foreground = state == AppLifecycleState.resumed);
+      setState(() {
+        _foreground = state == AppLifecycleState.resumed;
+        if (!_foreground) _mapOpen = false;
+      });
       _syncControlSurface();
       _syncImeConnection();
     }
@@ -644,9 +657,11 @@ class _StreamScreenState extends State<StreamScreen>
   void _setViewportScale(double scale, {bool nativePixels = false}) {
     final clamped = scale.clamp(1.0, 3.0).toDouble();
     setState(() {
-      _nativePixelTarget = nativePixels
+      _viewportTarget = nativePixels || clamped > 1.001
           ? _pixelTarget(widget.bridge.state.session)
           : null;
+      _nativePixelTarget = nativePixels ? _viewportTarget : null;
+      _mapOpen = false;
       _viewportScale = clamped;
       if (clamped <= 1.001) {
         _viewportPan = Offset.zero;
@@ -664,6 +679,11 @@ class _StreamScreenState extends State<StreamScreen>
       kYqViewportZoomPresets.length - 1,
     );
     _setViewportScale(kYqViewportZoomPresets[nextIdx]);
+  }
+
+  void _toggleMinimap() {
+    setState(() => _mapOpen = !_mapOpen);
+    if (!_mapOpen) _restoreCanvasFocusIfIdle();
   }
 
   void _cycleMobileViewportZoom() {
@@ -1887,7 +1907,18 @@ class _StreamScreenState extends State<StreamScreen>
     // Keep the start of the video on a physical pixel at fractional DPI.
     final barHeight = showBar ? (48 * dpr).round() / dpr : 0.0;
     final canvas = Size(window.width, window.height - barHeight);
-    final pixels = canvas * dpr;
+    final region = ViewportRegion(
+      canvas,
+      _layoutFor(context, canvas, session).rect,
+    );
+    final showNavigator =
+        _desktopLifecycle &&
+        _foreground &&
+        !_hasInputOverlay &&
+        !session.relativeMouse &&
+        !session.remoteCursorLocked &&
+        widget.bridge.hasDesktopFrame &&
+        region.overflow;
     final toggleSoftKeyboard = _supportsSoftKeyboard && _canForwardIme
         ? _toggleSoftKeyboard
         : null;
@@ -2075,21 +2106,35 @@ class _StreamScreenState extends State<StreamScreen>
           ],
           if ((_nativePixels || _viewportScale > 1.001) &&
               session.phase == YqSessionPhase.connected &&
+              !session.relativeMouse &&
+              !_desktopPreview &&
               !_isFileDrawerOpen &&
               !_isTerminalDrawerOpen &&
-              !_isPortForwardDrawerOpen)
+              !_isPortForwardDrawerOpen) ...[
+            if (_mapOpen && showNavigator)
+              Positioned(
+                right: 14,
+                bottom: 106,
+                child: ViewportMinimap(
+                  region: region,
+                  onPan: (pan) => setState(() => _viewportPan = pan),
+                  onStep: _panViewport,
+                  onClose: _toggleMinimap,
+                ),
+              ),
             YqViewportZoomBar(
               scale: _viewportScale,
               nativePixels: _nativePixels,
-              panHorizontal:
-                  !_nativePixels || session.width > pixels.width.round(),
-              panVertical:
-                  !_nativePixels || session.height > pixels.height.round(),
+              panHorizontal: region.horizontal,
+              panVertical: region.vertical,
+              toggleMinimap: showNavigator ? _toggleMinimap : null,
+              minimapOpen: _mapOpen,
               onZoomOut: () => _stepViewportScale(-1),
               onZoomReset: () => _setViewportScale(1.0),
               onZoomIn: () => _stepViewportScale(1),
               onPanStep: _panViewport,
             ),
+          ],
           ..._sessionNotices(session, topInset: barHeight),
           if (session.phase == YqSessionPhase.connected ||
               session.phase == YqSessionPhase.reconnecting)
@@ -2111,7 +2156,10 @@ class _StreamScreenState extends State<StreamScreen>
                     ? _openDesktopPreview
                     : null,
                 onExpansionChanged: (value) {
-                  setState(() => _hudExpanded = value);
+                  setState(() {
+                    _hudExpanded = value;
+                    if (value) _mapOpen = false;
+                  });
                   if (_desktopLifecycle) {
                     if (value) {
                       _releaseAllRemoteInput();

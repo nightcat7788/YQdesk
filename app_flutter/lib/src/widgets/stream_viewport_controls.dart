@@ -70,7 +70,15 @@ Rect computeZoomedVideoRect(Rect baseRect, double scale, Offset pan) {
     applyBoxFit(BoxFit.contain, source, canvas).destination,
     Offset.zero & canvas,
   );
-  final zoomed = computeZoomedVideoRect(fit, scale, pan);
+  // Don't pan a letterboxed axis, or expose empty space at a zoomed edge.
+  final zoomed = computeZoomedVideoRect(
+    fit,
+    scale,
+    Offset(
+      _clampAxis(pan.dx, fit.width * scale, canvas.width),
+      _clampAxis(pan.dy, fit.height * scale, canvas.height),
+    ),
+  );
   final dpr = devicePixelRatio;
   final exact =
       (zoomed.width * dpr - source.width).abs() < 1e-6 &&
@@ -104,6 +112,12 @@ Rect computeZoomedVideoRect(Rect baseRect, double scale, Offset pan) {
   );
 }
 
+double _clampAxis(double pan, double extent, double canvas) {
+  if (extent <= canvas) return 0;
+  final limit = (extent - canvas) / 2;
+  return pan.clamp(-limit, limit);
+}
+
 /// Floating zoom controls and steps for inspecting a larger desktop.
 class YqViewportZoomBar extends StatelessWidget {
   const YqViewportZoomBar({
@@ -116,6 +130,8 @@ class YqViewportZoomBar extends StatelessWidget {
     this.nativePixels = false,
     this.panHorizontal = true,
     this.panVertical = true,
+    this.toggleMinimap,
+    this.minimapOpen = false,
   });
 
   final double scale;
@@ -126,6 +142,8 @@ class YqViewportZoomBar extends StatelessWidget {
   final bool nativePixels;
   final bool panHorizontal;
   final bool panVertical;
+  final VoidCallback? toggleMinimap;
+  final bool minimapOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -209,6 +227,15 @@ class YqViewportZoomBar extends StatelessWidget {
                             height: 14,
                             margin: const EdgeInsets.symmetric(horizontal: 4),
                             color: YqPalette.dark.border,
+                          ),
+                        if (toggleMinimap != null)
+                          _ZoomIconButton(
+                            key: const Key('stream_minimap_toggle'),
+                            icon: minimapOpen
+                                ? Icons.expand_more_rounded
+                                : Icons.map_outlined,
+                            tooltip: minimapOpen ? '收起小地图' : '桌面小地图',
+                            onTap: toggleMinimap!,
                           ),
                         if (panHorizontal)
                           _ZoomIconButton(

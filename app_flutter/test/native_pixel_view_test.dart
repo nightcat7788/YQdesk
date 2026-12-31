@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
@@ -61,6 +62,99 @@ Future<void> _selectNative(WidgetTester tester, {bool narrow = false}) async {
 void main() {
   setUp(mockDesktopTexture);
   final windows = TargetPlatformVariant.only(TargetPlatform.windows);
+  final mapToggle = find.byKey(const Key('stream_minimap_toggle'));
+  final map = find.byKey(const Key('stream_minimap'));
+  Rect video(WidgetTester tester) => tester
+      .widget<YqTouchTrackpadLayer>(find.byType(YqTouchTrackpadLayer))
+      .videoRect;
+
+  testWidgets(
+    'native navigation uses local drag, keys and cancellation without sending input',
+    (tester) async {
+      _size(tester, const Size(1440, 900), 1);
+      final bridge = _bridge();
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      expect(mapToggle, findsNothing);
+      await _selectNative(tester);
+      await tester.tap(mapToggle);
+      await tester.pumpAndSettle();
+      final outline = tester.getRect(map);
+      final original = video(tester);
+      final canvas = tester.getSize(find.byType(YqTouchTrackpadLayer));
+      expect(outline.width / outline.height, closeTo(16 / 9, 1e-6));
+      bridge.clearMockInputLogs();
+      final grab = outline.center + const Offset(11, -8);
+      final drag = await tester.startGesture(
+        grab,
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      await tester.pump();
+      expect(video(tester), original);
+      await drag.moveBy(Offset(outline.width / 10, outline.height / 10));
+      await tester.pump();
+      expect(video(tester).left, closeTo(original.left - 384, 1));
+      expect(video(tester).top, closeTo(original.top - 216, 1));
+      await drag.moveTo(const Offset(30, 80));
+      await tester.pump();
+      expect(video(tester).topLeft, Offset.zero);
+      await drag.cancel();
+      await tester.pump();
+      await tester.tapAt(outline.bottomRight - const Offset(1, 1));
+      await tester.pump();
+      expect(video(tester).bottomRight, canvas.bottomRight(Offset.zero));
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(video(tester).right, greaterThan(canvas.width));
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(map, findsNothing);
+      expect(bridge.mockMouseMoves, isEmpty);
+      expect(bridge.mockMouseButtons, isEmpty);
+      expect(bridge.mockMouseRels, isEmpty);
+      expect(bridge.mockWheels, isEmpty);
+      expect(bridge.mockKeys, isEmpty);
+      expect(bridge.mockDispatchedCommands, isEmpty);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'letterboxed native navigation locks the fitted axis and disappears when it fits',
+    (tester) async {
+      _size(tester, const Size(1920, 1200), 1.5);
+      final bridge = _bridge(width: 5120, height: 720);
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      await _selectNative(tester);
+      await tester.tap(mapToggle);
+      await tester.pumpAndSettle();
+      final original = video(tester);
+      final outline = tester.getRect(map);
+      await tester.tapAt(outline.topLeft + const Offset(2, 2));
+      await tester.pump();
+      expect(video(tester).left, 0);
+      expect(video(tester).top, original.top);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(video(tester).top, original.top);
+      tester.view.physicalSize = const Size(5400, 1200);
+      await tester.pumpAndSettle();
+      expect(map, findsNothing);
+      expect(mapToggle, findsNothing);
+      tester.view.physicalSize = const Size(1920, 1200);
+      await tester.pumpAndSettle();
+      expect(mapToggle, findsOneWidget);
+      bridge.setMockState(
+        bridge.state.copyWith(
+          session: bridge.state.session.copyWith(relativeMouse: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(mapToggle, findsNothing);
+    },
+    variant: windows,
+  );
   test(
     '1:1 snaps to real pixels, respects fractional DPI and clamps each axis',
     () {
