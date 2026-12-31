@@ -1063,6 +1063,27 @@ async fn account_device_enrolment_without_reg_code_binding_meta_and_isolation() 
         assert_eq!(unbound_list[0].short_id, id_u1);
         assert!(!unbound_list[0].account_bound);
 
+        // Direct lookups follow the same tenant boundary and use 404 for
+        // cross-tenant IDs so they do not become an existence oracle.
+        let same_account = headless_dir
+            .lookup(&dev_a2, &id_a1)
+            .await
+            .expect("same-account lookup");
+        assert_eq!(same_account.public_key, dev_a1.public().to_string());
+        assert!(matches!(
+            headless_dir.lookup(&dev_a1, &id_b1).await,
+            Err(DirectoryError::Status(404))
+        ));
+        assert!(matches!(
+            headless_dir.lookup(&dev_u1, &id_a1).await,
+            Err(DirectoryError::Status(404))
+        ));
+        let unbound_self = headless_dir
+            .lookup(&dev_u1, &id_u1)
+            .await
+            .expect("unbound self lookup");
+        assert_eq!(unbound_self.public_key, dev_u1.public().to_string());
+
         // 5. Invalid X-YQ-Account header on GET /api/v1/devices -> 401.
         let bad_token_dir = HttpDirectory::new(&base, "")
             .expect("bad token client")

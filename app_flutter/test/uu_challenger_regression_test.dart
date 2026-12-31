@@ -5,7 +5,10 @@ import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 
+import 'support/desktop_texture.dart';
+
 void main() {
+  setUp(mockDesktopTexture);
   testWidgets(
     'REGRESSION BUG-1a: Unmounting MacroRecorderDialog on session error/disconnect must not call setState during locked tree',
     (WidgetTester tester) async {
@@ -81,11 +84,13 @@ void main() {
           .setMockMethodCallHandler(channel, (call) async {
             if (call.method == 'setCursorLocked') {
               final args = call.arguments;
-              final locked = args is Map ? args['locked'] == true : args == true;
+              final locked = args is Map
+                  ? args['locked'] == true
+                  : args == true;
               cursorLockCalls.add(locked);
               return locked;
             }
-            if (call.method == 'ensureTexture') return null;
+            if (call.method == 'ensureTexture') return 77;
             return true;
           });
       addTearDown(() {
@@ -190,7 +195,11 @@ void main() {
 
       expect(bridge.mockKeys.length, 2);
       expect(bridge.mockKeys[0], (scancode: 0x13, extended: false, down: true));
-      expect(bridge.mockKeys[1], (scancode: 0x13, extended: false, down: false));
+      expect(bridge.mockKeys[1], (
+        scancode: 0x13,
+        extended: false,
+        down: false,
+      ));
     },
   );
 }

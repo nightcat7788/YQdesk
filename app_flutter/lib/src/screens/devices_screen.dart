@@ -7,6 +7,7 @@ import '../bridge/yq_ffi_bridge.dart';
 import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import '../widgets/device_overview.dart';
 import '../widgets/dialogs.dart';
 import '../widgets/motion_primitives.dart';
 import '../widgets/status_banner.dart';
@@ -16,10 +17,16 @@ class DevicesScreen extends StatefulWidget {
     super.key,
     required this.bridge,
     required this.onOpenNetworkSettings,
+    this.directory,
+    this.selected,
+    this.onSelectDevice,
   });
 
   final YqFfiBridge bridge;
   final VoidCallback onOpenNetworkSettings;
+  final DeviceListIndex? directory;
+  final YqDeviceItem? selected;
+  final ValueChanged<YqDeviceItem?>? onSelectDevice;
 
   @override
   State<DevicesScreen> createState() => _DevicesScreenState();
@@ -27,15 +34,11 @@ class DevicesScreen extends StatefulWidget {
 
 enum _DeviceFilter { all, online, offline, wol, lan, gnb }
 
-String _deviceCardName(YqDeviceItem device, {required bool isSelf}) {
-  final name = isSelf ? device.name : device.connectionName;
-  return name.isEmpty ? device.id : name;
-}
-
 class _DevicesScreenState extends State<DevicesScreen> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
   bool _isGridView = true;
+  DeviceListIndex? _listIndex;
   _DeviceFilter _filter = _DeviceFilter.all;
   String? _selectedTag;
   // Rows can change position as discovery or search updates. Never associate
@@ -60,7 +63,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
   }
 
   bool _handleSearchShortcut(KeyEvent event) {
-    if (event is! KeyDownEvent || _searchFocus.context == null) return false;
+    if (event is! KeyDownEvent) return false;
     final state = widget.bridge.state;
     if (ModalRoute.of(context)?.isCurrent == false ||
         state.session.isActive ||
@@ -73,12 +76,15 @@ class _DevicesScreenState extends State<DevicesScreen> {
         (keyboard.isControlPressed || keyboard.isMetaPressed) &&
         !keyboard.isAltPressed &&
         !keyboard.isShiftPressed) {
-      _searchFocus.requestFocus();
-      Scrollable.ensureVisible(_searchFocus.context!, alignment: 0.15);
-      _searchController.selection = TextSelection(
-        baseOffset: 0,
-        extentOffset: _searchController.text.length,
-      );
+      if (widget.selected != null) {
+        widget.onSelectDevice?.call(null);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _focusSearch();
+        });
+      } else {
+        if (_searchFocus.context == null) return false;
+        _focusSearch();
+      }
       return true;
     }
     if (event.logicalKey == LogicalKeyboardKey.escape &&
@@ -92,6 +98,17 @@ class _DevicesScreenState extends State<DevicesScreen> {
       return true;
     }
     return false;
+  }
+
+  void _focusSearch() {
+    final field = _searchFocus.context;
+    if (field == null) return;
+    _searchFocus.requestFocus();
+    Scrollable.ensureVisible(field, alignment: 0.15);
+    _searchController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _searchController.text.length,
+    );
   }
 
   void _clearSearch({bool resetFilters = false}) {
@@ -182,6 +199,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
     bool headlessTerminal = false,
     bool headlessFiles = false,
     bool alwaysPrompt = false,
+    bool preview = false,
   }) async {
     final res = await requestDeviceConnection(
       context,
@@ -189,6 +207,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
       access,
       permission: permission,
       alwaysPrompt: alwaysPrompt,
+      preview: preview,
       headlessTerminal: headlessTerminal,
       headlessFiles: headlessFiles,
     );
@@ -201,7 +220,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
       builder: (ctx) {
         final p = YqTheme.paletteOf(ctx);
         final label = device.name.isNotEmpty
-            ? _deviceCardName(device, isSelf: false)
+            ? device.cardName(isSelf: false)
             : formatGroupedDeviceId(device.id);
         return AlertDialog(
           key: const Key('device_unbind_confirm_dialog'),
@@ -317,26 +336,37 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Widget build(BuildContext context) {
     final state = widget.bridge.state;
     final p = YqTheme.paletteOf(context);
-    final directory = DeviceDirectory(state);
-    final isSelfDevice = directory.isSelf;
-    final resolve = directory.access;
-
-    final visibleDevices = state.devices
-        .where((d) {
-          if (d.id.replaceAll(_idSpaces, '') == 'local') return false;
-          return state.account.loggedIn || !isSelfDevice(d);
-        })
-        .toList(growable: false);
-
-    final onlineCount = visibleDevices.where((d) => d.online).length;
+    final previous = _listIndex;
+    final index =
+        widget.directory ??
+        (previous != null && previous.matches(state)
+            ? previous
+            : (_listIndex = DeviceListIndex(state)));
+    final resolve = index.directory.access;
+    final selected = widget.selected;
+    if (selected != null && widget.onSelectDevice != null) {
+      final access = resolve(selected);
+      return DeviceOverview(
+        key: const Key('device_overview'),
+        access: access,
+        onBack: () => widget.onSelectDevice!(null),
+        onEnter: () => _openDevice(access, 'control'),
+        onPreview: () => _openDevice(access, 'view', preview: true),
+        onFiles: () => _openDevice(access, 'control', headlessFiles: true),
+        onTerminal: () =>
+            _openDevice(access, 'control', headlessTerminal: true),
+        onCopyId: () => _copyDeviceId(selected.id),
+        onWake: () => _wakeDevice(selected),
+        onEditTags: () => _openTagsDialog(selected),
+        onRename: () => _openRenameDialog(selected),
+      );
+    }
+    final visibleDevices = index.rows;
+    final onlineCount = index.online;
     final offlineCount = visibleDevices.length - onlineCount;
-    final wolCount = visibleDevices.where((d) => d.mac.isNotEmpty).length;
-    final lanCount = visibleDevices.where((d) => resolve(d).lan).length;
-    final availableTags = <String>{
-      for (final d in visibleDevices)
-        for (final t in d.tags)
-          if (t.trim().isNotEmpty) t.trim(),
-    }.toList()..sort();
+    final wolCount = index.wol;
+    final lanCount = index.lan;
+    final availableTags = index.availableTags;
     if (_selectedTag != null && !availableTags.contains(_selectedTag)) {
       _selectedTag = null;
     }
@@ -348,9 +378,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
     final showGnbFilter =
         _filter == _DeviceFilter.gnb ||
         (state.gnb.running && state.networkRouteMode != 'standard');
-    final gnbCount = showGnbFilter
-        ? visibleDevices.where(gnbAvailable).length
-        : 0;
+    final gnbCount = index.gnb;
 
     // Treat a pasted 3-3-3 ID as one term. Its fragments must stay in order
     // even if other fields happen to contain the same groups of digits.
@@ -379,38 +407,9 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   return false;
                 }
                 if (query.isEmpty) return true;
-                final self = isSelfDevice(d);
-                final fields = [
-                  d.id.replaceAll(_idSpaces, ''),
-                  _deviceCardName(d, isSelf: self),
-                  d.alias,
-                  d.hostname,
-                  DeviceAccess.platformLabel(d.platform),
-                  self ? state.localLanIp : d.lanAddr,
-                  resolve(d).gnbIp,
-                  ...d.tags,
-                ].join(' ').toLowerCase();
-                return terms.every(fields.contains);
+                return terms.every(index.searchText(d).contains);
               })
               .toList(growable: false);
-
-    filtered.sort((a, b) {
-      if (a.online != b.online) return a.online ? -1 : 1;
-      final aSelf = isSelfDevice(a);
-      final bSelf = isSelfDevice(b);
-      if (aSelf != bSelf) return aSelf ? -1 : 1;
-      if (a.controlled != b.controlled) return a.controlled ? -1 : 1;
-      if (a.online && resolve(a).lan != resolve(b).lan) {
-        return resolve(a).lan ? -1 : 1;
-      }
-      if (a.online && gnbAvailable(a) != gnbAvailable(b)) {
-        return gnbAvailable(a) ? -1 : 1;
-      }
-      final byName = _deviceCardName(a, isSelf: aSelf).toLowerCase().compareTo(
-        _deviceCardName(b, isSelf: bSelf).toLowerCase(),
-      );
-      return byName != 0 ? byName : a.id.compareTo(b.id);
-    });
 
     final isCompact = MediaQuery.sizeOf(context).width < 600;
     final pagePadding = isCompact ? 12.0 : 20.0;
@@ -473,7 +472,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 YqStatusBanner(
                   kind: YqNetworkStatusKind.info,
                   title: '后台系统服务尚未同步账号免密授权',
-                  message: '当前由无人值守系统服务托管被控连接，点击一键同步即可完成账号免密直连授权与服务升级。',
+                  message: '当前由无人值守系统服务托管被控连接，点击一键同步完成账号免密直连授权；服务程序升级请使用新版安装器。',
                   trailing: FilledButton.tonal(
                     key: const Key('devices_service_sync_account_btn'),
                     onPressed: state.service.busy
@@ -666,12 +665,15 @@ class _DevicesScreenState extends State<DevicesScreen> {
 
     Widget cardAt(int index, double width) {
       final device = filtered[index];
-      final self = isSelfDevice(device);
+      final self = resolve(device).isSelf;
       final status = resolve(device);
       final row = (state.account.username, device.id, device.effectiveTarget);
       return _DeviceWallCard(
         key: ValueKey(device.id),
         access: status,
+        onOverview: self || widget.onSelectDevice == null
+            ? null
+            : () => widget.onSelectDevice!(device),
         onCopyGnbIp: status.gnbIp.isEmpty
             ? null
             : () => _copyGnbIp(status.gnbIp),
@@ -1372,6 +1374,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
 }
 
 enum _DeviceCardMenuAction {
+  overview,
   headlessFiles,
   viewOnly,
   passwordConnect,
@@ -1386,6 +1389,7 @@ class _DeviceWallCard extends StatelessWidget {
   const _DeviceWallCard({
     super.key,
     required this.access,
+    required this.onOverview,
     this.onCopyGnbIp,
     required this.localLanIp,
     this.localDeviceHealth = '',
@@ -1404,6 +1408,7 @@ class _DeviceWallCard extends StatelessWidget {
   });
 
   final DeviceAccess access;
+  final VoidCallback? onOverview;
   final VoidCallback? onCopyGnbIp;
   final String localLanIp;
   final String localDeviceHealth;
@@ -1513,6 +1518,8 @@ class _DeviceWallCard extends StatelessWidget {
       ),
       onSelected: (action) {
         switch (action) {
+          case _DeviceCardMenuAction.overview:
+            onOverview?.call();
           case _DeviceCardMenuAction.headlessFiles:
             onConnect('control', headlessFiles: true);
           case _DeviceCardMenuAction.viewOnly:
@@ -1532,6 +1539,16 @@ class _DeviceWallCard extends StatelessWidget {
         }
       },
       itemBuilder: (context) => [
+        if (onOverview != null)
+          PopupMenuItem<_DeviceCardMenuAction>(
+            key: Key('device_menu_overview_${device.id}'),
+            value: _DeviceCardMenuAction.overview,
+            child: _buildMenuRow(
+              Icons.desktop_windows_outlined,
+              '设备概览',
+              p.textPrimary,
+            ),
+          ),
         if (access.canConnect)
           PopupMenuItem<_DeviceCardMenuAction>(
             key: Key('device_menu_headless_files_${device.id}'),
@@ -1652,9 +1669,9 @@ class _DeviceWallCard extends StatelessWidget {
       if (lanIp.isNotEmpty || access.lan)
         addressLine(
           key: isSelf ? null : Key('device_lan_badge_${device.id}'),
-          label: access.canConnect ? '局域网可用' : '局域网',
+          label: access.canConnect ? '局域网已发现' : '局域网',
           address: lanIp,
-          color: access.canConnect ? p.okFg : p.textSecondary,
+          color: access.canConnect ? p.navActiveFg : p.textSecondary,
         ),
       if (resolvedGnbIp.isNotEmpty)
         Tooltip(
@@ -1663,8 +1680,9 @@ class _DeviceWallCard extends StatelessWidget {
               : unverifiedGnb
               ? Key('device_gnb_punching_badge_${device.id}')
               : null,
-          message:
-              '复制 GNB 虚拟地址 $resolvedGnbIp${!isSelf && gnbDirect && gnbLatencyMs > 0 ? ' · 节点探测 $gnbLatencyMs ms' : ''}',
+          message: access.awaitingGnbVerification
+              ? '地址已分配，待验证。点击复制 GNB 虚拟地址 $resolvedGnbIp'
+              : '复制 GNB 虚拟地址 $resolvedGnbIp${!isSelf && gnbDirect && gnbLatencyMs > 0 ? ' · 节点探测 $gnbLatencyMs ms' : ''}',
           child: InkWell(
             key: Key('device_gnb_ip_chip_${device.id}'),
             borderRadius: BorderRadius.circular(6),
@@ -1734,7 +1752,11 @@ class _DeviceWallCard extends StatelessWidget {
     final identity = GestureDetector(
       key: Key('device_card_identity_${device.id}'),
       behavior: HitTestBehavior.opaque,
-      onTap: canOpen && compact ? openDesktop : null,
+      onTap: !canOpen
+          ? null
+          : compact
+          ? openDesktop
+          : onOverview,
       onDoubleTap: canOpen && !compact ? openDesktop : null,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1751,7 +1773,7 @@ class _DeviceWallCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(11),
                 ),
                 child: Icon(
-                  _iconForPlatform(device.platform),
+                  devicePlatformIcon(device.platform),
                   color: device.online ? p.navActiveFg : p.textMuted,
                   size: 21,
                 ),
@@ -1782,7 +1804,7 @@ class _DeviceWallCard extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      _deviceCardName(device, isSelf: isSelf),
+                      access.displayName,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -1941,7 +1963,13 @@ class _DeviceWallCard extends StatelessWidget {
                 size: 16,
               ),
               label: Text(
-                isPureLan ? '验证码连接' : '远程桌面',
+                isPureLan
+                    ? '验证码连接'
+                    : DeviceAccess.macViewOnly
+                    ? '观看桌面'
+                    : access.needsMacHandshake
+                    ? '尝试远程桌面'
+                    : '远程桌面',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -2076,15 +2104,6 @@ class _DeviceWallCard extends StatelessWidget {
         ],
       ),
     );
-  }
-
-  IconData _iconForPlatform(String platform) {
-    final lower = platform.toLowerCase();
-    if (lower.contains('mac')) return Icons.laptop_mac_rounded;
-    if (lower.contains('linux')) return Icons.terminal_rounded;
-    if (lower.contains('android')) return Icons.phone_android_rounded;
-    if (lower.contains('ios')) return Icons.phone_iphone_rounded;
-    return Icons.desktop_windows_rounded;
   }
 }
 

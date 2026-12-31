@@ -107,7 +107,7 @@ void main() {
         lanAddr: '192.168.31.92:65057',
       ),
     ], compact: true);
-    expect(find.text('局域网可用'), findsOneWidget);
+    expect(find.text('局域网已发现'), findsOneWidget);
     expect(find.text('局域网直连'), findsNothing);
     await tester.tap(find.text('会议室'));
     await tester.pumpAndSettle();

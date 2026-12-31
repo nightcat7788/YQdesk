@@ -8,10 +8,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
 import '../input/scancode_map.dart';
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/connect_transition_overlay.dart';
+import '../widgets/device_overview.dart';
 import '../widgets/dialogs.dart';
+import '../widgets/display_readout.dart';
 import '../widgets/file_transfer_drawer.dart';
 import '../widgets/gamepad_overlay.dart';
 import '../widgets/keymap_overlay.dart';
@@ -25,7 +28,7 @@ import '../widgets/terminal_panel.dart';
 import '../widgets/touch_trackpad_layer.dart';
 import '../widgets/virtual_keybar.dart';
 
-/// Full-bleed remote desktop streaming canvas with zero-copy DXGI `Texture`,
+/// Full-bleed remote desktop streaming canvas with a native video `Texture`,
 /// normalized mouse/wheel/keyboard scancode forwarding, focus-loss input
 /// release, floating dark capsule HUD, and 4-state session UI.
 class StreamScreen extends StatefulWidget {
@@ -72,12 +75,30 @@ class _StreamScreenState extends State<StreamScreen>
   StreamSubscription<List<String>>? _dropSub;
   AppLifecycleListener? _appLifecycleListener;
   Timer? _toastTimer;
+  Timer? _displayTimeout;
+  DisplayRequest? _displayRequest;
+  Record? _displayOwner;
   int? _textureId;
+  YqVideoTextureChannel? _textureOwner;
+  int _textureGeneration = 0;
+  Timer? _textureRetry;
+  int _textureFailures = 0;
+  bool _hadControl = false;
+  bool _foreground =
+      WidgetsBinding.instance.lifecycleState == null ||
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  Record? _macCanvas;
+  bool get _mac => defaultTargetPlatform == TargetPlatform.macOS;
+  bool get _desktopLifecycle =>
+      _mac || defaultTargetPlatform == TargetPlatform.windows;
+  late bool _desktopPreview;
   Record? _stageInputs;
   Widget? _videoStage;
   bool _isFullscreen = false;
   bool _isBorderless = false;
   double _viewportScale = 1.0;
+  Record? _nativePixelTarget;
+  bool get _nativePixels => _nativePixelTarget != null;
   Offset _viewportPan = Offset.zero;
   YqDropTarget _dropTarget = YqDropTarget.clipboard;
   bool _isFileDrawerOpen = false;
@@ -109,15 +130,18 @@ class _StreamScreenState extends State<StreamScreen>
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
     _canvasFocusNode.addListener(_handleCanvasFocusChanged);
     final initialSession = widget.bridge.state.session;
+    _desktopPreview = widget.bridge.startInDesktopPreview;
     _lastSessionPhase = initialSession.phase;
-    _lastSeenNotice = initialSession.readOnly ? '' : initialSession.notice;
+    _lastSeenNotice = initialSession.desktopReadOnly
+        ? ''
+        : initialSession.notice;
     _lastRemoteCursorLocked =
         initialSession.phase == YqSessionPhase.connected &&
         initialSession.remoteCursorLocked;
     _wasHeadlessWorkbench =
         initialSession.headlessTerminal || initialSession.headlessFiles;
     _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
-    unawaited(_ensureTexture());
+    _syncTexture(initialSession);
     if (initialSession.phase == YqSessionPhase.connected) {
       _restoreCanvasFocusIfIdle();
     } else {
@@ -129,8 +153,12 @@ class _StreamScreenState extends State<StreamScreen>
   void didUpdateWidget(covariant StreamScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.bridge != widget.bridge) {
+      _desktopPreview = widget.bridge.startInDesktopPreview;
       _detachImeConnection();
       oldWidget.bridge.removeListener(_handleBridgeChanged);
+      oldWidget.bridge.desktopVisibility.cancelPending();
+      oldWidget.bridge.setControlSurfaceMounted(false);
+      _releaseTexture();
       widget.bridge.addListener(_handleBridgeChanged);
     }
     _syncOverlayVisibilityWithSession();
@@ -149,11 +177,30 @@ class _StreamScreenState extends State<StreamScreen>
 
   void _syncOverlayVisibilityWithSession() {
     final session = widget.bridge.state.session;
+    _syncDisplayRequest(session);
     final becameConnected =
         session.phase == YqSessionPhase.connected &&
         _lastSessionPhase != YqSessionPhase.connected;
     _lastSessionPhase = session.phase;
     final isHeadless = session.headlessTerminal || session.headlessFiles;
+    if (_nativePixels &&
+        (session.phase != YqSessionPhase.connected ||
+            isHeadless ||
+            !_sharpText(session) ||
+            _nativePixelTarget != _pixelTarget(session))) {
+      _nativePixelTarget = null;
+      _viewportPan = Offset.zero;
+    }
+    if (becameConnected && _textureId == null) _resetTextureRetries();
+    _syncTexture(session);
+    _syncMacCanvas();
+    final lostControl = _hadControl && !widget.bridge.canControlDesktop;
+    _hadControl = widget.bridge.canControlDesktop;
+    if (lostControl) {
+      _releaseAllRemoteInput();
+      _imeComposingText = '';
+      _imeSwallowedHidUsages.clear();
+    }
     if (isHeadless ||
         session.relativeMouse ||
         (session.phase != YqSessionPhase.connected &&
@@ -162,15 +209,16 @@ class _StreamScreenState extends State<StreamScreen>
     }
     if ((_wasHeadlessWorkbench && !isHeadless) ||
         (becameConnected && !isHeadless)) {
-      if (!_hasAnyTextOverlayOpen) {
+      if (!_hasInputOverlay) {
         _hudTextFocused = false;
         _restoreCanvasFocusIfIdle();
       }
     }
     _wasHeadlessWorkbench = isHeadless;
     final isTransientReconnect =
-        session.phase == YqSessionPhase.reconnecting && !session.readOnly;
-    if (session.phase != YqSessionPhase.connected || session.readOnly) {
+        session.phase == YqSessionPhase.reconnecting &&
+        !session.desktopReadOnly;
+    if (session.phase != YqSessionPhase.connected || session.desktopReadOnly) {
       _activeDownKeys.clear();
       _imeSwallowedHidUsages.clear();
       _imeComposingText = '';
@@ -196,7 +244,6 @@ class _StreamScreenState extends State<StreamScreen>
         _hudTextFocused = false;
       }
       _restoreCanvasFocusIfIdle();
-      unawaited(_ensureTexture());
     }
   }
 
@@ -204,6 +251,12 @@ class _StreamScreenState extends State<StreamScreen>
     if (_softKeyboardOpen) _detachImeConnection();
     _keybarController.releaseAllModifiers();
     _activeDownKeys.clear();
+    // KeyUp and WM_CHAR may be delivered to a different window after
+    // focus loss. Never consume a fresh key using the previous focus.
+    _imeSwallowedHidUsages.clear();
+    _recentHardwareChars.clear();
+    _lastHardwareBackspaceAt = null;
+    _lastHardwareEnterAt = null;
     widget.bridge.releaseAllInput();
   }
 
@@ -279,10 +332,151 @@ class _StreamScreenState extends State<StreamScreen>
     return AppExitResponse.exit;
   }
 
-  Future<void> _ensureTexture() async {
-    final id = await widget.bridge.videoTexture.ensureTexture();
-    if (!mounted) return;
+  void _syncControlSurface() {
+    if (_mac) {
+      _syncMacCanvas();
+    } else {
+      widget.bridge.setControlSurfaceMounted(
+        !_desktopPreview &&
+            _textureId != null &&
+            (!_desktopLifecycle || _foreground),
+      );
+    }
+  }
+
+  // The raster thread acknowledges a pixel buffer before the user can
+  // interact with it. Wait for the matching Flutter layout as well, so a
+  // resolution change cannot send a click using the previous video rectangle.
+  Record? get _currentMacCanvas {
+    final bridge = widget.bridge;
+    final session = bridge.state.session;
+    if (!_foreground ||
+        !_canvasFocusNode.hasFocus ||
+        _hasInputOverlay ||
+        _hudTextFocused ||
+        _textureId == null ||
+        !bridge.hasDesktopFrame ||
+        session.desktopReadOnly ||
+        session.pinAlert != null ||
+        bridge.state.prompt != null) {
+      return null;
+    }
+    return (
+      _textureGeneration,
+      session.peerLabel,
+      session.displays.where((d) => d.active).firstOrNull?.idLabel,
+      session.width,
+      session.height,
+    );
+  }
+
+  void _syncMacCanvas() {
+    if (!_mac) return;
+    final canvas = _currentMacCanvas;
+    if (_macCanvas == canvas) return;
+    _macCanvas = canvas;
+    widget.bridge.setControlSurfaceMounted(false);
+    if (canvas == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _macCanvas != canvas || _currentMacCanvas != canvas) {
+        return;
+      }
+      widget.bridge.setControlSurfaceMounted(true);
+      setState(() => _hadControl = widget.bridge.canControlDesktop);
+      _syncImeConnection();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  // A terminal, file browser or error screen needs no GPU callback. Keep
+  // the existing surface during transient reconnects to avoid a black flash.
+  void _syncTexture(YqSessionState session) {
+    final channel = widget.bridge.videoTexture;
+    final desktop =
+        !session.headlessFiles &&
+        !session.headlessTerminal &&
+        (session.phase == YqSessionPhase.connected ||
+            session.phase == YqSessionPhase.reconnecting);
+    if (_textureOwner != null &&
+        (!desktop || !identical(_textureOwner, channel))) {
+      _releaseTexture();
+    }
+    if (!desktop) {
+      _resetTextureRetries();
+      return;
+    }
+    if (_textureOwner != null ||
+        _textureRetry != null ||
+        _textureFailures >= 3 ||
+        session.phase != YqSessionPhase.connected) {
+      return;
+    }
+    _textureOwner = channel;
+    unawaited(_registerTexture(channel, ++_textureGeneration));
+  }
+
+  Future<void> _registerTexture(
+    YqVideoTextureChannel channel,
+    int generation,
+  ) async {
+    final id = await channel.ensureTexture();
+    // A delayed completion must not revive or unregister the next session.
+    if (!mounted || generation != _textureGeneration) return;
+    if (id == null) {
+      _textureOwner = null;
+      _textureFailures++;
+      if (_textureFailures < 3) {
+        _textureRetry = Timer(
+          Duration(milliseconds: 400 * _textureFailures),
+          () {
+            _textureRetry = null;
+            if (mounted) _syncTexture(widget.bridge.state.session);
+          },
+        );
+      }
+      setState(() {});
+      return;
+    }
+    _resetTextureRetries();
     setState(() => _textureId = id);
+    _syncControlSurface();
+    _hadControl = widget.bridge.canControlDesktop;
+    _syncImeConnection();
+  }
+
+  void _resetTextureRetries() {
+    _textureRetry?.cancel();
+    _textureRetry = null;
+    _textureFailures = 0;
+  }
+
+  void _retryVideo() {
+    final session = widget.bridge.state.session;
+    if (session.phase != YqSessionPhase.connected) return;
+    if (_textureId == null) {
+      _resetTextureRetries();
+      _syncTexture(session);
+      setState(() {});
+    }
+    if (!widget.bridge.hasDesktopFrame &&
+        (_mac || defaultTargetPlatform == TargetPlatform.windows)) {
+      final result = widget.bridge.setVideoPaused(false);
+      if (!result.ok) _showToast(result.message, isWarning: true);
+    }
+  }
+
+  void _releaseTexture() {
+    _resetTextureRetries();
+    _macCanvas = null;
+    widget.bridge.setControlSurfaceMounted(false);
+    final owner = _textureOwner;
+    if (owner == null) return;
+    ++_textureGeneration;
+    _textureOwner = null;
+    _textureId = null;
+    _stageInputs = null;
+    _videoStage = null;
+    unawaited(owner.disposeTexture());
   }
 
   void _showToast(
@@ -305,7 +499,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _handleFilesDropped(List<String> paths) {
-    if (!mounted || paths.isEmpty) return;
+    if (!mounted || _desktopPreview || paths.isEmpty) return;
     final session = widget.bridge.state.session;
     if (session.phase != YqSessionPhase.connected) {
       _showToast('请先建立远端连接后再拖拽传输文件', isWarning: true);
@@ -360,6 +554,25 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_desktopLifecycle) {
+      // Desktop inactive means visible but unfocused, including file pickers.
+      // Only hidden means all views disappeared. Visibility can return before
+      // keyboard focus, so video and input have different resume conditions.
+      final visibility = widget.bridge.desktopVisibility;
+      switch (state) {
+        case AppLifecycleState.hidden:
+          if (ModalRoute.isCurrentOf(context) != false) visibility.hidden();
+        case AppLifecycleState.inactive:
+        case AppLifecycleState.resumed:
+          visibility.visible();
+        case AppLifecycleState.detached:
+        case AppLifecycleState.paused:
+          visibility.cancelPending();
+      }
+      setState(() => _foreground = state == AppLifecycleState.resumed);
+      _syncControlSurface();
+      _syncImeConnection();
+    }
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
@@ -378,12 +591,14 @@ class _StreamScreenState extends State<StreamScreen>
     _detachImeConnection(fromDispose: true);
     _canvasFocusNode.removeListener(_handleCanvasFocusChanged);
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+    widget.bridge.desktopVisibility.cancelPending();
     widget.bridge.removeListener(_handleBridgeChanged);
     _appLifecycleListener?.dispose();
     _appLifecycleListener = null;
     WidgetsBinding.instance.removeObserver(this);
     _dropSub?.cancel();
     _toastTimer?.cancel();
+    _displayTimeout?.cancel();
     _imeCompactTimer?.cancel();
     _releaseAllRemoteInput();
     unawaited(widget.bridge.unlockCursor());
@@ -393,7 +608,7 @@ class _StreamScreenState extends State<StreamScreen>
     if (_isBorderless) {
       unawaited(widget.bridge.videoTexture.setBorderless(false));
     }
-    unawaited(widget.bridge.videoTexture.disposeTexture());
+    _releaseTexture();
     _canvasFocusNode.dispose();
     super.dispose();
   }
@@ -416,9 +631,22 @@ class _StreamScreenState extends State<StreamScreen>
     });
   }
 
-  void _setViewportScale(double scale) {
+  bool _sharpText(YqSessionState session) =>
+      _desktopLifecycle && session.qualityTier != YqQualityTier.smooth;
+
+  Record _pixelTarget(YqSessionState session) => (
+    widget.bridge,
+    widget.bridge.state.connectionTrace?.attemptId,
+    session.peerLabel,
+    session.displays.where((d) => d.active).firstOrNull?.idLabel,
+  );
+
+  void _setViewportScale(double scale, {bool nativePixels = false}) {
     final clamped = scale.clamp(1.0, 3.0).toDouble();
     setState(() {
+      _nativePixelTarget = nativePixels
+          ? _pixelTarget(widget.bridge.state.session)
+          : null;
       _viewportScale = clamped;
       if (clamped <= 1.001) {
         _viewportPan = Offset.zero;
@@ -447,26 +675,57 @@ class _StreamScreenState extends State<StreamScreen>
     _setViewportScale(next);
   }
 
+  Size get _canvasSize =>
+      _canvasFocusNode.context?.size ?? MediaQuery.sizeOf(context);
+
   void _panViewport(Offset delta) {
-    if (_viewportScale <= 1.001) return;
-    final canvasSize = MediaQuery.sizeOf(context);
-    final baseRect = _computeVideoRect(canvasSize, widget.bridge.state.session);
-    setState(() {
-      _viewportPan = clampViewportPan(
-        _viewportPan + delta,
-        baseRect,
-        _viewportScale,
-      );
-    });
+    if (!_nativePixels && _viewportScale <= 1.001) return;
+    final canvas = _canvasSize;
+    final session = widget.bridge.state.session;
+    final visible = _layoutFor(context, canvas, session).rect;
+    final center = canvas.center(Offset.zero);
+    // Start at the current clamped position after a resize. Move by half a
+    // window in native view so large desktops remain practical to inspect.
+    final step = _nativePixels
+        ? Offset(
+            delta.dx.sign * canvas.width / 2,
+            delta.dy.sign * canvas.height / 2,
+          )
+        : delta;
+    final moved = _layoutFor(
+      context,
+      canvas,
+      session,
+      pan: visible.center - center + step,
+    ).rect;
+    setState(() => _viewportPan = moved.center - center);
   }
 
   void _cycleSnugDisplay(YqSessionState session, int step) {
     final displays = session.displays;
     if (displays.length <= 1) return;
     final cur = displays.indexWhere((d) => d.active);
-    final nextIdx = ((cur >= 0 ? cur : 0) + step) % displays.length;
-    final resolved = nextIdx < 0 ? nextIdx + displays.length : nextIdx;
-    widget.bridge.selectDisplay(displays[resolved].rawId);
+    final next = cur < 0 ? 0 : (cur + step) % displays.length;
+    _selectDisplay(displays[next].rawId);
+  }
+
+  void _selectDisplay(Object id) {
+    final state = widget.bridge.state;
+    if (state.session.phase != YqSessionPhase.connected ||
+        state.session.pinAlert != null ||
+        state.prompt != null ||
+        (_desktopLifecycle && !_foreground)) {
+      return;
+    }
+    final result = widget.bridge.selectDisplay(id);
+    if (result.ok) {
+      if (_displayRequest != null) setState(_clearDisplayRequest);
+    } else {
+      _showToast(
+        result.message.isEmpty ? '无法切换显示器' : result.message,
+        isWarning: true,
+      );
+    }
   }
 
   void _toggleSnugStreamMode(YqSessionState session) {
@@ -484,10 +743,9 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _sendSnugRightClick(YqSessionState session) {
-    if (session.readOnly || session.phase != YqSessionPhase.connected) return;
-    final canvasSize = MediaQuery.sizeOf(context);
-    final baseRect = _computeVideoRect(canvasSize, session);
-    final rect = computeZoomedVideoRect(baseRect, _viewportScale, _viewportPan);
+    if (!widget.bridge.canControlDesktop) return;
+    final rect = _layoutFor(context, _canvasSize, session).rect;
+    if (_nativePixels && !rect.contains(_lastPointerLocalPos)) return;
     final nx = rect.width > 0
         ? ((_lastPointerLocalPos.dx - rect.left) / rect.width).clamp(0.0, 1.0)
         : 0.5;
@@ -513,25 +771,24 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   /// Computes the fitted aspect-ratio destination rect inside [canvasSize].
-  Rect _computeVideoRect(Size canvasSize, YqSessionState session) {
-    if (canvasSize.isEmpty) return Rect.zero;
-    final videoW = session.width > 0 ? session.width.toDouble() : 16.0;
-    final videoH = session.height > 0 ? session.height.toDouble() : 9.0;
-    final videoAspect = videoW / videoH;
-    final canvasAspect = canvasSize.width / canvasSize.height;
-
-    double w;
-    double h;
-    if (canvasAspect > videoAspect) {
-      h = canvasSize.height;
-      w = h * videoAspect;
-    } else {
-      w = canvasSize.width;
-      h = w / videoAspect;
-    }
-    final left = (canvasSize.width - w) / 2.0;
-    final top = (canvasSize.height - h) / 2.0;
-    return Rect.fromLTWH(left, top, w, h);
+  ({Rect rect, FilterQuality filter}) _layoutFor(
+    BuildContext context,
+    Size canvas,
+    YqSessionState session, {
+    Offset? pan,
+  }) {
+    final hasSize = session.width > 0 && session.height > 0;
+    return streamVideoLayout(
+      canvas: canvas,
+      source: hasSize
+          ? Size(session.width.toDouble(), session.height.toDouble())
+          : const Size(16, 9),
+      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+      scale: _viewportScale,
+      pan: pan ?? _viewportPan,
+      sharpText: hasSize && _sharpText(session),
+      nativePixels: _nativePixels,
+    );
   }
 
   void _releaseCursorLockIfActive() {
@@ -579,7 +836,8 @@ class _StreamScreenState extends State<StreamScreen>
       if (mapped != null &&
           _activeDownKeys.remove((mapped.code, mapped.extended))) {
         final session = widget.bridge.state.session;
-        if (session.phase == YqSessionPhase.connected && !session.readOnly) {
+        if (session.phase == YqSessionPhase.connected &&
+            !session.desktopReadOnly) {
           widget.bridge.sendKey(mapped.code, mapped.extended, false);
         }
         if (!_isModifierUsage(event.physicalKey.usbHidUsage)) {
@@ -591,6 +849,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _handleCanvasFocusChanged() {
+    _syncMacCanvas();
     if (!_canvasFocusNode.hasFocus) {
       _isImeComposing = false;
     }
@@ -600,13 +859,10 @@ class _StreamScreenState extends State<StreamScreen>
   bool get _canForwardIme {
     if (!mounted) return false;
     final session = widget.bridge.state.session;
-    return session.phase == YqSessionPhase.connected &&
-        !session.readOnly &&
-        !session.headlessTerminal &&
-        !session.headlessFiles &&
+    return widget.bridge.canControlDesktop &&
         !session.relativeMouse &&
         !_hudTextFocused &&
-        !_hasAnyTextOverlayOpen;
+        !_hasInputOverlay;
   }
 
   bool get _shouldAttachIme => _canForwardIme && _canvasFocusNode.hasFocus;
@@ -707,7 +963,7 @@ class _StreamScreenState extends State<StreamScreen>
     _lastPointerLocalPos = localPos;
     final conn = _imeConnection;
     if (conn == null || !conn.attached || !mounted) return;
-    final renderObj = context.findRenderObject();
+    final renderObj = _canvasFocusNode.context?.findRenderObject();
     if (renderObj is RenderBox && renderObj.hasSize) {
       final size = renderObj.size;
       final cx = localPos.dx.clamp(0.0, size.width);
@@ -758,11 +1014,7 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void updateEditingValue(TextEditingValue value) {
-    final session = widget.bridge.state.session;
-    if (session.readOnly ||
-        _hudTextFocused ||
-        _hasAnyTextOverlayOpen ||
-        session.phase != YqSessionPhase.connected) {
+    if (!_canForwardIme) {
       _resetImeEditingState();
       return;
     }
@@ -868,8 +1120,8 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void performAction(TextInputAction action) {
-    final session = widget.bridge.state.session;
-    if (session.readOnly || session.phase != YqSessionPhase.connected) return;
+    // While the IME owns a candidate, Enter confirms the local choice.
+    if (!_shouldAttachIme || _isImeComposing) return;
     if (action == TextInputAction.newline ||
         action == TextInputAction.done ||
         action == TextInputAction.send ||
@@ -899,6 +1151,15 @@ class _StreamScreenState extends State<StreamScreen>
       _imeConnection!.connectionClosedReceived();
     }
     _detachImeConnection();
+    // The platform can close its text client without changing Flutter
+    // focus. A still desktop may not produce another bridge notification.
+    // Wait for focus changes to settle before restoring the desktop client.
+    if (_desktopLifecycle && _shouldAttachIme) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _shouldAttachIme) _syncImeConnection();
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
   }
 
   @override
@@ -926,6 +1187,17 @@ class _StreamScreenState extends State<StreamScreen>
   void performSelector(String selectorName) {}
 
   bool _isImeInterceptedKey(KeyEvent event) {
+    // A mapped key can produce a full-width character without a preceding
+    // composition event. Its scan code cannot represent the committed text.
+    final keyboard = HardwareKeyboard.instance;
+    if (_desktopLifecycle &&
+        (_imeConnection?.attached ?? false) &&
+        !keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isMetaPressed &&
+        (event.character?.codeUnits.any((unit) => unit > 0x7f) ?? false)) {
+      return true;
+    }
     final key = event.logicalKey;
     final keyId = key.keyId;
     return key == LogicalKeyboardKey.process ||
@@ -968,12 +1240,57 @@ class _StreamScreenState extends State<StreamScreen>
     return false;
   }
 
+  // Only the canvas and HUD may consume local chords. Never intercept
+  // a composition, a workbench editor or a modal dialog.
+  bool _handleSessionShortcut(KeyEvent event, {bool fromMenu = false}) {
+    if (!_desktopLifecycle || event is! KeyDownEvent || event.synthesized) {
+      return false;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    if (!keyboard.isControlPressed ||
+        !keyboard.isAltPressed ||
+        keyboard.isShiftPressed ||
+        keyboard.isMetaPressed) {
+      return false;
+    }
+    final session = widget.bridge.state.session;
+    if (!_foreground ||
+        (fromMenu
+            ? !_hudExpanded || _hasWorkbenchOverlay
+            : !_canvasFocusNode.hasPrimaryFocus || _hasInputOverlay) ||
+        _hudTextFocused ||
+        _isImeComposing ||
+        _isImeInterceptedKey(event) ||
+        session.relativeMouse ||
+        session.phase != YqSessionPhase.connected ||
+        session.pinAlert != null ||
+        widget.bridge.state.prompt != null ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return false;
+    }
+    // Both actions are available in view-only sessions, like their menu entries.
+    if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      if (session.displays.length > 1) {
+        _cycleSnugDisplay(session, 1);
+      } else {
+        _showToast('当前没有其他显示器可切换');
+      }
+      return true;
+    }
+    if (!_mac && event.logicalKey == LogicalKeyboardKey.keyF) {
+      unawaited(_toggleFullscreen());
+      return true;
+    }
+    return false;
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     final session = widget.bridge.state.session;
     final hidUsage = event.physicalKey.usbHidUsage;
     if (event is KeyUpEvent && _imeSwallowedHidUsages.remove(hidUsage)) {
       return KeyEventResult.ignored;
     }
+    if (_handleSessionShortcut(event)) return KeyEventResult.handled;
 
     final mapped = YqScancodeMap.fromUsbHidUsage(hidUsage);
     if (mapped != null) {
@@ -982,15 +1299,16 @@ class _StreamScreenState extends State<StreamScreen>
       // composition, HUD text focus, or a workbench drawer became active in the
       // meantime, so the remote host never gets stuck keys.
       if (event is KeyUpEvent && _activeDownKeys.remove(keyTuple)) {
-        if (session.phase == YqSessionPhase.connected && !session.readOnly) {
+        if (session.phase == YqSessionPhase.connected &&
+            !session.desktopReadOnly) {
           widget.bridge.sendKey(mapped.code, mapped.extended, false);
         }
         if (!_isModifierUsage(hidUsage)) {
           _keybarController.consumeLatchedModifiers();
         }
-        if (session.readOnly ||
+        if (session.desktopReadOnly ||
             _hudTextFocused ||
-            _hasAnyTextOverlayOpen ||
+            _hasInputOverlay ||
             _isImeComposing ||
             session.phase != YqSessionPhase.connected) {
           return KeyEventResult.ignored;
@@ -1001,10 +1319,9 @@ class _StreamScreenState extends State<StreamScreen>
       }
     }
 
-    if (session.readOnly ||
+    if (!widget.bridge.canControlDesktop ||
         _hudTextFocused ||
-        _hasAnyTextOverlayOpen ||
-        session.phase != YqSessionPhase.connected) {
+        _hasInputOverlay) {
       return KeyEventResult.ignored;
     }
 
@@ -1024,6 +1341,13 @@ class _StreamScreenState extends State<StreamScreen>
     }
 
     final keyTuple = (mapped.code, mapped.extended);
+    // A local shortcut (including one that closed the menu) never sent a
+    // remote down. Suppress its repeat and release even if Ctrl/Alt are up.
+    if (_desktopLifecycle &&
+        event is! KeyDownEvent &&
+        !_activeDownKeys.contains(keyTuple)) {
+      return KeyEventResult.handled;
+    }
     final result = _shouldConsumeKeyForFocusLock(event)
         ? KeyEventResult.handled
         : KeyEventResult.ignored;
@@ -1060,7 +1384,7 @@ class _StreamScreenState extends State<StreamScreen>
   void _syncNoticeToast(YqSessionState session) {
     final readOnlyDesktop =
         session.phase == YqSessionPhase.connected &&
-        session.readOnly &&
+        session.desktopReadOnly &&
         !session.headlessFiles &&
         !session.headlessTerminal;
     if (!readOnlyDesktop && _toastReadOnly) {
@@ -1109,53 +1433,204 @@ class _StreamScreenState extends State<StreamScreen>
     }
   }
 
+  Record _displayIdentity(YqSessionState session) => (
+    widget.bridge,
+    widget.bridge.state.connectionTrace?.attemptId,
+    session.peerLabel,
+  );
+
+  void _clearDisplayRequest() {
+    _displayTimeout?.cancel();
+    _displayTimeout = null;
+    _displayRequest = null;
+    _displayOwner = null;
+  }
+
+  void _syncDisplayRequest(YqSessionState session) {
+    final request = _displayRequest;
+    if (request == null) return;
+    if (session.phase != YqSessionPhase.connected ||
+        session.headlessFiles ||
+        session.headlessTerminal ||
+        session.desktopReadOnly ||
+        !session.virtualDisplaySupported ||
+        (!session.remoteVddReady &&
+            request.target.mode != YqVirtualDisplayMode.off) ||
+        _displayOwner != _displayIdentity(session) ||
+        session.displayReport.seq < request.afterSeq) {
+      _clearDisplayRequest();
+      return;
+    }
+    final report = session.currentDisplayReport;
+    final target = request.target;
+    // Old peers have no request ID. Even a newer matching observation
+    // must not signal success or advance the renderer's first-frame gate.
+    if (request.status != DisplayRequestStatus.waiting ||
+        report == null ||
+        report.seq <= request.afterSeq ||
+        report.width <= 0 ||
+        report.height <= 0 ||
+        session.virtualDisplayMode != target.mode ||
+        (target.mode != YqVirtualDisplayMode.off &&
+            (report.width != target.width || report.height != target.height))) {
+      return;
+    }
+    _displayTimeout?.cancel();
+    _displayTimeout = null;
+    _displayRequest = (
+      target: target,
+      afterSeq: request.afterSeq,
+      status: DisplayRequestStatus.observed,
+    );
+  }
+
   void _handleSelectVirtualDisplayMode(
     BuildContext context,
-    YqSessionState session,
-    YqVirtualDisplayMode mode,
-  ) {
-    final physicalSize =
-        MediaQuery.sizeOf(context) * MediaQuery.devicePixelRatioOf(context);
-    final width = ((physicalSize.width + 1e-6).floor() & ~1).clamp(640, 3840);
-    final height = ((physicalSize.height + 1e-6).floor() & ~1).clamp(480, 2160);
+    YqVirtualDisplayMode mode, {
+    (int, int)? resolution,
+  }) {
+    final session = widget.bridge.state.session;
+    if (session.phase != YqSessionPhase.connected ||
+        session.desktopReadOnly ||
+        !session.virtualDisplaySupported) {
+      return;
+    }
+    if (mode != YqVirtualDisplayMode.off && !session.remoteVddReady) {
+      _showToast(
+        mode == YqVirtualDisplayMode.extend
+            ? '被控端未安装虚拟显示器驱动（MttVDD），暂无法开启扩展副屏'
+            : '远端虚拟显示驱动未就绪，请先调整本地缩放。',
+        isWarning: true,
+      );
+      return;
+    }
+    final physicalSize = _canvasSize * MediaQuery.devicePixelRatioOf(context);
+    final width =
+        resolution?.$1 ??
+        ((physicalSize.width + 1e-6).floor() & ~1).clamp(640, 3840);
+    final height =
+        resolution?.$2 ??
+        ((physicalSize.height + 1e-6).floor() & ~1).clamp(480, 2160);
     final refreshHz = session.targetFps > 0 ? session.targetFps : 60;
+    final target = (
+      mode: mode,
+      width: width,
+      height: height,
+      refreshHz: refreshHz,
+    );
+    final pending = _displayRequest;
+    if (pending != null &&
+        pending.status == DisplayRequestStatus.waiting &&
+        (pending.target == target ||
+            (mode == YqVirtualDisplayMode.off &&
+                pending.target.mode == mode))) {
+      return;
+    }
+    final owner = _displayIdentity(session);
     final res = widget.bridge.setVirtualDisplay(
       mode: mode,
       width: width,
       height: height,
       refreshHz: refreshHz,
     );
-    if (!res.ok && res.message.isNotEmpty) {
-      _showToast(res.message, isWarning: true);
+    if (!res.ok) {
+      _showToast(
+        res.message.isEmpty ? '远程分辨率请求失败' : res.message,
+        isWarning: true,
+      );
+      return;
+    }
+    _displayTimeout?.cancel();
+    final afterSeq = session.displayReport.seq;
+    setState(() {
+      _displayOwner = owner;
+      _displayRequest = (
+        target: target,
+        afterSeq: afterSeq,
+        status: DisplayRequestStatus.waiting,
+      );
+      _displayTimeout = Timer(const Duration(seconds: 5), () {
+        if (!mounted) return;
+        setState(() {
+          _displayRequest = (
+            target: target,
+            afterSeq: afterSeq,
+            status: DisplayRequestStatus.timedOut,
+          );
+          _displayTimeout = null;
+        });
+      });
+      _syncDisplayRequest(widget.bridge.state.session);
+    });
+    if (resolution != null) {
+      _showToast('已请求 $width × $height，等待远端回报');
+    } else if (mode == YqVirtualDisplayMode.off) {
+      _showToast('已请求恢复原屏');
     }
   }
 
   void _syncRemoteCursorLockHint(YqSessionState session) {
-    if (session.phase != YqSessionPhase.connected) {
+    if (_mac || session.phase != YqSessionPhase.connected) {
       _lastRemoteCursorLocked = false;
       return;
     }
     final becameLocked = !_lastRemoteCursorLocked && session.remoteCursorLocked;
     _lastRemoteCursorLocked = session.remoteCursorLocked;
-    if (becameLocked && !session.relativeMouse && !session.readOnly) {
+    if (becameLocked && !session.relativeMouse && !session.desktopReadOnly) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          _showToast('检测到远端 3D/游戏窗口捕获鼠标，可在悬浮球开启游戏鼠标锁定');
+          _showToast(
+            _desktopLifecycle
+                ? '检测到远端 3D/游戏窗口捕获鼠标，可在控制中心开启游戏鼠标锁定'
+                : '检测到远端 3D/游戏窗口捕获鼠标，可在悬浮球开启游戏鼠标锁定',
+          );
         }
       });
     }
   }
 
-  bool get _hasAnyTextOverlayOpen =>
+  bool get _hasInputOverlay =>
+      (_hudExpanded && _desktopLifecycle) || _hasWorkbenchOverlay;
+
+  bool get _hasWorkbenchOverlay =>
+      _desktopPreview ||
       _isMacroRecorderOpen ||
       _isPortForwardDrawerOpen ||
       _isTerminalDrawerOpen ||
       _isFileDrawerOpen ||
       _isKeymapOpen;
 
+  Future<bool> _sendHudInput(String value, {required bool shortcut}) async {
+    if (_mac) {
+      // macOS revokes the input surface while a local panel has focus.
+      // Wait for the panel to close and the canvas to acknowledge focus.
+      final target = _pixelTarget(widget.bridge.state.session);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return false;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted ||
+          target != _pixelTarget(widget.bridge.state.session) ||
+          !_foreground ||
+          _hasInputOverlay ||
+          !_canvasFocusNode.hasFocus) {
+        return false;
+      }
+    }
+    final result = shortcut
+        ? widget.bridge.sendShortcut(value)
+        : widget.bridge.sendText(value);
+    if (!result.ok) {
+      _showToast(
+        result.message.isNotEmpty ? result.message : '发送失败，请确认控制权限',
+        isWarning: true,
+      );
+    }
+    return result.ok;
+  }
+
   void _restoreCanvasFocusIfIdle() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _hudTextFocused || _hasAnyTextOverlayOpen) return;
+      if (!mounted || _hudTextFocused || _hasInputOverlay) return;
       final session = widget.bridge.state.session;
       if (session.phase != YqSessionPhase.connected ||
           session.headlessTerminal ||
@@ -1169,12 +1644,35 @@ class _StreamScreenState extends State<StreamScreen>
     });
   }
 
+  void _openDesktopPreview() {
+    _releaseAllRemoteInput();
+    _releaseCursorLockIfActive();
+    _detachImeConnection();
+    _canvasFocusNode.unfocus();
+    setState(() {
+      _desktopPreview = true;
+      widget.bridge.setControlSurfaceMounted(false);
+      _hadControl = false;
+      _hudExpanded = false;
+      _hudTextFocused = false;
+      _isGamepadOpen = false;
+      _isKeymapOpen = false;
+      _isKeybarOpen = false;
+      _isFileDrawerOpen = false;
+      _isTerminalDrawerOpen = false;
+      _isPortForwardDrawerOpen = false;
+    });
+  }
+
   void _setWorkbenchDrawer(_WorkbenchDrawer? target) {
     if (target != null) {
       _releaseAllRemoteInput();
       _releaseCursorLockIfActive();
     }
     setState(() {
+      _desktopPreview = false;
+      _syncControlSurface();
+      _hadControl = widget.bridge.canControlDesktop;
       _isFileDrawerOpen = target == _WorkbenchDrawer.files;
       _isTerminalDrawerOpen = target == _WorkbenchDrawer.terminal;
       _isPortForwardDrawerOpen = target == _WorkbenchDrawer.portForward;
@@ -1282,7 +1780,7 @@ class _StreamScreenState extends State<StreamScreen>
       }
       if (!focused) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_hudTextFocused && !_hasAnyTextOverlayOpen) {
+          if (mounted && !_hudTextFocused && !_hasInputOverlay) {
             _canvasFocusNode.requestFocus();
           }
           _syncImeConnection();
@@ -1337,6 +1835,7 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   Widget build(BuildContext context) {
+    _syncMacCanvas();
     final session = widget.bridge.state.session;
     if (session.phase == YqSessionPhase.error) {
       return SessionRepair(
@@ -1345,9 +1844,50 @@ class _StreamScreenState extends State<StreamScreen>
         onRepair: widget.onRepair,
       );
     }
+    // Keep the native texture registered for the whole session, but only
+    // mount one surface. The overview has no remote input layer.
+    if (_desktopPreview &&
+        session.phase == YqSessionPhase.connected &&
+        session.pinAlert == null &&
+        widget.bridge.state.prompt == null &&
+        !session.headlessTerminal &&
+        !session.headlessFiles) {
+      return LiveDeviceOverview(
+        session: session,
+        textureId: _textureId,
+        hasFrame: widget.bridge.hasDesktopFrame,
+        onRetry: _canRetryVideo ? _retryVideo : null,
+        onEnter: () => _setWorkbenchDrawer(null),
+        onDisconnect: _confirmDisconnect,
+        onFiles: !session.readOnly && session.fileSupported
+            ? () => _setWorkbenchDrawer(_WorkbenchDrawer.files)
+            : null,
+        onTerminal: !session.readOnly && session.terminalSupported
+            ? () => _setWorkbenchDrawer(_WorkbenchDrawer.terminal)
+            : null,
+        onPortForward: !session.readOnly && session.portForwardSupported
+            ? () => _setWorkbenchDrawer(_WorkbenchDrawer.portForward)
+            : null,
+      );
+    }
     _syncNoticeToast(session);
     _syncRemoteCursorLockHint(session);
-    final isNarrow = MediaQuery.sizeOf(context).width < 760.0;
+    final window = MediaQuery.sizeOf(context);
+    final isNarrow = window.width < 760.0;
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final showBar =
+        _desktopLifecycle &&
+        !isNarrow &&
+        window.height >= 440 &&
+        !_isFullscreen &&
+        !_isBorderless &&
+        !session.relativeMouse &&
+        (session.phase == YqSessionPhase.connected ||
+            session.phase == YqSessionPhase.reconnecting);
+    // Keep the start of the video on a physical pixel at fractional DPI.
+    final barHeight = showBar ? (48 * dpr).round() / dpr : 0.0;
+    final canvas = Size(window.width, window.height - barHeight);
+    final pixels = canvas * dpr;
     final toggleSoftKeyboard = _supportsSoftKeyboard && _canForwardIme
         ? _toggleSoftKeyboard
         : null;
@@ -1427,13 +1967,19 @@ class _StreamScreenState extends State<StreamScreen>
       body: Stack(
         fit: StackFit.expand,
         children: [
-          _buildVideoStage(session),
+          if (!_desktopPreview)
+            Padding(
+              padding: EdgeInsets.only(top: barHeight),
+              child: _buildVideoStage(session),
+            ),
+          if (!_desktopPreview && _canRetryVideo)
+            Center(child: _buildVideoRetry(session)),
           if (_imeComposingText.isNotEmpty &&
-              !session.readOnly &&
+              !session.desktopReadOnly &&
               session.phase == YqSessionPhase.connected)
-            _buildImePreeditOverlay(context),
+            _buildImePreeditOverlay(canvas, barHeight),
           if (_isKeymapOpen &&
-              !session.readOnly &&
+              !session.desktopReadOnly &&
               session.phase == YqSessionPhase.connected)
             YqKeymapOverlay(
               session: session,
@@ -1455,7 +2001,7 @@ class _StreamScreenState extends State<StreamScreen>
               },
             ),
           if (_isGamepadOpen &&
-              !session.readOnly &&
+              !session.desktopReadOnly &&
               session.phase == YqSessionPhase.connected)
             YqGamepadOverlay(
               session: session,
@@ -1527,19 +2073,24 @@ class _StreamScreenState extends State<StreamScreen>
               onRightClick: () => _sendSnugRightClick(session),
             ),
           ],
-          if (_viewportScale > 1.001 &&
+          if ((_nativePixels || _viewportScale > 1.001) &&
               session.phase == YqSessionPhase.connected &&
               !_isFileDrawerOpen &&
               !_isTerminalDrawerOpen &&
               !_isPortForwardDrawerOpen)
             YqViewportZoomBar(
               scale: _viewportScale,
+              nativePixels: _nativePixels,
+              panHorizontal:
+                  !_nativePixels || session.width > pixels.width.round(),
+              panVertical:
+                  !_nativePixels || session.height > pixels.height.round(),
               onZoomOut: () => _stepViewportScale(-1),
               onZoomReset: () => _setViewportScale(1.0),
               onZoomIn: () => _stepViewportScale(1),
               onPanStep: _panViewport,
             ),
-          ..._sessionNotices(session),
+          ..._sessionNotices(session, topInset: barHeight),
           if (session.phase == YqSessionPhase.connected ||
               session.phase == YqSessionPhase.reconnecting)
             IgnorePointer(
@@ -1547,9 +2098,29 @@ class _StreamScreenState extends State<StreamScreen>
               ignoring: session.relativeMouse,
               child: YqStreamHud(
                 key: const Key('stream_hud'),
-                session: session,
-                onExpansionChanged: (value) =>
-                    setState(() => _hudExpanded = value),
+                session:
+                    _desktopLifecycle &&
+                        session.frameSeq > 0 &&
+                        !widget.bridge.hasDesktopFrame
+                    ? session.copyWith(frameSeq: 0)
+                    : session,
+                displayRequest: _displayRequest,
+                desktopBarHeight: barHeight,
+                attemptId: widget.bridge.state.connectionTrace?.attemptId,
+                onDesktopPreview: session.phase == YqSessionPhase.connected
+                    ? _openDesktopPreview
+                    : null,
+                onExpansionChanged: (value) {
+                  setState(() => _hudExpanded = value);
+                  if (_desktopLifecycle) {
+                    if (value) {
+                      _releaseAllRemoteInput();
+                      _syncImeConnection();
+                    } else {
+                      _restoreCanvasFocusIfIdle();
+                    }
+                  }
+                },
                 isFullscreen: _isFullscreen,
                 isBorderless: _isBorderless,
                 viewportScale: _viewportScale,
@@ -1566,7 +2137,11 @@ class _StreamScreenState extends State<StreamScreen>
                 activePortForwardCount: widget.bridge.state.portForwards
                     .where((r) => r.enabled)
                     .length,
-                onSelectDisplay: widget.bridge.selectDisplay,
+                onSelectDisplay: _selectDisplay,
+                onSessionShortcut: (event) =>
+                    _handleSessionShortcut(event, fromMenu: true),
+                onNextDisplay: () =>
+                    _cycleSnugDisplay(widget.bridge.state.session, 1),
                 onSelectQualityTier: (tier) {
                   final res = widget.bridge.setQualityTier(tier);
                   if (!res.ok && res.message.isNotEmpty) {
@@ -1594,7 +2169,17 @@ class _StreamScreenState extends State<StreamScreen>
                   }
                 },
                 onSelectVirtualDisplayMode: (mode) =>
-                    _handleSelectVirtualDisplayMode(context, session, mode),
+                    _handleSelectVirtualDisplayMode(context, mode),
+                onSelectResolution: (w, h) {
+                  final current = widget.bridge.state.session;
+                  _handleSelectVirtualDisplayMode(
+                    context,
+                    current.virtualDisplayMode == YqVirtualDisplayMode.extend
+                        ? YqVirtualDisplayMode.extend
+                        : YqVirtualDisplayMode.match,
+                    resolution: (w, h),
+                  );
+                },
                 onTogglePrivacyMode: (enabled) {
                   final res = widget.bridge.setPrivacyMode(enabled);
                   if (!res.ok && res.message.isNotEmpty) {
@@ -1638,11 +2223,19 @@ class _StreamScreenState extends State<StreamScreen>
                   }
                 },
                 onToggleClipboard: widget.bridge.setClipboard,
-                onSendShortcut: widget.bridge.sendShortcut,
-                onSendText: widget.bridge.sendText,
+                onSendShortcut: (combo) => _sendHudInput(combo, shortcut: true),
+                onSendText: (text) => _sendHudInput(text, shortcut: false),
                 onToggleFullscreen: _toggleFullscreen,
-                onToggleBorderless: _toggleBorderless,
+                onToggleBorderless: _mac ? null : _toggleBorderless,
                 onSelectViewportScale: _setViewportScale,
+                nativePixels: _nativePixels,
+                onSelectNativePixels:
+                    _sharpText(session) &&
+                        session.phase == YqSessionPhase.connected &&
+                        session.width > 0 &&
+                        session.height > 0
+                    ? () => _setViewportScale(1, nativePixels: true)
+                    : null,
                 onSelectDropTarget: (target) {
                   setState(() => _dropTarget = target);
                   _showToast('拖入落点已切换为：${target.description}');
@@ -1652,13 +2245,13 @@ class _StreamScreenState extends State<StreamScreen>
               ),
             ),
           if (_isKeybarOpen &&
-              !session.readOnly &&
+              !session.desktopReadOnly &&
               session.phase == YqSessionPhase.connected)
             YqVirtualKeybar(
               controller: _keybarController,
               macKeySwap: session.macKeySwap,
               enabled:
-                  !session.readOnly &&
+                  !session.desktopReadOnly &&
                   session.phase == YqSessionPhase.connected,
               onKey: widget.bridge.sendKey,
               onToggleMacKeySwap: (enabled) =>
@@ -1835,27 +2428,30 @@ class _StreamScreenState extends State<StreamScreen>
     );
   }
 
-  List<Widget> _sessionNotices(YqSessionState session) => [
-    if (session.phase == YqSessionPhase.connected)
-      _RouteNotice(
-        key: ObjectKey(widget.bridge),
-        route: session.activeRoute,
-        firstFrame: session.headlessFiles || session.headlessTerminal
-            ? null
-            : widget.bridge.state.connectionTrace?.firstFrameSubmitted,
-        aboveToast: _toastMessage != null && !_toastReadOnly,
-        shownInHud: _hudExpanded,
-      ),
-    if (_toastMessage != null) _buildToastBanner(),
-  ];
+  List<Widget> _sessionNotices(YqSessionState session, {double topInset = 0}) =>
+      [
+        if (session.phase == YqSessionPhase.connected)
+          _RouteNotice(
+            key: ObjectKey(widget.bridge),
+            route: session.activeRoute,
+            firstFrame: session.headlessFiles || session.headlessTerminal
+                ? null
+                : widget.bridge.state.connectionTrace?.firstFrameSubmitted,
+            aboveToast: _toastMessage != null && !_toastReadOnly,
+            shownInHud: _hudExpanded,
+          ),
+        if (_toastMessage != null) _buildToastBanner(topInset),
+      ];
 
-  Widget _buildToastBanner() {
+  Widget _buildToastBanner(double topInset) {
     final bottomInset = MediaQuery.sizeOf(context).width < 600.0 ? 64.0 : 24.0;
     return Align(
       alignment: _toastReadOnly ? Alignment.topCenter : Alignment.bottomCenter,
       child: Padding(
         padding: EdgeInsets.only(
-          top: _toastReadOnly ? MediaQuery.paddingOf(context).top + 16 : 0,
+          top: _toastReadOnly
+              ? MediaQuery.paddingOf(context).top + topInset + 16
+              : 0,
           bottom: _toastReadOnly ? 0 : bottomInset,
           left: 16,
           right: 16,
@@ -2463,13 +3059,58 @@ class _StreamScreenState extends State<StreamScreen>
 
   static String _formatClipboardBytes(int bytes) => formatYqBytes(bytes);
 
+  bool get _canRetryVideo =>
+      widget.bridge.state.session.phase == YqSessionPhase.connected &&
+      (_textureFailures >= 3 ||
+          (_textureId != null &&
+              !widget.bridge.hasDesktopFrame &&
+              (_mac || defaultTargetPlatform == TargetPlatform.windows)));
+
+  Widget _buildVideoRetry(YqSessionState session) {
+    return ColoredBox(
+      // Keep the underlying texture drawable for the first macOS receipt.
+      color: _mac ? Colors.black54 : YqTheme.uuDeepSurface,
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              session.notice.startsWith('画面恢复失败') ||
+                      session.notice.startsWith('切屏') ||
+                      session.notice.startsWith('分辨率请求未送达')
+                  ? session.notice
+                  : _textureId == null
+                  ? '当前无法显示桌面画面'
+                  : widget.bridge.awaitingDisplay
+                  ? '正在切换显示，等待新画面…'
+                  : widget.bridge.desktopVisibility.restoring
+                  ? '正在恢复桌面，等待新画面…'
+                  : '正在等待桌面首帧…',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton(
+              key: const Key('retry_desktop_video'),
+              onPressed: _retryVideo,
+              child: const Text('重试画面'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildVideoStage(YqSessionState session) {
     // Texture receives frames natively. Statistics and transfer progress need
     // not reconstruct the focus, pointer and texture subtree on each tick.
     final inputs = (
       widget.bridge,
       widget.bridge.nativeRawMouseActive,
+      widget.bridge.canControlDesktop,
       _textureId,
+      _nativePixels,
+      _sharpText(session),
       _viewportScale,
       _viewportPan,
       session.width,
@@ -2477,7 +3118,7 @@ class _StreamScreenState extends State<StreamScreen>
       session.peerLabel,
       session.phase,
       session.touchMode,
-      session.readOnly,
+      session.desktopReadOnly,
       session.relativeMouse,
       session.cursorShape,
     );
@@ -2488,20 +3129,14 @@ class _StreamScreenState extends State<StreamScreen>
         // Keep responding to window resizes without retaining an old snapshot.
         final session = widget.bridge.state.session;
         final canvasSize = Size(constraints.maxWidth, constraints.maxHeight);
-        final baseRect = _computeVideoRect(canvasSize, session);
-        final videoRect = computeZoomedVideoRect(
-          baseRect,
-          _viewportScale,
-          _viewportPan,
-        );
-        final aspectRatio = (session.width > 0 && session.height > 0)
-            ? session.width / session.height
-            : 16 / 9;
-        final surface = _textureId != null && session.width > 0
-            ? Texture(
-                textureId: _textureId!,
-                filterQuality: FilterQuality.medium,
-              )
+        final layout = _layoutFor(context, canvasSize, session);
+        final videoRect = layout.rect;
+        final surface =
+            _textureId != null &&
+                session.width > 0 &&
+                session.height > 0 &&
+                (!_mac || session.phase == YqSessionPhase.connected)
+            ? Texture(textureId: _textureId!, filterQuality: layout.filter)
             : _buildFallbackSurface(session);
 
         return Focus(
@@ -2516,8 +3151,8 @@ class _StreamScreenState extends State<StreamScreen>
           child: YqTouchTrackpadLayer(
             key: const Key('touch_trackpad_layer'),
             touchMode: session.touchMode,
-            readOnly: session.readOnly,
-            connected: session.phase == YqSessionPhase.connected,
+            readOnly: session.desktopReadOnly,
+            connected: widget.bridge.canControlDesktop,
             relativeMouse: session.relativeMouse,
             cursorShape: session.cursorShape,
             nativeRawMouseActive: widget.bridge.nativeRawMouseActive,
@@ -2535,21 +3170,14 @@ class _StreamScreenState extends State<StreamScreen>
             onReleaseAll: widget.bridge.releaseAllInput,
             onLocalPointerUpdate: (pos) => _lastPointerLocalPos = pos,
             onLocalPointerDown: _updateImeGeometry,
-            child: _viewportScale > 1.001
-                ? ClipRect(
-                    child: Stack(
-                      clipBehavior: Clip.hardEdge,
-                      children: [
-                        Positioned.fromRect(rect: videoRect, child: surface),
-                      ],
-                    ),
-                  )
-                : Center(
-                    child: AspectRatio(
-                      aspectRatio: aspectRatio,
-                      child: surface,
-                    ),
-                  ),
+            child: ClipRect(
+              child: Stack(
+                clipBehavior: Clip.hardEdge,
+                children: [
+                  Positioned.fromRect(rect: videoRect, child: surface),
+                ],
+              ),
+            ),
           ),
         );
       },
@@ -2588,7 +3216,9 @@ class _StreamScreenState extends State<StreamScreen>
             ),
             const SizedBox(height: 6),
             Text(
-              _textureId == null
+              _mac
+                  ? (_textureId == null ? '正在注册桌面纹理…' : '正在等待桌面首帧…')
+                  : _textureId == null
                   ? '等待 DXGI 硬件纹理就绪（当前为离线/软件占位画布）'
                   : '已挂载零拷贝 DXGI 纹理 #$_textureId，等待首帧渲染...',
               style: const TextStyle(color: Color(0xFFB1BDCC), fontSize: 12.5),
@@ -2599,8 +3229,7 @@ class _StreamScreenState extends State<StreamScreen>
     );
   }
 
-  Widget _buildImePreeditOverlay(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
+  Widget _buildImePreeditOverlay(Size size, double barHeight) {
     final maxLeft = (size.width - 220.0).clamp(12.0, 99999.0);
     final maxTop = (size.height - 56.0).clamp(12.0, 99999.0);
     final left = (_lastPointerLocalPos.dx + 8.0).clamp(12.0, maxLeft);
@@ -2608,7 +3237,7 @@ class _StreamScreenState extends State<StreamScreen>
 
     return Positioned(
       left: left,
-      top: top,
+      top: top + barHeight,
       child: IgnorePointer(
         child: Container(
           key: const Key('stream_ime_preedit_pill'),

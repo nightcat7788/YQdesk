@@ -40,6 +40,60 @@ pub const MAX_CUSTOM_CONF_STAGED_BYTES: u64 = 1024 * 1024;
 const MAX_CUSTOM_CONF_FILES: usize = 128;
 const MAX_CUSTOM_CONF_DEPTH: usize = 4;
 const GNB_RESPAWN_BACKOFF: Duration = Duration::from_secs(5);
+const GNB_MAX_FAILURES: u32 = 5;
+const GNB_STABLE_INTERVAL: Duration = Duration::from_secs(30);
+
+// Poll identically before and after sampling. A fast startup failure can happen
+// while gnb_ctl runs. Keep the exit code without exposing child output or args.
+fn child_failure(result: std::io::Result<Option<std::process::ExitStatus>>) -> Option<String> {
+    let status = match result {
+        Ok(None) => return None,
+        Ok(Some(status)) => status,
+        Err(e) => return Some(format!("检查 OpenGNB 进程状态失败 ({e})")),
+    };
+    Some(match status.code().map(|code| code as u32) {
+        Some(0xc0000374) => {
+            "OpenGNB 进程崩溃 (0xc0000374)，请升级或修复已安装的 Windows 组网组件".into()
+        }
+        Some(255) => {
+            "OpenGNB 进程意外退出 (255)，请查看 Windows 事件查看器中同一时间的 gnb.exe 应用程序错误"
+                .into()
+        }
+        _ => format!("OpenGNB 虚拟网卡进程意外退出 ({status})"),
+    })
+}
+
+/// A successful CreateProcess does not prove the adapter came up. Keep the
+/// budget across short-lived children, including ones with a single good sample.
+struct LaunchFailure {
+    spec: OwnerGnbSpec,
+    count: u32,
+    failed_at: Instant,
+    cause: String,
+    ready_since: Option<Instant>,
+}
+
+impl LaunchFailure {
+    fn delay(&self) -> Option<Duration> {
+        (self.count < GNB_MAX_FAILURES).then(|| GNB_RESPAWN_BACKOFF * (1 << (self.count - 1)))
+    }
+
+    fn blocked(&self, now: Instant) -> bool {
+        self.delay()
+            .is_none_or(|delay| now.duration_since(self.failed_at) < delay)
+    }
+
+    fn message(&self, now: Instant) -> String {
+        let action = match self.delay() {
+            Some(delay) => {
+                let left = delay.saturating_sub(now.duration_since(self.failed_at));
+                format!("将在 {} 秒后重试", left.as_millis().div_ceil(1000).max(1))
+            }
+            None => "已暂停自动重试，请检查组件和组网配置后重新启用 GNB".to_owned(),
+        };
+        format!("{}。GNB 连续失败 {} 次，{action}", self.cause, self.count)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServiceGnbBinaries {
@@ -333,7 +387,7 @@ pub struct GnbServiceRunner {
     child_job: Option<yq_platform_windows::job_object::KillOnCloseJob>,
     active_spec: Option<OwnerGnbSpec>,
     last_sample_at: Option<Instant>,
-    last_fail_spec: Option<(OwnerGnbSpec, Instant)>,
+    failure: Option<LaunchFailure>,
     was_active: bool,
 }
 
@@ -352,15 +406,81 @@ impl GnbServiceRunner {
             child_job: None,
             active_spec: None,
             last_sample_at: None,
-            last_fail_spec: None,
+            failure: None,
             was_active: false,
+        }
+    }
+
+    fn record_failure(&mut self, spec: OwnerGnbSpec, cause: String, now: Instant) {
+        let count = self
+            .failure
+            .as_ref()
+            .filter(|f| f.spec == spec)
+            .map_or(1, |f| (f.count + 1).min(GNB_MAX_FAILURES));
+        self.stop_process_only();
+        self.failure = Some(LaunchFailure {
+            spec,
+            count,
+            failed_at: now,
+            cause,
+            ready_since: None,
+        });
+        self.publish_failure(now);
+    }
+
+    fn publish_failure(&mut self, now: Instant) {
+        let Some(failure) = &self.failure else { return };
+        // The desktop discards stale status. Refresh only the local status,
+        // never start a child or probe the network while waiting or paused.
+        if self
+            .last_sample_at
+            .is_some_and(|at| now.duration_since(at) < GNB_SERVICE_SAMPLE_INTERVAL)
+        {
+            return;
+        }
+        self.last_sample_at = Some(now);
+        let bins = resolve_service_gnb_binaries(&self.service_exe_path);
+        let _ = write_service_gnb_status(
+            &self.root_dir,
+            &ServiceGnbStatus {
+                configuration_id: failure.spec.configuration_id,
+                binary_found: bins.binary_found(),
+                wintun_found: bins.wintun_found(),
+                status_message: failure.message(now),
+                status_kind: "error".into(),
+                updated_unix_ms: unix_ms_now(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn observe_readiness(&mut self, running: bool, now: Instant) {
+        if let Some(failure) = &mut self.failure {
+            if !running {
+                failure.ready_since = None;
+            } else if now.duration_since(*failure.ready_since.get_or_insert(now))
+                >= GNB_STABLE_INTERVAL
+            {
+                self.failure = None;
+            }
         }
     }
 
     /// Polls `owner_control.json`, manages `gnb.exe` lifecycle (including smooth
     /// route-change restarts), and samples `gnb_ctl.exe` every `2.5s`.
     pub fn tick(&mut self) {
-        let desired = read_owner_control(&self.root_dir).and_then(|c| c.gnb);
+        let control = read_owner_control(&self.root_dir);
+        // A transient read error must stop the child but cannot grant another
+        // retry budget. Only a confirmed change/disable can do that.
+        if let Some(owner) = &control
+            && self
+                .failure
+                .as_ref()
+                .is_some_and(|f| owner.gnb.as_ref() != Some(&f.spec))
+        {
+            self.failure = None;
+        }
+        let desired = control.and_then(|c| c.gnb);
         let Some(spec) = desired.filter(|s| s.enabled) else {
             let has_stale_running = !self.was_active
                 && self.child.is_none()
@@ -387,22 +507,20 @@ impl GnbServiceRunner {
 
         self.was_active = true;
         let configuration_id = spec.configuration_id;
+        if self.child.is_none() {
+            let now = Instant::now();
+            if self.failure.as_ref().is_some_and(|f| f.blocked(now)) {
+                self.publish_failure(now);
+                return;
+            }
+        }
+
         let bins = resolve_service_gnb_binaries(&self.service_exe_path);
         if !bins.binary_found() || !bins.wintun_found() {
-            self.stop_process_only();
-            let _ = write_service_gnb_status(
-                &self.root_dir,
-                &ServiceGnbStatus {
-                    configuration_id,
-                    binary_found: bins.binary_found(),
-                    wintun_found: bins.wintun_found(),
-                    running: false,
-                    status_message: "系统服务目录缺少 gnb\\gnb.exe、gnb_ctl.exe 或 wintun.dll 组件"
-                        .to_owned(),
-                    status_kind: "error".to_owned(),
-                    updated_unix_ms: unix_ms_now(),
-                    ..ServiceGnbStatus::default()
-                },
+            self.record_failure(
+                spec,
+                "系统服务目录缺少 gnb\\gnb.exe、gnb_ctl.exe 或 wintun.dll 组件".to_owned(),
+                Instant::now(),
             );
             return;
         }
@@ -411,65 +529,25 @@ impl GnbServiceRunner {
             match locked_service_ctl_block_path_with_sddl(&self.root_dir, &self.gnb_dir_sddl) {
                 Ok(p) => p,
                 Err(err) => {
-                    self.stop_process_only();
-                    let _ = write_service_gnb_status(
-                        &self.root_dir,
-                        &ServiceGnbStatus {
-                            configuration_id,
-                            binary_found: true,
-                            wintun_found: true,
-                            running: false,
-                            status_message: err,
-                            status_kind: "error".to_owned(),
-                            updated_unix_ms: unix_ms_now(),
-                            ..ServiceGnbStatus::default()
-                        },
-                    );
+                    self.record_failure(spec, err, Instant::now());
                     return;
                 }
             };
 
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => {}
-                other => {
-                    let exit_desc = match other {
-                        Ok(Some(st)) => format!("进程意外退出 ({st})"),
-                        Err(e) => format!("检查进程状态失败 ({e})"),
-                        Ok(None) => unreachable!(),
-                    };
-                    self.stop_process_only();
-                    self.last_fail_spec = Some((spec.clone(), Instant::now()));
-                    let _ = write_service_gnb_status(
-                        &self.root_dir,
-                        &ServiceGnbStatus {
-                            configuration_id,
-                            binary_found: true,
-                            wintun_found: true,
-                            running: false,
-                            status_message: format!(
-                                "OpenGNB 虚拟网卡{exit_desc}，将在 {}s 后自动重试",
-                                GNB_RESPAWN_BACKOFF.as_secs()
-                            ),
-                            status_kind: "error".to_owned(),
-                            updated_unix_ms: unix_ms_now(),
-                            ..ServiceGnbStatus::default()
-                        },
-                    );
-                    return;
-                }
-            }
+        if self.active_spec.as_ref() != Some(&spec) {
+            // Don't charge an old child's exit to a new configuration.
+            self.stop_process_only();
+        }
+        if let Some(cause) = self
+            .child
+            .as_mut()
+            .and_then(|c| child_failure(c.try_wait()))
+        {
+            self.record_failure(spec, cause, Instant::now());
+            return;
         }
 
-        let need_spawn = self.child.is_none() || self.active_spec.as_ref() != Some(&spec);
-        if need_spawn {
-            if let Some((failed_spec, ts)) = self.last_fail_spec.as_ref()
-                && failed_spec == &spec
-                && ts.elapsed() < GNB_RESPAWN_BACKOFF
-            {
-                return;
-            }
-            self.stop_process_only();
+        if self.child.is_none() {
             // A service restart can reuse the configuration ID. Retire any
             // previous successful sample before staging or spawning a child.
             let _ = write_service_gnb_status(
@@ -507,24 +585,10 @@ impl GnbServiceRunner {
                     }
                     self.child = Some(child);
                     self.active_spec = Some(spec.clone());
-                    self.last_fail_spec = None;
                     self.last_sample_at = None;
                 }
                 Err(err) => {
-                    self.last_fail_spec = Some((spec, Instant::now()));
-                    let _ = write_service_gnb_status(
-                        &self.root_dir,
-                        &ServiceGnbStatus {
-                            configuration_id,
-                            binary_found: true,
-                            wintun_found: true,
-                            running: false,
-                            status_message: err,
-                            status_kind: "error".to_owned(),
-                            updated_unix_ms: unix_ms_now(),
-                            ..ServiceGnbStatus::default()
-                        },
-                    );
+                    self.record_failure(spec, err, Instant::now());
                     return;
                 }
             }
@@ -538,22 +602,24 @@ impl GnbServiceRunner {
         }
         self.last_sample_at = Some(Instant::now());
 
-        let pid = self.child.as_ref().map_or(0, Child::id);
-        let mut status = sample_service_gnb_ctl(&bins, &spec, &ctl_map_path, pid);
-        if status.running
-            && !self
-                .child
-                .as_mut()
-                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-        {
-            status = service_ctl_status(&bins, &spec, 0, Err("GNB 进程已退出".into()));
+        let Some(child) = self.child.as_mut() else {
+            self.record_failure(spec, "无法确认 GNB 进程状态".into(), Instant::now());
+            return;
+        };
+        let pid = child.id();
+        let status = sample_service_gnb_ctl(&bins, &spec, &ctl_map_path, pid);
+        if let Some(cause) = child_failure(child.try_wait()) {
+            self.record_failure(spec, cause, Instant::now());
+            return;
         }
+        self.observe_readiness(status.running, Instant::now());
         let _ = write_service_gnb_status(&self.root_dir, &status);
     }
 
     pub fn stop_and_clear(&mut self) {
         let had_child = self.child.is_some() || self.was_active;
         self.stop_process_only();
+        self.failure = None;
         self.was_active = false;
         if had_child {
             let bins = resolve_service_gnb_binaries(&self.service_exe_path);
@@ -573,6 +639,9 @@ impl GnbServiceRunner {
     }
 
     fn stop_process_only(&mut self) {
+        if let Some(failure) = &mut self.failure {
+            failure.ready_since = None;
+        }
         self.active_spec = None;
         self.last_sample_at = None;
         if let Some(mut child) = self.child.take() {
@@ -615,6 +684,9 @@ fn spawn_service_gnb_child(
     };
 
     let args = build_validated_gnb_cli_args(&effective_spec, ctl_map_path)?;
+    // Report configuration errors before checking the runtime. Both checks
+    // must finish before clearing the old control block or spawning anything.
+    yq_core::gnb::verify_windows_gnb_runtime(gnb_exe)?;
     clear_gnb_ctl_map(ctl_map_path)?;
 
     let mut cmd = Command::new(gnb_exe);
@@ -721,6 +793,103 @@ mod tests {
             Ok(sid) => format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})"),
             Err(_) => PRIVATE_DIR_SDDL.to_owned(),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_exit_preserves_the_observed_windows_status() {
+        use std::os::windows::process::ExitStatusExt;
+        assert!(child_failure(Ok(None)).is_none());
+        for (raw, text) in [(255, "255"), (0xc0000374, "0xc0000374"), (71, "71")] {
+            let status = std::process::ExitStatus::from_raw(raw);
+            let message = child_failure(Ok(Some(status))).unwrap();
+            assert!(message.contains(text), "{message}");
+        }
+        assert!(
+            child_failure(Err(std::io::Error::other("poll")))
+                .unwrap()
+                .contains("poll")
+        );
+    }
+
+    #[test]
+    fn startup_errors_and_short_lived_children_share_a_bounded_retry_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        let mut runner = GnbServiceRunner::new(root.join("missing.exe"), root.clone());
+        let spec = OwnerGnbSpec {
+            enabled: true,
+            configuration_id: 7,
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        for (i, seconds) in [5, 10, 20, 40].into_iter().enumerate() {
+            runner.record_failure(spec.clone(), "启动失败".into(), now);
+            let failure = runner.failure.as_ref().unwrap();
+            assert_eq!(failure.count, i as u32 + 1);
+            let next = now + Duration::from_secs(seconds);
+            assert!(failure.blocked(next - Duration::from_millis(1)));
+            assert!(!failure.blocked(next));
+            // A short-lived child can appear healthy before it exits.
+            runner.observe_readiness(true, next);
+            now = next + Duration::from_secs(1);
+        }
+        runner.record_failure(spec.clone(), "进程意外退出".into(), now);
+        let failed = runner.failure.as_ref().unwrap();
+        assert!(failed.blocked(now + Duration::from_secs(86400)));
+        let st = read_service_gnb_status(&root).unwrap();
+        assert_eq!(st.configuration_id, 7);
+        assert!(!st.running);
+        assert!(st.status_message.contains("已暂停自动重试"));
+        // An unavailable control file is not an explicit request to retry.
+        runner.tick();
+        assert!(runner.failure.is_some());
+        record_owner_gnb_spec(&root, Some(spec.clone())).unwrap();
+        runner.tick();
+        assert_eq!(runner.failure.as_ref().unwrap().count, GNB_MAX_FAILURES);
+        record_owner_gnb_spec(
+            &root,
+            Some(OwnerGnbSpec {
+                enabled: false,
+                ..spec.clone()
+            }),
+        )
+        .unwrap();
+        runner.tick();
+        assert!(runner.failure.is_none());
+        assert_eq!(read_service_gnb_status(&root).unwrap().status_kind, "info");
+        record_owner_gnb_spec(&root, Some(spec.clone())).unwrap();
+        runner.tick();
+        assert_eq!(runner.failure.as_ref().unwrap().count, 1);
+        assert!(!read_service_gnb_status(&root).unwrap().binary_found);
+        record_owner_gnb_spec(
+            &root,
+            Some(OwnerGnbSpec {
+                configuration_id: 8,
+                ..spec
+            }),
+        )
+        .unwrap();
+        runner.tick();
+        assert_eq!(runner.failure.as_ref().unwrap().count, 1);
+        assert_eq!(read_service_gnb_status(&root).unwrap().configuration_id, 8);
+    }
+
+    #[test]
+    fn only_sustained_ready_samples_restore_the_retry_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
+        let mut runner = GnbServiceRunner::new(root.join("missing.exe"), root);
+        let now = Instant::now();
+        runner.record_failure(OwnerGnbSpec::default(), "启动失败".into(), now);
+        let start = now + GNB_RESPAWN_BACKOFF;
+        runner.observe_readiness(true, start);
+        runner.observe_readiness(false, start + Duration::from_secs(29));
+        runner.observe_readiness(true, start + Duration::from_secs(30));
+        runner.observe_readiness(true, start + Duration::from_secs(59));
+        assert!(runner.failure.is_some());
+        runner.observe_readiness(true, start + Duration::from_secs(60));
+        assert!(runner.failure.is_none());
     }
 
     #[test]

@@ -17,38 +17,27 @@ use yq_core::protocol::{
     ControlMessage, FEATURE_FILE_TRANSFER, FILE_CHUNK_LEN, FILE_STREAMS, FileReject, StreamKind,
     permission,
 };
-use yq_core::testutil::{connected_pair_announcing, connected_pair_with_permission};
+use yq_core::testutil::connected_pair_announcing;
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
 
-/// 两个手工宣告特性位的回环会话：`ControlMessage::Features { flags:
-/// FEATURE_FILE_TRANSFER }` 在会话建立之后由双方各发一条。Task 8 起本构建
-/// 自己就宣告这一位（`connected_pair_with_permission` 的两端因此也带着它），
-/// 这里仍手工再宣告一次，让测试不依赖产品的开关。用
-/// `connected_pair_with_permission(permission::CONTROL)`：被控端侧的
-/// `Incoming::File` 有 granted == CONTROL 的闸（与输入/剪贴板同一道），
-/// VIEW 对交不出文件流。
+/// These cases exercise the ordinary transfer protocol, including at the
+/// 64 MiB boundary. Announce only that feature from the first handshake:
+/// a second announcement can race FileEngine's snapshot of the peer flags.
 async fn feature_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>) {
-    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
-    controlled
-        .send_control(ControlMessage::Features {
-            flags: FEATURE_FILE_TRANSFER,
-        })
-        .await
-        .unwrap();
-    controller
-        .send_control(ControlMessage::Features {
-            flags: FEATURE_FILE_TRANSFER,
-        })
-        .await
-        .unwrap();
+    let (controlled, controller) = connected_pair_announcing(
+        permission::CONTROL,
+        FEATURE_FILE_TRANSFER,
+        FEATURE_FILE_TRANSFER,
+    )
+    .await;
     // Features 由会话的读取任务记账、不进订阅广播：轮询两端的
     // peer_features 直到都看到对端的宣告（2 s 上限，超时即失败）。
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let both = controlled.peer_features().has(FEATURE_FILE_TRANSFER)
-            && controller.peer_features().has(FEATURE_FILE_TRANSFER);
+        let both = controlled.peer_features().bits() == FEATURE_FILE_TRANSFER
+            && controller.peer_features().bits() == FEATURE_FILE_TRANSFER;
         if both {
             break;
         }
@@ -738,7 +727,7 @@ async fn a_browse_is_answered_while_a_pull_still_hashes() {
     std::fs::write(&path, &src).unwrap();
 
     // 供给侧：被控端（browse_root 是空的 scratch 目录，listing 零条目）。
-    let (_s_engine, _s_seen, _s_events, _s_pumps) =
+    let (s_engine, _s_seen, _s_events, _s_pumps) =
         attach_controlled(&controlled, scratch.path().to_path_buf());
     // 发起侧：主控端（收目录 = tempdir，收下的文件逐字节校验）。
     let (p_engine, p_seen, _p_events, _p_pumps) =
@@ -792,18 +781,29 @@ async fn a_browse_is_answered_while_a_pull_still_hashes() {
     };
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            if p_engine
-                .snapshot()
-                .iter()
-                .any(|v| v.id == id && v.state == TransferState::Done)
-            {
-                break;
+            let incoming = p_engine.snapshot();
+            if let Some(transfer) = incoming.iter().find(|v| v.id == id) {
+                assert_ne!(
+                    transfer.state,
+                    TransferState::Failed,
+                    "pull failed before deadline: sender={:?}, receiver={incoming:?}",
+                    s_engine.snapshot()
+                );
+                if transfer.state == TransferState::Done {
+                    break;
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("pull 出的传输没有走完");
+    .unwrap_or_else(|err| {
+        panic!(
+            "pull 出的传输没有走完: {err}, sender={:?}, receiver={:?}",
+            s_engine.snapshot(),
+            p_engine.snapshot()
+        )
+    });
     assert_eq!(
         std::fs::read(recv_dir.path().join("pulled.bin")).unwrap(),
         src
@@ -1532,6 +1532,78 @@ async fn pause_all_holds_the_active_and_the_queued_one() {
 /// 释放槽位后才上线跑完——对端的入站 Busy 闸不再拒它，两条都完整落地。
 #[tokio::test]
 async fn a_second_pull_waits_in_the_queue_instead_of_failing_busy() {
+    queued_pull(Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn a_queued_pull_is_not_unanswered_after_ten_seconds() {
+    queued_pull(Duration::from_secs(11)).await;
+}
+
+#[tokio::test]
+async fn unanswered_pull_still_expires_when_the_receiver_is_idle() {
+    use yq_core::file::engine::PullResponse;
+    let (_silent_peer, controller) = feature_pair().await;
+    let recv = tempdir().unwrap();
+    let (local, _, mut events, _pumps) = attach_controller(&controller, recv.path().to_owned());
+    let request = local.prepare_pull(
+        recv.path()
+            .join("no-response")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    local.send_pull(Arc::clone(&request)).await.unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(15), events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(event, Some(FileEvent::OpResult {error, ..}) if error == "对端未应答"));
+    assert_eq!(request.response(), PullResponse::Failed);
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_pull_resolves_the_request_without_an_offer() {
+    use yq_core::file::engine::PullResponse;
+    let (controlled, controller) = feature_pair().await;
+    let served = tempdir().unwrap();
+    let recv = tempdir().unwrap();
+    let busy = served.path().join("active.bin");
+    let waiting = served.path().join("waiting.bin");
+    std::fs::write(&busy, synthetic_bytes(8 * 1024 * 1024)).unwrap();
+    std::fs::write(&waiting, b"not sent").unwrap();
+    let (remote, _, _, _remote_pumps) = attach_controlled(&controlled, served.path().to_owned());
+    let (local, _, _, _local_pumps) = attach_controller(&controller, recv.path().to_owned());
+    local
+        .pull(busy.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    wait_served_record(&remote, "active.bin", 5).await;
+    remote.set_paused(None, true);
+    let pull = local.prepare_pull(waiting.to_string_lossy().into_owned());
+    local.send_pull(Arc::clone(&pull)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pull.response() != PullResponse::Queued {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let id = remote
+            .snapshot()
+            .iter()
+            .find(|r| r.name == "waiting.bin")
+            .unwrap()
+            .id;
+        remote.cancel(id);
+        while pull.response() != PullResponse::Failed {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("pull cancellation did not reach the waiting request");
+    remote.set_paused(None, false);
+    wait_named_done(&local, "active.bin", 15).await;
+    assert!(!recv.path().join("waiting.bin").exists());
+}
+
+async fn queued_pull(pause: Duration) {
+    use yq_core::file::engine::PullResponse;
     let (controlled, controller) = feature_pair().await;
     let served = tempdir().unwrap();
     let recv = tempdir().unwrap();
@@ -1545,7 +1617,7 @@ async fn a_second_pull_waits_in_the_queue_instead_of_failing_busy() {
     // 被控端供文件：browse_root 与接收目录同目录（可拉的文件就在它下面）。
     let (r_engine, _r_seen, _r_events, _r_pumps) =
         attach_controlled(&controlled, served.path().to_path_buf());
-    let (c_engine, c_seen, _c_events, _c_pumps) =
+    let (c_engine, c_seen, mut c_events, _c_pumps) =
         attach_controller(&controller, recv.path().to_path_buf());
 
     let remote_a = path_a.to_string_lossy().to_string();
@@ -1559,13 +1631,23 @@ async fn a_second_pull_waits_in_the_queue_instead_of_failing_busy() {
     wait_served_record(&r_engine, "pull1.bin", 5).await;
     r_engine.set_paused(None, true);
 
-    tokio::time::timeout(Duration::from_secs(2), c_engine.pull(remote_b.clone()))
-        .await
-        .expect("pull b 超时")
-        .unwrap();
+    let request = c_engine.prepare_pull(remote_b.clone());
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        c_engine.send_pull(Arc::clone(&request)),
+    )
+    .await
+    .expect("pull b 超时")
+    .unwrap();
     // b 的记录出现后，暂停窗口里它必须一直是 Waiting，offer 不上线。
     wait_served_record(&r_engine, "pull2.bin", 5).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(pause).await;
+    assert_eq!(request.response(), PullResponse::Queued);
+    while let Ok(ev) = c_events.try_recv() {
+        if let FileEvent::OpResult { error, .. } = ev {
+            assert!(error.is_empty(), "queue reported a failure: {error}");
+        }
+    }
     assert_eq!(
         wait_served_record(&r_engine, "pull2.bin", 1).await,
         TransferState::Waiting,
@@ -1587,6 +1669,7 @@ async fn a_second_pull_waits_in_the_queue_instead_of_failing_busy() {
     wait_named_done(&c_engine, "pull2.bin", 15).await;
     assert_eq!(std::fs::read(recv.path().join("pull1.bin")).unwrap(), src_a);
     assert_eq!(std::fs::read(recv.path().join("pull2.bin")).unwrap(), src_b);
+    assert!(matches!(request.response(), PullResponse::Offered(_)));
 }
 
 // ===== 修复波：裁决 R-2B-14 的队列次序，与两处「行要说实话」 =====

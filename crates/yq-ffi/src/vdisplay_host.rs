@@ -13,19 +13,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use yq_core::panel::PanelNumbers;
 use yq_core::protocol::{
-    Codec, ColorMode, ControlMessage, CursorShape, FEATURE_VIRTUAL_DISPLAY, QualityTier,
-    VirtualDisplayMode, permission,
+    Codec, ColorMode, ControlMessage, CursorShape, DisplayEntry, FEATURE_VIRTUAL_DISPLAY,
+    QualityTier, VirtualDisplayMode, permission,
 };
-use yq_core::transport::controller::ControllerSession;
+use yq_core::transport::controller::{ControllerSession, RemoteDisplayState};
 use yq_core::transport::{ConnectionInfo, PathKind};
 
-use crate::state::{AppState, SessionSnapshot, VddSnapshot};
+use crate::state::{AppState, DisplayReport, SessionSnapshot, VddSnapshot, map_displays};
 
 #[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
 use tokio::sync::watch;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use yq_core::media::recv::ReceiverSnapshot;
 #[cfg(windows)]
 use yq_core::media::refine::StaticRefineConfig;
@@ -37,8 +37,6 @@ use yq_core::media::send::{
 use yq_core::platform::{
     CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, PlatformError, ScaleTier,
 };
-#[cfg(windows)]
-use yq_core::protocol::DisplayEntry;
 #[cfg(windows)]
 use yq_core::transport::controlled::ControlledSession;
 #[cfg(windows)]
@@ -125,7 +123,7 @@ pub(crate) fn empty_panel_numbers(info: &ConnectionInfo) -> PanelNumbers {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn build_panel_numbers(snap: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNumbers {
     PanelNumbers {
         path: match info.path {
@@ -417,31 +415,57 @@ pub(crate) fn parse_virtual_display_request(
     Ok((mode, w, h, hz))
 }
 
-/// Resets `SessionSnapshot` virtual display fields on connect, reconnect, or
-/// disconnect.
-pub(crate) fn reset_virtual_display_state(session: &mut SessionSnapshot, clear_supported: bool) {
+/// Seed from this connection after subscribing to control messages. On
+/// disconnect, clear the previous host's displays, mode and permissions.
+pub(crate) fn reset_display_state(
+    session: &mut SessionSnapshot,
+    controller: Option<&ControllerSession>,
+) -> Vec<DisplayEntry> {
+    let displays = controller
+        .and_then(ControllerSession::last_display_list)
+        .unwrap_or_default();
+    let active = controller.map_or(0, |c| c.welcome().display.display_id);
+    session.displays = map_displays(&displays, active);
+    session.display_report = DisplayReport::default();
     session.virtual_display_mode = VirtualDisplayMode::Off.as_str().to_owned();
     session.remote_vdd_ready = false;
-    if clear_supported {
-        session.virtual_display_supported = false;
+    if let Some(report) = controller.and_then(ControllerSession::last_display_state) {
+        record_display_report(session, report, String::new());
     }
+    session.virtual_display_supported = controller.is_some_and(|c| {
+        c.permission() == permission::CONTROL && c.peer_features().has(FEATURE_VIRTUAL_DISPLAY)
+    });
+    displays
 }
 
-/// Applies an incoming `ControlMessage::VirtualDisplayState` onto `AppState`,
-/// writing any non-empty `message` into `session.notice` for HUD toast feedback.
-pub(crate) fn apply_virtual_display_state(
-    state: &AppState,
-    mode: VirtualDisplayMode,
-    driver_ready: bool,
+// The display may be larger than the decoded video. Only the receiver can
+// publish a new frame or re-enable input after a screen transition.
+fn record_display_report(
+    session: &mut SessionSnapshot,
+    report: RemoteDisplayState,
     message: String,
 ) {
-    let mode_str = mode.as_str().to_owned();
+    session.virtual_display_mode = report.mode.as_str().to_owned();
+    session.remote_vdd_ready = report.driver_ready;
+    session.display_report = DisplayReport {
+        seq: session.display_report.seq.saturating_add(1),
+        display_id: Some(report.active_display_id),
+        width: report.width,
+        height: report.height,
+        message,
+    };
+}
+
+pub(crate) fn apply_virtual_display_state(
+    state: &AppState,
+    report: RemoteDisplayState,
+    message: String,
+) {
     state.update(|s| {
-        s.session.virtual_display_mode = mode_str;
-        s.session.remote_vdd_ready = driver_ready;
         if !message.trim().is_empty() {
-            s.session.notice = message;
+            s.session.notice.clone_from(&message);
         }
+        record_display_report(&mut s.session, report, message);
     });
 }
 
@@ -467,14 +491,18 @@ pub(crate) async fn send_controller_virtual_display(
         });
         return;
     }
-    let _ = session
+    if session
         .send_control(ControlMessage::SetVirtualDisplay {
             mode,
             width,
             height,
             refresh_hz,
         })
-        .await;
+        .await
+        .is_err()
+    {
+        state.update(|s| s.session.notice = "分辨率请求未送达，请重试画面或重新连接".to_owned());
+    }
 }
 
 // ===========================================================================
@@ -680,12 +708,14 @@ impl ControlledVddSession {
                     displays: entries.clone(),
                 })
                 .await;
-            if let (Some(rect), Some(desktop)) = (
-                find_display_rect(target_id, entries),
-                virtual_desktop_bounds().or_else(|| compute_desktop_bounds(entries)),
-            ) {
-                display_map.set(rect, desktop);
-            }
+            let update_input_map = || {
+                if let (Some(rect), Some(desktop)) = (
+                    find_display_rect(target_id, entries),
+                    virtual_desktop_bounds().or_else(|| compute_desktop_bounds(entries)),
+                ) {
+                    display_map.set(rect, desktop);
+                }
+            };
             if sender.is_some() {
                 let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) = sender_params;
                 if let Some(new_sender) = rebuild_sender_pipeline_with_retry(
@@ -709,6 +739,7 @@ impl ControlledVddSession {
                     st.active_display_id = target_id;
                     st.width = w;
                     st.height = h;
+                    update_input_map();
                     let _ = session
                         .send_control(ControlMessage::DisplaySwitched {
                             display_id: target_id,
@@ -724,6 +755,7 @@ impl ControlledVddSession {
                     st.message = "虚拟显示器采集管线重建失败，请重试".to_owned();
                 }
             } else {
+                update_input_map();
                 *current_display = target_id;
                 *current_dims = (w, h);
                 st.active_display_id = target_id;
@@ -954,7 +986,14 @@ mod tests {
         assert!(!state.snapshot().session.remote_vdd_ready);
 
         state.update(|s| s.session.virtual_display_supported = true);
-        apply_virtual_display_state(&state, VirtualDisplayMode::Off, true, String::new());
+        let report = RemoteDisplayState {
+            mode: VirtualDisplayMode::Off,
+            driver_ready: true,
+            active_display_id: 0,
+            width: 1920,
+            height: 1080,
+        };
+        apply_virtual_display_state(&state, report, String::new());
         let snap1 = state.snapshot();
         assert_eq!(snap1.session.virtual_display_mode, "off");
         assert!(snap1.session.remote_vdd_ready);
@@ -962,20 +1001,38 @@ mod tests {
 
         apply_virtual_display_state(
             &state,
-            VirtualDisplayMode::ExtendSecond,
-            true,
+            RemoteDisplayState {
+                mode: VirtualDisplayMode::ExtendSecond,
+                active_display_id: 1,
+                width: 2560,
+                height: 1600,
+                ..report
+            },
             "已开启无线扩展副屏（显示屏 2 · 2560×1600）".to_owned(),
         );
         let snap2 = state.snapshot();
         assert_eq!(snap2.session.virtual_display_mode, "extend");
         assert!(snap2.session.remote_vdd_ready);
         assert!(snap2.session.notice.contains("无线扩展副屏"));
+        let got = &snap2.session.display_report;
+        assert_eq!(
+            (got.seq, got.display_id, got.width, got.height),
+            (2, Some(1), 2560, 1600)
+        );
+        assert_eq!(got.message, snap2.session.notice);
+        assert_eq!(snap2.session.frame_seq, 0);
+        assert_eq!(snap2.session.width, snap1.session.width);
+        assert_eq!(snap2.session.height, snap1.session.height);
 
-        state.update(|s| reset_virtual_display_state(&mut s.session, true));
+        state.update(|s| {
+            reset_display_state(&mut s.session, None);
+        });
         let snap3 = state.snapshot();
         assert_eq!(snap3.session.virtual_display_mode, "off");
         assert!(!snap3.session.virtual_display_supported);
         assert!(!snap3.session.remote_vdd_ready);
+        assert_eq!(snap3.session.display_report.seq, 0);
+        assert_eq!(snap3.session.display_report.display_id, None);
     }
 
     #[cfg(windows)]
@@ -991,11 +1048,22 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn loopback_virtual_display_negotiation_emits_display_switched_and_recovers_on_drop() {
+        exercise_late_virtual_display_announcement(permission::CONTROL).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn loopback_virtual_display_early_state_cannot_grant_control_to_viewers() {
+        exercise_late_virtual_display_announcement(permission::VIEW).await;
+    }
+
+    #[cfg(windows)]
+    async fn exercise_late_virtual_display_announcement(grant: u8) {
         use std::time::{Duration, Instant};
         use yq_core::protocol::{Capabilities, DisplayEntry, DisplayInfo, our_features};
         use yq_core::ticket::{TICKET_TTL, new_ticket};
         use yq_core::transport::controlled::{AcceptOutcome, VideoOffer, accept_controller_within};
-        use yq_core::transport::controller::connect_controller;
+        use yq_core::transport::controller::connect_controller_within;
         use yq_core::transport::{EndpointConfig, RelayOpt, build_endpoint};
         use yq_platform_windows::virtual_display::{FakeVddBackend, display_recovery_path};
 
@@ -1061,36 +1129,86 @@ mod tests {
             max_height: 2160,
         };
         let controller = Arc::new(
-            connect_controller(&controller_ep, &ticket, caps, permission::CONTROL, None)
-                .await
-                .unwrap(),
+            connect_controller_within(
+                &controller_ep,
+                &ticket,
+                caps,
+                grant,
+                None,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                || {},
+                our_features() & !FEATURE_VIRTUAL_DISPLAY,
+            )
+            .await
+            .unwrap(),
         );
         let AcceptOutcome::Session(controlled) = accepted_task.await.unwrap() else {
             panic!("expected session");
         };
         let controlled = Arc::new(controlled);
 
-        // Wait for mutual `FEATURE_VIRTUAL_DISPLAY` announcement.
+        // Let the controlled side check for VDD support before the bit arrives.
         let deadline = Instant::now() + Duration::from_secs(3);
         while !controller.peer_features().has(FEATURE_VIRTUAL_DISPLAY)
-            || !controlled.peer_features().has(FEATURE_VIRTUAL_DISPLAY)
+            || controlled.peer_features().is_empty()
         {
             assert!(Instant::now() < deadline, "FEATURE_VIRTUAL_DISPLAY missing");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let mut controller_rx = controller.subscribe_control();
         let mut controlled_rx = controlled.subscribe_control();
+        let mut features = controlled.subscribe_peer_features();
+        let mut observer = controller.subscribe_control();
+        assert!(controller.last_virtual_display().is_none());
         let controller_state = AppState::default();
 
         let (mut vdd_sess, vdd_guard) =
             ControlledVddSession::with_controller(Arc::clone(&vdd_ctrl));
 
+        vdd_sess
+            .announce_initial_if_needed(&controlled, 0, (1920, 1080))
+            .await;
+        assert!(!vdd_sess.announced_initial);
+        controller
+            .send_control(ControlMessage::Features {
+                flags: our_features(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), features.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(controlled.peer_features().has(FEATURE_VIRTUAL_DISPLAY));
+
+        let primary = DisplayEntry::new(
+            controller.welcome().display.clone(),
+            "Primary".to_owned(),
+            0,
+            0,
+            60_000,
+            1000,
+        );
+        controlled
+            .send_control(ControlMessage::DisplayList {
+                displays: vec![primary.clone()],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), observer.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::DisplayList { .. }
+        ));
+
         // 1. Controlled announces initial `VirtualDisplayState { mode: Off, driver_ready: true }`.
         vdd_sess
             .announce_initial_if_needed(&controlled, 0, (1920, 1080))
             .await;
-        let msg = tokio::time::timeout(Duration::from_secs(2), controller_rx.recv())
+        let msg = tokio::time::timeout(Duration::from_secs(2), observer.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1106,15 +1224,43 @@ mod tests {
                 assert_eq!(mode, VirtualDisplayMode::Off);
                 assert!(driver_ready);
                 assert_eq!((active_display_id, width, height), (0, 1920, 1080));
-                apply_virtual_display_state(&controller_state, mode, driver_ready, message);
+                assert!(message.is_empty());
             }
             other => panic!("expected initial VirtualDisplayState, got {other:?}"),
         }
-        assert!(controller_state.snapshot().session.remote_vdd_ready);
+        // The UI subscribes only after the initial announcement was delivered.
+        drop(observer);
+        let mut controller_rx = controller.subscribe_control();
+        controller_state.update(|s| {
+            let displays = reset_display_state(&mut s.session, Some(&controller));
+            assert_eq!(displays.len(), 1);
+        });
+        let initial = controller_state.snapshot().session;
+        assert_eq!(initial.displays.len(), 1);
+        assert!(initial.displays[0].active);
+        assert_eq!(initial.displays[0].name, "Primary");
+        assert!(initial.remote_vdd_ready);
+        let r = &initial.display_report;
         assert_eq!(
-            controller_state.snapshot().session.virtual_display_mode,
-            "off"
+            (r.seq, r.display_id, r.width, r.height),
+            (1, Some(0), 1920, 1080)
         );
+        assert_eq!(initial.virtual_display_mode, "off");
+        assert_eq!(
+            initial.virtual_display_supported,
+            grant == permission::CONTROL
+        );
+        if grant == permission::VIEW {
+            controller_state.update(|s| {
+                assert!(reset_display_state(&mut s.session, None).is_empty());
+                assert!(s.session.displays.is_empty());
+                assert!(!s.session.remote_vdd_ready);
+            });
+            controlled.close().await;
+            let _ = controlled_ep.endpoint.close().await;
+            let _ = controller_ep.endpoint.close().await;
+            return;
+        }
 
         // 2. Controller requests `ExtendSecond` at 2561x1601@120 -> sanitized to 2560x1600@120.
         let (_, sw, sh, shz) = parse_virtual_display_request("extend", 2561, 1601, 120).unwrap();
@@ -1168,18 +1314,7 @@ mod tests {
         // Controlled emits `DisplayList` + `DisplaySwitched` + `VirtualDisplayState`
         // (enforcing `[media/sender-rebuild-seq-reset]`).
         let entries = vec![
-            DisplayEntry::new(
-                DisplayInfo {
-                    display_id: 0,
-                    width: 1920,
-                    height: 1080,
-                },
-                "Primary".to_owned(),
-                0,
-                0,
-                60_000,
-                1000,
-            ),
+            primary,
             DisplayEntry::new(
                 DisplayInfo {
                     display_id: 1,
@@ -1241,10 +1376,22 @@ mod tests {
                 ControlMessage::VirtualDisplayState {
                     mode,
                     driver_ready,
+                    active_display_id,
+                    width,
+                    height,
                     message,
-                    ..
                 } => {
-                    apply_virtual_display_state(&controller_state, mode, driver_ready, message);
+                    apply_virtual_display_state(
+                        &controller_state,
+                        RemoteDisplayState {
+                            mode,
+                            driver_ready,
+                            active_display_id,
+                            width,
+                            height,
+                        },
+                        message,
+                    );
                     saw_vstate = true;
                 }
                 _ => {}
@@ -1253,6 +1400,10 @@ mod tests {
         assert_eq!(
             controller_state.snapshot().session.virtual_display_mode,
             "extend"
+        );
+        assert_eq!(
+            controller.last_virtual_display(),
+            Some((VirtualDisplayMode::ExtendSecond, true))
         );
         assert!(
             controller_state
@@ -1403,8 +1554,13 @@ mod tests {
         let state = AppState::default();
         apply_virtual_display_state(
             &state,
-            out_ext.state.mode,
-            out_ext.state.driver_ready,
+            RemoteDisplayState {
+                mode: out_ext.state.mode,
+                driver_ready: out_ext.state.driver_ready,
+                active_display_id: out_ext.state.active_display_id,
+                width: out_ext.state.width,
+                height: out_ext.state.height,
+            },
             out_ext.state.message,
         );
         assert_eq!(state.snapshot().session.virtual_display_mode, "off");

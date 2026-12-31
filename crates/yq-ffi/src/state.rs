@@ -482,7 +482,7 @@ pub struct LanDeviceSnapshot {
     pub gnb_direct: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSnapshot {
     pub id: String,
@@ -537,6 +537,37 @@ pub struct PromptSnapshot {
     pub trust_offered: bool,
 }
 
+/// Local receipt, not a correlated response to a particular request.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayReport {
+    pub seq: u64,
+    pub display_id: Option<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub message: String,
+}
+
+/// A complete sample in each HUD patch. Omitted timings are unknown, not zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameStats {
+    pub network_seq: u64,
+    pub video_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_to_recv_p50_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_p50_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_p50_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass_to_glass_p50_ns: Option<u64>,
+    pub capture_to_recv_samples: u32,
+    pub decode_samples: u32,
+    pub render_samples: u32,
+    pub glass_to_glass_samples: u32,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
@@ -549,6 +580,8 @@ pub struct SessionSnapshot {
     pub signal: String,
     pub session_time: String,
     pub hud_telemetry: String,
+    pub frame_stats: FrameStats,
+    pub display_report: DisplayReport,
     pub hud_relay: bool,
     /// Selected path: `"lan" | "gnb" | "p2p" | "self_relay" | "public_relay" | "unknown"`.
     /// An empty string is retained for idle/legacy snapshots.
@@ -693,7 +726,55 @@ pub struct FileTransferSnapshot {
     pub remote_error: String,
     pub remote_loading: bool,
     pub remote_entries: DirectoryEntries,
-    pub transfers: Vec<TransferItemSnapshot>,
+    pub transfers: TransferRows,
+}
+
+/// A full state read can overlap many HUD/terminal updates. Share immutable
+/// transfers like directory entries rather than cloning every path, status
+/// and error string on unrelated writes. Idle clients allocate no list.
+#[derive(Clone, Debug, Default)]
+pub struct TransferRows(Option<Arc<Vec<TransferItemSnapshot>>>);
+
+impl TransferRows {
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn replace(&mut self, rows: Vec<TransferItemSnapshot>) {
+        if rows.is_empty() {
+            self.clear();
+        } else if let Some(current) = self.0.as_mut().and_then(Arc::get_mut) {
+            *current = rows;
+        } else {
+            self.0 = Some(Arc::new(rows));
+        }
+    }
+}
+
+impl Deref for TransferRows {
+    type Target = [TransferItemSnapshot];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl IntoIterator for TransferRows {
+    type Item = TransferItemSnapshot;
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
+            .into_iter()
+    }
+}
+
+impl Serialize for TransferRows {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.deref().serialize(serializer)
+    }
 }
 
 /// An immutable listing can outlive many transfers and HUD updates. Keep
@@ -807,6 +888,8 @@ impl Default for SessionSnapshot {
             signal: String::new(),
             session_time: "00:00:00".to_owned(),
             hud_telemetry: String::new(),
+            frame_stats: FrameStats::default(),
+            display_report: DisplayReport::default(),
             hud_relay: false,
             hud_path_kind: String::new(),
             hud_gnb_upgrade_ready: false,
@@ -941,6 +1024,7 @@ struct HudPatch<'a> {
     signal: Cow<'a, str>,
     session_time: Cow<'a, str>,
     hud_telemetry: Cow<'a, str>,
+    frame_stats: FrameStats,
     hud_relay: bool,
     hud_path_kind: Cow<'a, str>,
     hud_gnb_upgrade_ready: bool,
@@ -1022,6 +1106,7 @@ impl<'a> HudPatch<'a> {
             signal: text(&s.signal),
             session_time: text(&s.session_time),
             hud_telemetry: text(&s.hud_telemetry),
+            frame_stats: s.frame_stats,
             hud_relay: s.hud_relay,
             hud_path_kind: text(&s.hud_path_kind),
             hud_gnb_upgrade_ready: s.hud_gnb_upgrade_ready,
@@ -1111,6 +1196,11 @@ impl AppState {
         self.lock().clone()
     }
 
+    /// Used by read-only diagnostics. Never hold the state lock during I/O.
+    pub(crate) fn shared_snapshot(&self) -> Arc<AppStateSnapshot> {
+        Arc::clone(&self.lock().guard.snapshot)
+    }
+
     /// Returns `(current_revision, None)` when `last_revision != 0` matches the
     /// current revision, avoiding cloning or serializing unchanged state.
     pub fn snapshot_since(&self, last_revision: u64) -> (u64, Option<Arc<AppStateSnapshot>>) {
@@ -1161,13 +1251,14 @@ impl AppState {
     /// A periodic reconciliation with the same rows must not invalidate the UI.
     pub(crate) fn publish_transfers(&self, rows: Vec<TransferItemSnapshot>) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.snapshot.session.file_transfer.transfers == rows {
+        if guard.snapshot.session.file_transfer.transfers.deref() == rows.as_slice() {
             return;
         }
         Arc::make_mut(&mut guard.snapshot)
             .session
             .file_transfer
-            .transfers = rows;
+            .transfers
+            .replace(rows);
         let next = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.last_transfers_revision.store(next, Ordering::Release);
     }
@@ -1208,8 +1299,7 @@ impl AppState {
             let update = HudUpdate {
                 hud: HudPatch::capture(&snapshot.session, Cow::Borrowed),
                 // A full row list (including []) lets a slow poll skip revisions.
-                transfers: transfers_changed
-                    .then_some(snapshot.session.file_transfer.transfers.as_slice()),
+                transfers: transfers_changed.then_some(&snapshot.session.file_transfer.transfers),
                 terminal,
             };
             if let Ok(json) = serde_json::to_string(&update) {
@@ -1835,10 +1925,16 @@ mod revision_tests {
         }];
         state.update_hud(|s| s.session.fps = 60);
         state.publish_transfers(rows.clone());
+        let held = state.snapshot_since(0).1.unwrap();
+        let storage = held.session.file_transfer.transfers.as_ptr();
         let published = state.revision();
         state.publish_transfers(rows);
         assert!(state.poll_ui(published, UiFormat::Transfers).1.is_none());
         state.update_hud(|s| s.session.rtt_ms = 9);
+        assert_eq!(
+            storage,
+            state.lock().session.file_transfer.transfers.as_ptr()
+        );
         let (current, data) = state.poll_ui(base, UiFormat::Transfers);
         let data = data.unwrap();
         let v: serde_json::Value = serde_json::from_str(&data).unwrap();
@@ -1872,6 +1968,8 @@ mod revision_tests {
                 .contains("transfers")
         );
         state.publish_transfers(vec![]);
+        assert!(state.lock().session.file_transfer.transfers.0.is_none());
+        assert_eq!(held.session.file_transfer.transfers[0].name, "example.bin");
         assert!(
             state
                 .poll_ui(current, UiFormat::Transfers)
@@ -1891,6 +1989,57 @@ mod revision_tests {
                 .unwrap()
                 .contains("deviceId")
         );
+    }
+
+    #[test]
+    fn hud_patch_carries_independent_frame_times_and_clears_missing_values() {
+        let state = AppState::default();
+        state.update(|s| {
+            s.session.display_report = DisplayReport {
+                seq: 1,
+                display_id: Some(0),
+                width: 2560,
+                height: 1440,
+                message: String::new(),
+            };
+            s.session.width = 1280;
+            s.session.height = 720;
+        });
+        let (rev, full) = state.ui_json_since(0);
+        let value: serde_json::Value = serde_json::from_str(&full.unwrap()).unwrap();
+        assert_eq!(value["session"]["displayReport"]["displayId"], 0);
+        assert_eq!(value["session"]["displayReport"]["width"], 2560);
+        assert_eq!(value["session"]["width"], 1280);
+        state.update_hud(|s| {
+            s.session.frame_stats = FrameStats {
+                network_seq: 12,
+                video_seq: 23,
+                decode_p50_ns: Some(40_000_000),
+                decode_samples: 120,
+                render_p50_ns: Some(0),
+                render_samples: 2,
+                ..FrameStats::default()
+            };
+        });
+        let (rev, patch) = state.ui_json_since(rev);
+        let value: serde_json::Value = serde_json::from_str(&patch.unwrap()).unwrap();
+        let stats = &value["hud"]["frameStats"];
+        assert_eq!(stats["decodeP50Ns"], 40_000_000);
+        assert_eq!(stats["decodeSamples"], 120);
+        assert_eq!(stats["renderP50Ns"], 0);
+        assert_eq!(stats["renderSamples"], 2);
+        assert!(stats["captureToRecvP50Ns"].is_null());
+        assert!(value["hud"].get("displayReport").is_none());
+        state.update_hud(|s| s.session.frame_stats.network_seq += 1);
+        let (rev, patch) = state.ui_json_since(rev);
+        let value: serde_json::Value = serde_json::from_str(&patch.unwrap()).unwrap();
+        assert_eq!(value["hud"]["frameStats"]["videoSeq"], 23);
+        assert_eq!(value["hud"]["frameStats"]["networkSeq"], 13);
+        state.update_hud(|s| s.session.frame_stats = FrameStats::default());
+        let value: serde_json::Value =
+            serde_json::from_str(&state.ui_json_since(rev).1.unwrap()).unwrap();
+        assert!(value["hud"]["frameStats"]["decodeP50Ns"].is_null());
+        assert_eq!(value["hud"]["frameStats"]["videoSeq"], 0);
     }
 
     #[test]

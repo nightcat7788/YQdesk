@@ -6,20 +6,26 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var mediaEngine: YqAndroidMediaEngine? = null
+    private var mediaChannel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        val engine = YqAndroidMediaEngine(this, flutterEngine.renderer)
-        mediaEngine = engine
-        MethodChannel(
+        val channel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "com.yqdesk/video_texture",
-        ).setMethodCallHandler(engine)
+        )
+        val engine = YqAndroidMediaEngine(this, flutterEngine.renderer, channel)
+        mediaEngine = engine
+        mediaChannel = channel
+        channel.setMethodCallHandler(engine)
     }
 
-    override fun onDestroy() {
-        mediaEngine?.disposeMedia()
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        // Release the TextureRegistry entry before Flutter detaches its JNI.
+        mediaChannel?.setMethodCallHandler(null)
+        mediaChannel = null
+        mediaEngine?.close()
         mediaEngine = null
-        super.onDestroy()
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 }

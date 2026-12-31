@@ -5,6 +5,7 @@
 //! - Controlled side: bounded `FEATURE_FILE_TRANSFER` wait + `FileEngine`
 //!   control & stream pumps mirroring `crates/yq-app-desktop/src/controlled.rs`.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -258,15 +259,53 @@ fn map_transfer_view(
     }
 }
 
+// Keep recent back navigation per pane without retaining every directory
+// visited during a long remote session. Account for long peer paths by bytes.
+const HISTORY_PATHS: usize = 128;
+const HISTORY_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct BrowseHistory {
+    paths: std::collections::VecDeque<Box<str>>,
+    bytes: usize,
+}
+
+impl BrowseHistory {
+    fn push(&mut self, path: String) {
+        if path.len() > HISTORY_BYTES {
+            return;
+        }
+        while self.paths.len() >= HISTORY_PATHS || self.bytes + path.len() > HISTORY_BYTES {
+            if let Some(old) = self.paths.pop_front() {
+                self.bytes -= old.len();
+            }
+        }
+        self.bytes += path.len();
+        self.paths.push_back(path.into_boxed_str());
+    }
+
+    fn pop(&mut self) -> Option<String> {
+        let path = self.paths.pop_back()?;
+        self.bytes -= path.len();
+        Some(path.into_string())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct FileHostShared {
     local_path: String,
-    local_history: Vec<String>,
+    local_history: BrowseHistory,
     remote_path: String,
-    remote_history: Vec<String>,
+    remote_history: BrowseHistory,
     pending_remote_push: Option<String>,
     notices: Vec<TransferItemSnapshot>,
     resume_registry: TransferResumeRegistry,
+    preparing: BTreeMap<TransferId, (TransferView, tokio::task::JoinHandle<()>)>,
+    pull_dispatch: Vec<tokio::task::JoinHandle<()>>,
     paused: Vec<(TransferView, TransferSource)>,
 }
 
@@ -499,12 +538,8 @@ impl ControllerFileHost {
     /// disconnect so `controller_host.rs` can seamlessly resume them after
     /// reconnect (preserving `.part.yq` and `tree_sync` checkpoints).
     pub fn take_incomplete_sources_for_reconnect(&self) -> ReconnectTransfers {
-        let views = self
-            .engine
-            .as_deref()
-            .map(FileEngine::snapshot)
-            .unwrap_or_default();
         let mut shared = lock_shared(&self.shared);
+        let views = tracked_views(&shared, self.engine.as_deref());
         let mut out = ReconnectTransfers {
             paused: shared.paused.clone(),
             automatic: self.pending_reconnect_resume.clone(),
@@ -727,9 +762,17 @@ impl ControllerFileHost {
                     return;
                 }
                 if let (Some(engine), Some(tid)) = (self.engine.as_ref(), decode_transfer_id(&id)) {
-                    lock_shared(&self.shared)
-                        .resume_registry
-                        .mark_cancelled(tid);
+                    let preparing = {
+                        let mut shared = lock_shared(&self.shared);
+                        shared.resume_registry.mark_cancelled(tid);
+                        shared.preparing.remove(&tid)
+                    };
+                    if let Some((_, task)) = preparing {
+                        task.abort();
+                        // A send can already be entering the engine. Wait for
+                        // its future to stop before checking the real id.
+                        let _ = task.await;
+                    }
                     engine.cancel(tid);
                     reconcile_transfers(&self.state, &self.shared, Some(engine));
                     if let Some(cb) = &self.clipboard {
@@ -795,15 +838,16 @@ impl ControllerFileHost {
             if remote_path.is_empty() {
                 continue;
             }
+            let pull = engine.prepare_pull(remote_path);
             lock_shared(&self.shared)
                 .resume_registry
-                .record_pending_pull(remote_path.clone());
+                .record_pending_pull(Arc::clone(&pull));
             let engine = Arc::clone(&engine);
             let state = Arc::clone(&self.state);
             let shared = Arc::clone(&self.shared);
             let notice_seq = Arc::clone(&self.notice_seq);
-            tokio::spawn(async move {
-                if let Err(err) = engine.pull(remote_path).await {
+            let task = tokio::spawn(async move {
+                if let Err(err) = engine.send_pull(pull).await {
                     let msg = format!("拉取远端文件失败：{err}");
                     push_notice(
                         &state,
@@ -815,6 +859,9 @@ impl ControllerFileHost {
                     );
                 }
             });
+            let mut shared = lock_shared(&self.shared);
+            shared.pull_dispatch.retain(|job| !job.is_finished());
+            shared.pull_dispatch.push(task);
         }
     }
 
@@ -924,22 +971,39 @@ impl ControllerFileHost {
             let state = Arc::clone(&self.state);
             let shared = Arc::clone(&self.shared);
             let notice_seq = Arc::clone(&self.notice_seq);
-            tokio::spawn(async move {
-                let res = if is_dir {
-                    engine.offer_directory(target_path.clone()).await
-                } else {
-                    engine.offer(target_path.clone()).await
-                };
+            let (tid, offer) = engine.prepare_send(target_path.clone(), is_dir);
+            let preparing = TransferView {
+                id: tid,
+                dir: Direction::Send,
+                name: target_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                size: 0,
+                done: 0,
+                state: TransferState::Waiting,
+                error: None,
+                local_path: None,
+                queue_seq: u64::MAX,
+                is_folder: is_dir,
+            };
+            let mut guard = lock_shared(&self.shared);
+            guard
+                .resume_registry
+                .record_send(tid, target_path, is_dir, mount_clipboard);
+            let task = tokio::spawn(async move {
+                let res = offer.await;
+                // Keep a closed connection's source until the disconnect
+                // snapshot has picked it up. Old tasks cannot publish into
+                // a new session after cancellation or teardown.
+                if matches!(res, Err(yq_core::file::FileError::Closed))
+                    || lock_shared(&shared).preparing.remove(&tid).is_none()
+                {
+                    return;
+                }
                 match res {
-                    Ok(tid) => {
-                        lock_shared(&shared).resume_registry.record_send(
-                            tid,
-                            target_path,
-                            is_dir,
-                            mount_clipboard,
-                        );
-                        reconcile_transfers(&state, &shared, Some(&engine));
-                    }
+                    Ok(_) => reconcile_transfers(&state, &shared, Some(&engine)),
                     Err(err) => {
                         let msg = if is_dir {
                             format!("发送文件夹失败：{err}")
@@ -957,7 +1021,9 @@ impl ControllerFileHost {
                     }
                 }
             });
+            guard.preparing.insert(tid, (preparing, task));
         }
+        reconcile_transfers(&self.state, &self.shared, Some(&engine));
     }
 
     fn spawn_local_browse(&self, dir: PathBuf, record_history: bool) {
@@ -1009,6 +1075,15 @@ impl ControllerFileHost {
     /// Aborts all file-engine pumps and releases the engine cleanly.
     pub fn teardown(&mut self) {
         self.local_browse_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut shared = lock_shared(&self.shared);
+            for (_, (_, task)) in std::mem::take(&mut shared.preparing) {
+                task.abort();
+            }
+            for task in shared.pull_dispatch.drain(..) {
+                task.abort();
+            }
+        }
         for pump in self.pumps.drain(..) {
             pump.abort();
         }
@@ -1105,16 +1180,28 @@ fn push_notice(
     reconcile_transfers(state, shared, engine);
 }
 
+/// The engine may publish a real row before the preparing task returns.
+/// Prefer that row and take both snapshots under the same host lock.
+fn tracked_views(shared: &FileHostShared, engine: Option<&FileEngine>) -> Vec<TransferView> {
+    let mut views = engine.map(FileEngine::snapshot).unwrap_or_default();
+    for (tid, (view, _)) in &shared.preparing {
+        if !views.iter().any(|v| &v.id == tid) {
+            views.push(view.clone());
+        }
+    }
+    views
+}
+
 fn reconcile_transfers(
     state: &Arc<AppState>,
     shared: &Arc<Mutex<FileHostShared>>,
     engine: Option<&FileEngine>,
 ) {
-    let mut views = engine.map(FileEngine::snapshot).unwrap_or_default();
-    views.sort_by_key(|v| v.queue_seq);
     let peer_ultra = engine.is_some_and(|e| e.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER));
     let rows = {
         let mut guard = lock_shared(shared);
+        let mut views = tracked_views(&guard, engine);
+        views.sort_by_key(|v| v.queue_seq);
         guard.resume_registry.bind_views(&views);
         let mut rows = guard.notices.clone();
         rows.extend(
@@ -1125,7 +1212,11 @@ fn reconcile_transfers(
         );
         rows.extend(views.iter().map(|v| {
             let has_retry = guard.resume_registry.has_source(&v.id);
-            map_transfer_view(v, peer_ultra, has_retry)
+            let mut row = map_transfer_view(v, peer_ultra, has_retry);
+            if guard.preparing.contains_key(&v.id) && v.state == TransferState::Waiting {
+                row.state_label = "准备中".to_owned();
+            }
+            row
         }));
         rows
     };

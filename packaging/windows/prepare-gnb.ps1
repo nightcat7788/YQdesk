@@ -1,31 +1,41 @@
 #Requires -Version 7.0
 <#
-Prepare or verify the nine pinned x64 package inputs without executing them.
-  Local publisher: -SourceArchive <original source zip> -BinaryDirectory <four EXEs> -ExportBundle <new zip>
-  Clean CI: -BundlePath <exported zip> or -BundleUrl <HTTPS location of that zip>
-  Offline: -VerifyOnly [-OutputDirectory <assembled gnb directory>]
-
-The original developer archive contains private runtime configuration.
-Never publish that archive or copy it to CI. Only export the filtered bundle.
+Prepare or verify the pinned x64 runtime. Never provide engine source to this tool.
+  Local: -BinaryDirectory <four EXEs> [-CacheDirectory <GPL and Wintun>] [-ExportBundle <new zip>]
+  Clean CI: -BundlePath <runtime zip> or -BundleUrl <HTTPS location>
+  Offline: -VerifyOnly [-OutputDirectory <runtime directory>]
 Existing mismatched files are never replaced. Use a separate OutputDirectory
 when preparing a different build.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Local')]
 param(
-    [Parameter(ParameterSetName = 'Local')][string]$SourceArchive,
     [Parameter(ParameterSetName = 'Local')][string]$BinaryDirectory,
     [Parameter(ParameterSetName = 'Local')][string]$CacheDirectory,
     [Parameter(Mandatory, ParameterSetName = 'Bundle')][string]$BundlePath,
     [Parameter(Mandatory, ParameterSetName = 'Download')][uri]$BundleUrl,
     [Parameter(Mandatory, ParameterSetName = 'Verify')][switch]$VerifyOnly,
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../../vendor/gnb-win64'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../../vendor/gnb-win64-1.7.0-winthreads'),
     [string]$ExportBundle
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $lock = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'gnb-win64.json') | ConvertFrom-Json -AsHashtable
 $files = $lock.files
+# A lockfile update may change a digest but may never introduce another file.
+$runtime = 'gnb.exe','gnb_ctl.exe','gnb_crypto.exe','gnb_es.exe','wintun.dll','LICENSE.txt','WINTUN-LICENSE.txt','NOTICE.txt'
+if ($files.Count -ne $runtime.Count -or @($runtime | Where-Object { $_ -cnotin $files.Keys }).Count) {
+    throw 'Invalid GNB runtime allowlist'
+}
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory, $PWD.Path)
+if (Test-Path -LiteralPath $OutputDirectory) {
+    foreach ($item in Get-ChildItem -LiteralPath $OutputDirectory -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked runtime material' }
+        if ($item.PSIsContainer -and $item.Name -ceq '.sources') { continue }
+        if ($item.PSIsContainer -or $item.Name -cnotin $runtime) {
+            throw "Unexpected GNB runtime material: $($item.Name). Isolate legacy caches before building."
+        }
+    }
+}
 if (!$BinaryDirectory) { $BinaryDirectory = $OutputDirectory }
 if (!$CacheDirectory) { $CacheDirectory = Join-Path $OutputDirectory '.sources' }
 
@@ -60,32 +70,7 @@ function Add-GnbZipFile($Zip, [string]$Name, [IO.Stream]$Source) {
     try { $Source.CopyTo($stream) } finally { $stream.Dispose() }
 }
 
-function New-GnbSourceZip([string]$InputZip, [string]$License, [string]$OutputZip) {
-    # The original archive includes sample identities, private keys, and editor
-    # state. Only the pinned Windows build inputs may leave the local machine.
-    $inputArchive = [IO.Compression.ZipFile]::OpenRead($InputZip)
-    try {
-        $entries = $inputArchive.Entries | Where-Object {
-            $_.FullName -cmatch '^gnb/(version|Makefile[.](inc|mingw_x86_64)|(src|libs)/[A-Za-z0-9_./-]+([.](c|h|rc|manifest|md|txt)|/(README|VERSION|LICENSE)))$'
-        }
-        $zip = [IO.Compression.ZipFile]::Open($OutputZip, 'Create')
-        try {
-            foreach ($entry in $entries) {
-                $stream = $entry.Open()
-                try { Add-GnbZipFile $zip $entry.FullName $stream } finally { $stream.Dispose() }
-            }
-            $stream = [IO.File]::OpenRead($License)
-            try { Add-GnbZipFile $zip 'gnb/LICENSE' $stream } finally { $stream.Dispose() }
-        } finally { $zip.Dispose() }
-    } finally { $inputArchive.Dispose() }
-}
-
 function New-GnbLocalFiles([string]$Stage) {
-    if (!$SourceArchive) {
-        throw 'An empty cache needs -BundlePath or -BundleUrl. For local preparation use -SourceArchive and -BinaryDirectory.'
-    }
-    $original = (Resolve-Path -LiteralPath $SourceArchive).Path
-    Assert-GnbFile $original $lock.opengnb.sourceSha256
     foreach ($name in $files.Keys | Where-Object { $_ -like '*.exe' }) {
         Copy-Item -LiteralPath (Join-Path $BinaryDirectory $name) -Destination $Stage
     }
@@ -109,33 +94,7 @@ function New-GnbLocalFiles([string]$Stage) {
         Copy-GnbZipEntry $zip 'wintun/LICENSE.txt' (Join-Path $Stage 'WINTUN-LICENSE.txt')
         Copy-GnbZipEntry $zip 'wintun/bin/amd64/wintun.dll' (Join-Path $Stage 'wintun.dll')
     } finally { $zip.Dispose() }
-    New-GnbSourceZip $original $license (Join-Path $Stage 'opengnb-source.zip')
-    $notice = @'
-YQdesk Windows component notes
-
-OpenGNB Dev 1.7.0 (protocol 1.7.0)
-Copyright (C) 2019 gnbdev
-Project: https://github.com/opengnb/opengnb
-The four Windows executables are project-supplied development binaries.
-No upstream Windows release or byte-for-byte rebuild is claimed.
-The project-supplied 2026-12-25 source snapshot declares GPL-3.0-or-later
-in src/gnb_version.h. See LICENSE.txt for the full GPL version 3 text.
-
-opengnb-source.zip includes the unmodified Windows build inputs, bundled
-library sources and notices under gnb/libs, and a copy of the GPL.
-It excludes runtime configurations, identities, and editor metadata.
-From the extracted gnb directory on a Linux host with GNU Make and
-MinGW-w64 for x86_64, the included build recipe is:
-  make -f Makefile.mingw_x86_64 CC=x86_64-w64-mingw32-gcc WINDRES=x86_64-w64-mingw32-windres
-The source archive does not include the separately distributed driver.
-
-Wintun 0.14.1 for AMD64
-Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
-https://www.wintun.net/builds/wintun-0.14.1.zip
-The unmodified signed wintun.dll is provided under the Prebuilt Binaries
-License in WINTUN-LICENSE.txt, copied directly from the official archive.
-'@
-    [IO.File]::WriteAllText((Join-Path $Stage 'NOTICE.txt'), $notice.Replace("`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'notices/OpenGNB.txt') -Destination (Join-Path $Stage 'NOTICE.txt')
 }
 
 # First check every existing material, including on partial-cache recovery.
@@ -146,7 +105,7 @@ foreach ($name in $files.Keys) {
     else { $missing += $name }
 }
 
-if ($missing.Count -or $BundlePath -or $BundleUrl -or $SourceArchive) {
+if ($missing.Count -or $BundlePath -or $BundleUrl) {
     $stage = Join-Path ([IO.Path]::GetTempPath()) ("yqdesk-gnb-" + [guid]::NewGuid())
     [void][IO.Directory]::CreateDirectory($stage)
     try {
@@ -157,7 +116,7 @@ if ($missing.Count -or $BundlePath -or $BundleUrl -or $SourceArchive) {
         if ($BundlePath) {
             $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $BundlePath).Path)
             try {
-                if ($zip.Entries.Count -ne $files.Count) { throw 'Expected only the nine pinned GNB files in the bundle.' }
+                if ($zip.Entries.Count -ne $files.Count) { throw 'Expected only the eight pinned runtime files. Legacy source bundles are forbidden.' }
                 foreach ($name in $files.Keys) {
                     Copy-GnbZipEntry $zip $name (Join-Path $stage $name)
                 }

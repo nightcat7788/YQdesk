@@ -22,8 +22,15 @@ if (!$IsccPath) { throw 'Install Inno Setup 6 or specify -IsccPath.' }
 $IsccPath = (Get-Item -LiteralPath $IsccPath).FullName
 
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../packaging/windows/yqdesk.iss')
+if ($source -notmatch '(?m)^UsePreviousTasks=no\r?$' -or
+    $source -notmatch '(?m)^Name: "installservice";.*Flags: unchecked checkablealone; Check: CanInstallService\r?$' -or
+    $source -notmatch '(?m)^Name: "installservice\\allowlanudp";.*Flags: unchecked dontinheritcheck; Check: CanInstallService\r?$' -or
+    $source -notmatch '(?m)^Name: "allowlanudp";.*Flags: unchecked; Check: HasManagedService\r?$') {
+    throw 'Windows Firewall tasks must require separate consent, including on upgrade.'
+}
 $routines = @(
-    'CanInstallService', 'CheckInstallVersion', 'PrepareFileChange', 'RunServiceCommand', 'RestorePendingService',
+    'CanInstallService', 'CheckInstallVersion', 'ManagedPathMatches', 'ManagedServiceMatches', 'HasManagedService',
+    'PrepareFileChange', 'CheckFileChangeReady', 'RunServiceCommand', 'RestorePendingService', 'UpdateLanFirewall',
     'PrepareToInstall', 'CurStepChanged', 'DeinitializeSetup', 'GetCustomSetupExitCode',
     'CurUninstallStepChanged'
 )
@@ -33,7 +40,7 @@ foreach ($stub in @(
     'IsAdminInstallMode', 'RegKeyExists', 'RegQueryStringValue', 'HKLM', 'HKA', 'CurrentServiceState',
     'FileExists', 'GetVersionNumbersString', 'Sleep',
     'CloseTrayClient', 'CheckFileLocks', 'ExpandConstant', 'Exec', 'SysErrorMessage',
-    'WizardIsTaskSelected', 'DirExists', 'SuppressibleMsgBox', 'Abort', 'Log'
+    'WizardIsTaskSelected', 'WizardSilent', 'LanFirewallCode', 'DirExists', 'SuppressibleMsgBox', 'Abort', 'Log'
 )) { $replace[$stub] = 'Fixture' + $stub }
 
 # Fail closed on new calls, preprocessor directives, code sections, and imports.
@@ -41,12 +48,12 @@ foreach ($stub in @(
 $allowed = @(
     'function','procedure','var','begin','end','if','then','else','and','or','not',
     'True','False','Exit','Result','String','Boolean','Cardinal','Integer','CompareText','IntToStr',
-    'ServiceExe','RestartPending','ServiceFailed','ServiceKey','ServiceRunning','ServiceStopped',
+    'ServiceExe','RestartPending','ServiceFailed','ServiceKey','ServiceRunning','ServiceStopped','LanRuleFailed','RemoveRule',
     'ServiceStopPending','Attempt','for','to','do','Break',
     'Display','Location','Runner','RegisteredRunner','FileVersion','Normalized','Incoming','IncomingVersion','IncomingDisplay',
     'Installed','ExistingFile','Int64','Legacy','Known','InstallKey','SyncFailed',
     'Pos','Copy','Length','StringChangeEx','AddBackslash','StrToVersion','VersionToStr','ComparePackedVersion',
-    'ResultCode','State','ImagePath','Exe','Params','ExpectedState','NeedsRestart','ErrorText',
+    'ResultCode','State','ImagePath','Exe','Params','ExpectedState','NeedsRestart','ErrorText','FinalAttempt',
     'CurStep','TSetupStep','ssPostInstall','CurUninstallStep','TUninstallStep','usUninstall',
     'SW_HIDE','ewWaitUntilTerminated','mbError','MB_OK','IDOK'
 )
@@ -101,11 +108,13 @@ const
   ServiceStopPending = 3;
   ServiceRunning = 4;
   SystemExe = 'mock system folder\service.exe';
+  FixtureLanFirewallCode = 'MOCK ONLY';
   Profile = 'mock profile\YQdesk';
 var
   RestartPending, ServiceFailed: Boolean;
   ServiceExe: String;
   FixtureIsAdminInstallMode, Selected, Seed, Registered, Aborted: Boolean;
+  FixtureWizardSilent, FreshLanSelected, ExistingLanSelected, LanRuleFailed: Boolean;
   Current, LockChecks, Dialogs, TrayChecks, Waits: Integer;
   RecordVersion, RegisteredDirectory, OldVersion, DestinationVersion, VersionLog: String;
   AppExe, RegisteredPath, TrayError, LockError, FailedCommand, IgnoreCommand, LaunchError: String;
@@ -171,14 +180,24 @@ end;
 
 procedure FixtureSleep(Milliseconds: Integer);
 begin
-  Require((Current = ServiceStopPending) and (Milliseconds = 250), 'unexpected wait');
+  Require(Milliseconds = 250, 'unexpected poll period');
+  Require((Current = ServiceStopPending) or ((Current = ServiceStopped) and Registered and
+    ((IgnoreCommand = 'uninstall') or (FailedCommand = 'delayed removal'))), 'unexpected wait');
   Waits := Waits + 1;
   if FailedCommand = 'pending stop' then Current := ServiceStopped;
+  if (FailedCommand = 'delayed removal') and (Waits = 2) then
+  begin
+    Registered := False;
+    Current := 0;
+  end;
 end;
 
 function FixtureCloseTrayClient: String;
 begin
   TrayChecks := TrayChecks + 1;
+  if FailedCommand = 'service started during quit' then Current := ServiceRunning;
+  if FailedCommand = 'service stopped during quit' then Current := ServiceStopped;
+  if FailedCommand = 'redirect during quit' then RegisteredPath := 'other';
   Result := TrayError;
 end;
 
@@ -186,12 +205,17 @@ function FixtureCheckFileLocks: String;
 begin
   LockChecks := LockChecks + 1;
   Require(Current <> ServiceRunning, 'checking files before stop');
+  if FailedCommand = 'restart during locks' then Current := ServiceRunning;
+  if FailedCommand = 'redirect during locks' then RegisteredPath := 'other';
+  if FailedCommand = 'registration during locks' then Registered := True;
   Result := LockError;
 end;
 
 function FixtureExpandConstant(Value: String): String;
 begin
   if Value = '{commonpf64}\YQdesk\yq-service.exe' then Result := SystemExe
+  else if Value = '{sys}\WindowsPowerShell\v1.0\powershell.exe' then Result := 'mock powershell'
+  else if Value = '{sys}' then Result := 'mock native system'
   else if Value = '{app}\yq-service.exe' then Result := AppExe
   else if Value = '{app}\yqdesk_flutter.exe' then Result := 'target\yqdesk_flutter.exe'
   else if Value = '{localappdata}\YQdesk' then Result := Profile
@@ -200,20 +224,40 @@ end;
 
 function FixtureDirExists(Value: String): Boolean;
 begin
+  Require(not Registered, 'upgrade must not consult the installing administrator profile');
   Require(Value = Profile, 'unexpected seed path');
   Result := Seed;
 end;
 
 function FixtureWizardIsTaskSelected(Name: String): Boolean;
 begin
-  Require(Name = 'installservice', 'unexpected task');
-  Result := Selected;
+  if Name = 'installservice' then Result := Selected
+  else if Name = 'installservice\allowlanudp' then Result := FreshLanSelected
+  else if Name = 'allowlanudp' then Result := ExistingLanSelected
+  else RaiseException('unexpected task');
 end;
 
 function FixtureExec(FileName, Args, WorkDir: String; Show: Integer; Wait: TExecWait; var Code: Integer): Boolean;
 var
   Command: String;
 begin
+  if FileName = 'mock powershell' then
+  begin
+    Require(FixtureIsAdminInstallMode and (Show = SW_HIDE) and (Wait = ewWaitUntilTerminated) and
+      (WorkDir = 'mock native system'), 'firewall command mode');
+    if Registered then
+    begin
+      Require(not FixtureWizardSilent and (FreshLanSelected or ExistingLanSelected), 'missing firewall consent');
+      Command := 'Enable';
+    end
+    else Command := 'Remove';
+    Require(Args = '-NoLogo -NoProfile -NonInteractive -Command "& { MOCK ONLY} -' + Command + '"', 'firewall arguments');
+    Commands := Commands + Command + ';';
+    Code := 0;
+    if FailedCommand = Command then Code := 1;
+    Result := LaunchError <> Command;
+    Exit;
+  end;
   Require((Show = SW_HIDE) and (Wait = ewWaitUntilTerminated) and (WorkDir = ''), 'command mode');
   Command := Args;
   if Pos('install', Args) = 1 then
@@ -223,7 +267,7 @@ begin
     else Require(Args = 'install', 'unexpected seed argument');
     Command := 'install';
   end;
-  if (Command = 'sync') or (Command = 'install') then Require(FileName = AppExe, 'client executable')
+  if (Command = 'upgrade-binaries') or (Command = 'install') then Require(FileName = AppExe, 'client executable')
   else Require(FileName = SystemExe, 'service executable');
   Commands := Commands + Command + ';';
   if LaunchError = Command then begin Code := 2; Result := False; Exit; end;
@@ -237,10 +281,16 @@ begin
     Exit;
   end;
   if (FailedCommand = 'late stop') and (Command = 'stop') then Code := 1;
+  if (FailedCommand = 'delayed removal') and (Command = 'uninstall') then Exit;
+  if (FailedCommand = 'unreadable after stop') and (Command = 'stop') then
+  begin
+    Current := 0;
+    Exit;
+  end;
   if IgnoreCommand = Command then Exit;
   if Command = 'stop' then Current := ServiceStopped
   else if Command = 'start' then Current := ServiceRunning
-  else if Command = 'sync' then Require(Current = ServiceStopped, 'sync while running')
+  else if Command = 'upgrade-binaries' then Require(Current = ServiceStopped, 'upgrade while running')
   else if Command = 'install' then begin Current := ServiceRunning; Registered := True; end
   else if Command = 'uninstall' then
   begin
@@ -258,7 +308,7 @@ end;
 
 function FixtureSuppressibleMsgBox(Text: String; Kind: TMsgBoxType; Buttons, DefaultButton: Integer): Integer;
 begin
-  if FailedCommand = 'sync' then Require(Current = ServiceRunning, 'sync dialog before restore');
+  if FailedCommand = 'upgrade-binaries' then Require(Current = ServiceRunning, 'upgrade dialog before restore');
   Dialogs := Dialogs + 1;
   Result := DefaultButton;
 end;
@@ -279,6 +329,10 @@ begin
   Current := State;
   Registered := State <> 0;
   FixtureIsAdminInstallMode := True;
+  FixtureWizardSilent := False;
+  FreshLanSelected := False;
+  ExistingLanSelected := False;
+  LanRuleFailed := False;
   Selected := False;
   Seed := False;
   Aborted := False;
@@ -503,6 +557,78 @@ begin
   Require((LockChecks = 0) and (Waits = 20), 'unbounded stop or changed files');
   FinishCase('stop;', ServiceStopPending);
 
+  ResetCase('slow stop finishes before retry', ServiceRunning);
+  FailedCommand := 'stuck stop';
+  Require((TryPrepare <> '') and RestartPending, 'lost late restart intent');
+  Current := ServiceStopped;
+  FailedCommand := '';
+  CompleteSetup(0);
+  FinishCase('stop;start;', ServiceRunning);
+
+  ResetCase('slow stop finishes as setup closes', ServiceRunning);
+  FailedCommand := 'stuck stop';
+  Require((TryPrepare <> '') and (Waits = 20), 'stop deadline changed');
+  SpecDeinitializeSetup;
+  Require(not RestartPending, 'teardown skipped bounded start command');
+  FinishCase('stop;start;', ServiceRunning);
+
+  ResetCase('delayed stop followed by a new version block', ServiceRunning);
+  FailedCommand := 'stuck stop';
+  Require(TryPrepare <> '', 'pending stop accepted');
+  Current := ServiceStopped;
+  RecordVersion := '0.5.0+7';
+  Require(TryPrepare <> '', 'newer registration overwritten');
+  Require((LockChecks = 0) and not RestartPending, 'did not recover before version prompt');
+  FinishCase('stop;start;', ServiceRunning);
+
+  ResetCase('SCM unavailable after stop then readable on cancellation', ServiceRunning);
+  FailedCommand := 'unreadable after stop';
+  Require((TryPrepare <> '') and (LockChecks = 0), 'continued with unknown state');
+  Current := ServiceStopped;
+  SpecDeinitializeSetup;
+  FinishCase('stop;start;', ServiceRunning);
+
+  ResetCase('manual recovery during stop prompt', ServiceRunning);
+  FailedCommand := 'stuck stop';
+  Require(TryPrepare <> '', 'pending stop accepted');
+  Current := ServiceRunning;
+  SpecDeinitializeSetup;
+  Require(not RestartPending, 'manual recovery ignored');
+  FinishCase('stop;', ServiceRunning);
+
+  ResetCase('registration redirected during retry prompt', ServiceRunning);
+  FailedCommand := 'stuck stop';
+  Require(TryPrepare <> '', 'pending stop accepted');
+  Current := ServiceStopped;
+  RegisteredPath := 'other';
+  Require(TryPrepare <> '', 'redirected registration accepted');
+  SpecDeinitializeSetup;
+  Require(LockChecks = 0, 'changed files after service redirect');
+  FinishCase('stop;', ServiceStopped);
+
+  ResetCase('registration removed during retry prompt', ServiceRunning);
+  FailedCommand := 'stuck stop';
+  Require(TryPrepare <> '', 'pending stop accepted');
+  Current := 0;
+  Registered := False;
+  Require(TryPrepare <> '', 'missing registration accepted');
+  SpecDeinitializeSetup;
+  Require(LockChecks = 0, 'changed files without service registration');
+  FinishCase('stop;', 0);
+
+  ResetCase('lock recovery fails then retry succeeds', ServiceRunning);
+  LockError := 'busy';
+  FailedCommand := 'start';
+  Require(TryPrepare = LockError, 'ignored lock failure');
+  Require(RestartPending and (SpecGetCustomSetupExitCode = 10), 'missed recovery failure');
+  LockError := '';
+  FailedCommand := '';
+  Require(TryPrepare = '', 'failed to retry installation');
+  Require(LockChecks = 2, 'skipped second lock check');
+  SpecCurStepChanged(ssPostInstall);
+  Require((SpecGetCustomSetupExitCode = 0) and not RestartPending, 'stale failure after recovery');
+  FinishCase('stop;start;start;', ServiceRunning);
+
   ResetCase('ordinary user lock does not manage service', 0);
   FixtureIsAdminInstallMode := False;
   LockError := 'busy';
@@ -532,23 +658,75 @@ begin
   Require(TryPrepare = TrayError, 'client ignored');
   FinishCase('', ServiceRunning);
 
-  ResetCase('custom client path', ServiceRunning);
+  ResetCase('service started while closing tray', ServiceStopped);
+  FailedCommand := 'service started during quit';
+  Require((TryPrepare <> '') and (LockChecks = 0), 'continued after unexpected start');
+  FinishCase('', ServiceRunning);
+
+  ResetCase('manual stop while closing tray', ServiceRunning);
+  FailedCommand := 'service stopped during quit';
+  Require((TryPrepare <> '') and (LockChecks = 0), 'ignored manual stop');
+  SpecDeinitializeSetup;
+  FinishCase('', ServiceStopped);
+
+  ResetCase('service redirected while closing tray', ServiceRunning);
+  FailedCommand := 'redirect during quit';
+  Require((TryPrepare <> '') and (LockChecks = 0), 'continued after redirect');
+  FinishCase('', ServiceRunning);
+
+  ResetCase('service already restarted during lock check', ServiceRunning);
+  FailedCommand := 'restart during locks';
+  Require((TryPrepare <> '') and (LockChecks = 1), 'upgraded a running service');
+  Require(not RestartPending, 'attempted duplicate service restart');
+  FinishCase('stop;', ServiceRunning);
+
+  ResetCase('new registration during lock check', 0);
+  FailedCommand := 'registration during locks';
+  Require((TryPrepare <> '') and (LockChecks = 1), 'ignored concurrent registration');
+  FinishCase('', 0);
+
+  ResetCase('uninstall registration changed during lock check', ServiceRunning);
+  FailedCommand := 'redirect during locks';
+  SpecCurUninstallStepChanged(usUninstall);
+  Require(Aborted and Registered and (LockChecks = 1), 'removed changed service');
+  FinishCase('stop;', ServiceStopped);
+
+  ResetCase('custom client path with another administrator profile', ServiceRunning);
   AppExe := 'alternate client\service.exe';
   Seed := True;
   CompleteSetup(0);
-  FinishCase('stop;sync;start;', ServiceRunning);
+  FinishCase('stop;upgrade-binaries;start;', ServiceRunning);
 
   ResetCase('custom client stopped', ServiceStopped);
   AppExe := 'alternate client\service.exe';
+  Seed := True;
   CompleteSetup(0);
-  FinishCase('sync;', ServiceStopped);
+  FinishCase('upgrade-binaries;', ServiceStopped);
 
-  ResetCase('failed sync still restores', ServiceRunning);
+  ResetCase('failed binary upgrade still restores', ServiceRunning);
   AppExe := 'alternate client\service.exe';
-  FailedCommand := 'sync';
+  FailedCommand := 'upgrade-binaries';
   CompleteSetup(10);
-  Require(Dialogs = 1, 'sync failure hidden');
-  FinishCase('stop;sync;start;', ServiceRunning);
+  Require(Dialogs = 1, 'upgrade failure hidden');
+  FinishCase('stop;upgrade-binaries;start;', ServiceRunning);
+
+  ResetCase('service redirected before upgrade', ServiceRunning);
+  AppExe := 'alternate client\service.exe';
+  Require(TryPrepare = '', 'prepare failed');
+  RegisteredPath := 'other';
+  SpecCurStepChanged(ssPostInstall);
+  Require((SpecGetCustomSetupExitCode = 10) and (Dialogs = 1), 'redirected service not reported');
+  SpecDeinitializeSetup;
+  FinishCase('stop;', ServiceStopped);
+
+  ResetCase('service manually started before upgrade', ServiceStopped);
+  AppExe := 'alternate client\service.exe';
+  Require(TryPrepare = '', 'prepare failed');
+  Current := ServiceRunning;
+  SpecCurStepChanged(ssPostInstall);
+  Require((SpecGetCustomSetupExitCode = 10) and (Dialogs = 1), 'concurrent start not reported');
+  SpecDeinitializeSetup;
+  FinishCase('', ServiceRunning);
 
   ResetCase('uninstall not confirmed', ServiceRunning);
   SpecCurUninstallStepChanged(usAppMutexCheck);
@@ -576,7 +754,26 @@ begin
   ResetCase('uninstall confirmed', ServiceRunning);
   SpecCurUninstallStepChanged(usUninstall);
   Require(not Aborted and not Registered and (LockChecks = 1), 'uninstall failed');
-  FinishCase('stop;uninstall;', 0);
+  Require(not RestartPending, 'removed service still pending');
+  FinishCase('stop;uninstall;Remove;', 0);
+
+  ResetCase('delayed service removal', ServiceRunning);
+  FailedCommand := 'delayed removal';
+  SpecCurUninstallStepChanged(usUninstall);
+  Require(not Aborted and not Registered and not RestartPending and (Waits = 2), 'removal not confirmed');
+  FinishCase('stop;uninstall;Remove;', 0);
+
+  ResetCase('uninstall exits zero without removing service', ServiceRunning);
+  IgnoreCommand := 'uninstall';
+  SpecCurUninstallStepChanged(usUninstall);
+  Require(Aborted and Registered and (Waits = 20) and (Dialogs = 1), 'stale registration ignored');
+  FinishCase('stop;uninstall;start;', ServiceRunning);
+
+  ResetCase('failed removal preserves stopped service', ServiceStopped);
+  IgnoreCommand := 'uninstall';
+  SpecCurUninstallStepChanged(usUninstall);
+  Require(Aborted and Registered and (Waits = 20), 'stale registration ignored');
+  FinishCase('uninstall;', ServiceStopped);
 
   ResetCase('no service selected', 0);
   CompleteSetup(0);
@@ -595,9 +792,66 @@ begin
 
   ResetCase('non-admin', 0);
   Selected := True;
+  FreshLanSelected := True;
   FixtureIsAdminInstallMode := False;
   CompleteSetup(0);
   FinishCase('', 0);
+
+  ResetCase('firewall opt-in requires service', 0);
+  FreshLanSelected := True;
+  CompleteSetup(0);
+  FinishCase('', 0);
+
+  ResetCase('firewall opt-in on first service install in custom folder', 0);
+  AppExe := 'other client folder\service.exe';
+  Selected := True;
+  FreshLanSelected := True;
+  CompleteSetup(0);
+  FinishCase('install;Enable;', ServiceRunning);
+
+  ResetCase('failed service install skips firewall', 0);
+  Selected := True;
+  FreshLanSelected := True;
+  FailedCommand := 'install';
+  CompleteSetup(10);
+  FinishCase('install;', 0);
+
+  ResetCase('firewall opt-in on existing managed service', ServiceRunning);
+  ExistingLanSelected := True;
+  Require(SpecHasManagedService, 'existing service not offered LAN option');
+  CompleteSetup(0);
+  FinishCase('stop;start;Enable;', ServiceRunning);
+
+  ResetCase('silent upgrade keeps current firewall policy', ServiceRunning);
+  FixtureWizardSilent := True;
+  ExistingLanSelected := True;
+  CompleteSetup(0);
+  FinishCase('stop;start;', ServiceRunning);
+
+  ResetCase('silent fresh setup ignores firewall overrides', 0);
+  FixtureWizardSilent := True;
+  Selected := True;
+  FreshLanSelected := True;
+  CompleteSetup(0);
+  FinishCase('install;', ServiceRunning);
+
+  ResetCase('redirected service has no LAN option', ServiceStopped);
+  RegisteredPath := 'other';
+  Require(not SpecHasManagedService, 'offered firewall task on unmanaged service');
+  FinishCase('', ServiceStopped);
+
+  ResetCase('firewall opt-in failure is visible', ServiceRunning);
+  ExistingLanSelected := True;
+  FailedCommand := 'Enable';
+  CompleteSetup(11);
+  Require(Dialogs = 1, 'silent firewall failure');
+  FinishCase('stop;start;Enable;', ServiceRunning);
+
+  ResetCase('firewall removal failure does not reverse uninstall', ServiceStopped);
+  LaunchError := 'Remove';
+  SpecCurUninstallStepChanged(usUninstall);
+  Require(not Aborted and not Registered and (Dialogs = 1), 'missing cleanup warning');
+  FinishCase('uninstall;Remove;', 0);
 end;
 
 function InitializeSetup: Boolean;
@@ -622,6 +876,32 @@ $parentDir = Get-Item -LiteralPath ([IO.Path]::GetTempPath())
 $name = "yq-iss-state-$id"
 $root = (New-Item -ItemType Directory -Path (Join-Path $parentDir.FullName $name)).FullName
 try {
+    # Compile the embedding step separately and compare its literal output.
+    # Never run this compiler probe or load the real script in the fixture.
+    $helper = [regex]::Match($source, '(?ms)^function LanFirewallCode: String;.*?^end;').Value
+    $symbols = 'function LanFirewallCode String begin Result define LanFile FileOpen AddBackslash SourcePath lan firewall ps1 if error Missing endif sub IncludeLanLine LanLine FileRead Pos Use only single quotes in emit StringChange endsub for FileEof expr FileClose end' -split ' '
+    foreach ($word in [regex]::Matches($helper, '[a-zA-Z_]\w*').Value) {
+        if ($word -notin $symbols) { throw "Unexpected embedding directive or symbol: $word" }
+    }
+    $scriptPath = Join-Path $root 'lan-firewall.ps1'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../packaging/windows/lan-firewall.ps1') -Destination $scriptPath
+    $probe = Join-Path $root 'compile-only.iss'
+    $stub = $prelude.Substring(0, $prelude.IndexOf('[Code]')).Replace('isolated-state-test', 'compile-only')
+    $tasks = [regex]::Matches($source, '(?m)^Name: "(?:installservice(?:\\allowlanudp)?|allowlanudp)";[^#\r\n]+\r?$').Value
+    if ($tasks.Count -ne 3) { throw 'Unexpected LAN opt-in task declarations.' }
+    @($stub, '[Tasks]', $tasks, '[Code]',
+      'function CanInstallService: Boolean; begin Result := False; end;',
+      'function HasManagedService: Boolean; begin Result := False; end;',
+      $helper, '#expr SaveToFile(AddBackslash(SourcePath) + "compiled.iss")') |
+        Set-Content -LiteralPath $probe -Encoding utf8BOM
+    $output = & $IsccPath /Q "/O$root" $probe 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "LAN helper compilation failed. $output" }
+    $generated = Get-Content -LiteralPath (Join-Path $root 'compiled.iss') -Raw
+    $lines = Get-Content -LiteralPath $scriptPath
+    $expectedLines = foreach ($line in $lines) { "'" + $line.Replace("'", "''") + "' + #13#10 +" }
+    $actualLines = foreach ($line in ($generated -split '\r?\n')) { if ($line -match ' #13#10 \+$') { $line.Trim() } }
+    if (!$helper -or ($actualLines -join "`n") -cne ($expectedLines -join "`n")) { throw 'Embedded LAN script differs from standalone source.' }
+
     $iss = Join-Path $root 'isolated.iss'
     $logFile = Join-Path $root 'fixture.log'
     Set-Content -LiteralPath $iss -Value $pascal -Encoding utf8BOM

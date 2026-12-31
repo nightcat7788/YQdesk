@@ -8,6 +8,8 @@ import 'package:yqdesk_flutter/src/theme/yq_theme.dart';
 import 'package:yqdesk_flutter/src/widgets/connect_transition_overlay.dart';
 import 'package:yqdesk_flutter/src/widgets/motion_primitives.dart';
 
+import 'support/desktop_texture.dart';
+
 bool _isForbiddenPurpleOrIndigo(Color color) {
   if (color.a == 0) return false;
   final hsl = HSLColor.fromColor(color);
@@ -15,6 +17,7 @@ bool _isForbiddenPurpleOrIndigo(Color color) {
 }
 
 void main() {
+  setUp(mockDesktopTexture);
   testWidgets(
     'Motion primitives: YqWaterfallItem staggers entrance & respects disableAnimations, YqSpringPressable rebounds, and YqRadarRipple converges in pumpAndSettle()',
     (WidgetTester tester) async {
@@ -252,6 +255,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'YQ-AMD (10.199.0.2)',
             hudPathKind: 'gnb',
             signal: YqSignalLevel.good,
@@ -368,9 +372,10 @@ void main() {
 
         final base = YqFfiBridge.mock().state;
         final stateWithShare = base.copyWith(
+          serverUrl: 'http://127.0.0.1:8710',
           share: YqShareLinkState(
             active: true,
-            shareUrl: 'https://desktop.homedns.net/s/ux_motion_demo',
+            shareUrl: 'http://127.0.0.1:8710/s/ux_motion_demo',
             expiresUnixMs:
                 DateTime.now().millisecondsSinceEpoch + 15 * 60 * 1000,
           ),
@@ -412,7 +417,7 @@ void main() {
         // Copy Share Link -> immediate inline ✓ 已复制 -> reverts after 1.5s.
         await tester.tap(find.byKey(const Key('assist_share_copy_btn')));
         await tester.pumpAndSettle();
-        expect(clipboardValue, 'https://desktop.homedns.net/s/ux_motion_demo');
+        expect(clipboardValue, 'http://127.0.0.1:8710/s/ux_motion_demo');
         expect(find.text('✓ 已复制'), findsOneWidget);
 
         await tester.pump(const Duration(milliseconds: 1600));
@@ -458,6 +463,7 @@ void main() {
           bridge.state.copyWith(
             session: const YqSessionState(
               phase: YqSessionPhase.connected,
+              frameSeq: 1,
               peerLabel: '超长设备名称-内网渲染节点-01',
               signal: YqSignalLevel.good,
               fps: 60,

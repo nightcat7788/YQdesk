@@ -569,6 +569,13 @@ pub(crate) async fn assembly_task(
             Ok(Some(stream)) => stream,
             Ok(None) | Err(_) => return,
         };
+        if pipeline
+            .expected_display_id
+            .is_some_and(|id| stream.frame.display_id != id)
+        {
+            let _ = stream.recv.stop(0u32.into());
+            continue;
+        }
         if !codec_matches(expected_codec, stream.frame.codec) {
             debug!(
                 seq = stream.frame.seq,
@@ -576,6 +583,10 @@ pub(crate) async fn assembly_task(
                 ?expected_codec,
                 "stopping stale shard stream with mismatched codec at ingress"
             );
+            let _ = stream.recv.stop(0u32.into());
+            continue;
+        }
+        if !pipeline.accepts_generation(&stream.frame) {
             let _ = stream.recv.stop(0u32.into());
             continue;
         }

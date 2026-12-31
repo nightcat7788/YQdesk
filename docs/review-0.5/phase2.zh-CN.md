@@ -1,5 +1,7 @@
 # YQdesk 0.5 第二阶段 · 专网与 Windows 交付
 
+> 本页为历史验收记录。下面的 9 文件物料包包含引擎源码，已停用。新构建请按[源码隔离与发布检查](../GNB_DISTRIBUTION.zh-CN.md)准备 8 文件运行包。
+
 [开发计划](../YQDESK_0.5_PLAN.zh-CN.md) · [首轮基线](validation.zh-CN.md) · [原始问题清单](README.md)
 
 ## 已实现的三项改动

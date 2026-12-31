@@ -36,6 +36,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -65,9 +66,9 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
 use windows::core::Interface;
-use windows_core::{AgileReference, Ref, implement};
+use windows_core::{AgileReference, IUnknownImpl, Ref, implement};
 
-use crate::color::ColorConverter;
+use crate::color::{EncoderConverter, Nv12Target};
 use crate::gpu::{Gpu, create_nv12_texture};
 use crate::gpu_wait::GpuSync;
 use crate::mf_common::{
@@ -252,10 +253,71 @@ pub struct EncodedFrame {
     pub frame_no: u64,
 }
 
+impl EncodedFrame {
+    /// Some constant-rate MFTs append many kilobytes of Annex B
+    /// trailing_zero_8bits after a tiny desktop update. Keep the raw MFT
+    /// sample for diagnostics, but don't spend transport or FEC on that tail.
+    pub fn into_stream_bytes(mut self, codec: Codec) -> Vec<u8> {
+        let data = &mut self.data;
+        if !matches!(codec, Codec::H264 | Codec::Hevc)
+            || !data.starts_with(&[0, 0, 0, 1])
+            || !data.ends_with(&[0; 64])
+        {
+            return self.data;
+        }
+
+        // Media Foundation byte streams only. Require a recognized opening
+        // unit and an actual picture slice at the end. Keep every delimiter,
+        // emulation-prevention byte and non-zero byte, plus two zero bytes.
+        let end = data.iter().rposition(|&b| b != 0).unwrap() + 1;
+        let start = data[..end]
+            .windows(3)
+            .rposition(|w| w == [0, 0, 1])
+            .unwrap()
+            + 3;
+        let last = &data[start..end];
+        let picture = match codec {
+            Codec::H264 => {
+                matches!(data[4], 9 | 0x67 | 0x68)
+                    && last.len() >= 2
+                    && last[0] & 0x80 == 0
+                    && matches!(last[0] & 31, 1 | 5)
+            }
+            Codec::Hevc => {
+                // Delta access units may be a single first slice without
+                // another parameter set. Require layer 0 and a first-slice bit.
+                (matches!(data[4], 0x40 | 0x42 | 0x44 | 0x46)
+                    // Layer-zero prefix SEI before the first picture slice.
+                    || (data[4..6] == [0x4e, 1] && start > 6)
+                    || (start == 4
+                        && data[4] & 1 == 0
+                        && data[5] & 0xf8 == 0
+                        && data[6] & 0x80 != 0))
+                    && last.len() >= 3
+                    && last[0] < 0x40
+                    && last[1] & 7 != 0
+            }
+            _ => false,
+        };
+        if picture {
+            data.truncate(end + 2);
+        }
+        self.data
+    }
+}
+
 /// Compatibility path for drivers without async event subscriptions.
 const PIPELINE_POLL: Duration = Duration::from_micros(200);
 
-type EventResult = windows_core::Result<u32>;
+enum EventDelivery {
+    /// The callback owns the next BeginGetEvent, even if the consumer
+    /// receives this input grant before that call returns.
+    InputWithLookahead,
+    Completed(windows_core::Result<u32>),
+    /// A driver rejected the callback-thread subscription. Retry from
+    /// the usual encoder thread without consuming another input grant.
+    RetryOnEncoder,
+}
 
 /// A driver may keep a pending callback until shutdown. It holds no encoder
 /// pointer and no strong reference back to the MFT. Only the event type or
@@ -263,24 +325,60 @@ type EventResult = windows_core::Result<u32>;
 #[implement(IMFAsyncCallback)]
 struct EncoderWake {
     source: Weak<AgileReference<IMFMediaEventGenerator>>,
-    completed: mpsc::SyncSender<EventResult>,
+    completed: mpsc::SyncSender<EventDelivery>,
+    lookahead: AtomicBool,
+}
+
+impl EncoderWake {
+    fn deliver(&self, kind: u32, rearm: impl FnOnce() -> windows_core::Result<()>) {
+        // A prefetched event never chains, even for consecutive input
+        // requests. Never block the driver on an encoder that was dropped.
+        if self.lookahead.swap(false, Ordering::AcqRel) || kind != METransformNeedInput.0 as u32 {
+            let _ = self.completed.try_send(EventDelivery::Completed(Ok(kind)));
+            return;
+        }
+
+        // HaveOutput can already be queued behind NeedInput. Let MF dispatch
+        // it without waiting for a round trip through a busy encoder thread.
+        // Publish input first so a reentrant callback preserves event order.
+        if self
+            .completed
+            .try_send(EventDelivery::InputWithLookahead)
+            .is_ok()
+        {
+            self.lookahead.store(true, Ordering::Release);
+            if rearm().is_err() {
+                self.lookahead.store(false, Ordering::Release);
+                let _ = self.completed.try_send(EventDelivery::RetryOnEncoder);
+            }
+        }
+    }
 }
 
 impl IMFAsyncCallback_Impl for EncoderWake_Impl {
     fn GetParameters(&self, _: *mut u32, _: *mut u32) -> windows_core::Result<()> {
-        // Use Media Foundation's default work queue.
+        // One outstanding subscription. Let MF dispatch it on its default
+        // queue without competing for the shared multithreaded pool.
         Err(E_NOTIMPL.into())
     }
 
     fn Invoke(&self, result: Ref<IMFAsyncResult>) -> windows_core::Result<()> {
         if let Some(source) = self.source.upgrade() {
-            let event = source
-                .resolve()
-                .and_then(|generator| unsafe { generator.EndGetEvent(result.ok()?)?.GetType() });
+            let generator = source.resolve();
             drop(source);
-            // A single outstanding request can fill exactly one slot.
-            // Never block a driver thread on an encoder that was dropped.
-            let _ = self.completed.try_send(event);
+            let event = generator.and_then(|generator| {
+                let kind = unsafe { generator.EndGetEvent(result.ok()?)?.GetType()? };
+                self.deliver(kind, || unsafe {
+                    generator.BeginGetEvent(&self.to_interface::<IMFAsyncCallback>(), None)
+                });
+                Ok(())
+            });
+            if let Err(error) = event {
+                self.lookahead.store(false, Ordering::Release);
+                let _ = self
+                    .completed
+                    .try_send(EventDelivery::Completed(Err(error)));
+            }
         }
         Ok(())
     }
@@ -289,16 +387,18 @@ impl IMFAsyncCallback_Impl for EncoderWake_Impl {
 struct EventSubscription {
     _source: Arc<AgileReference<IMFMediaEventGenerator>>,
     callback: IMFAsyncCallback,
-    completed: mpsc::Receiver<EventResult>,
+    completed: mpsc::Receiver<EventDelivery>,
 }
 
 impl EventSubscription {
     fn start(events: &IMFMediaEventGenerator) -> windows_core::Result<Self> {
         let source = Arc::new(AgileReference::new(events)?);
-        let (tx, completed) = mpsc::sync_channel(1);
+        // One input grant and at most one event prefetched behind it.
+        let (tx, completed) = mpsc::sync_channel(2);
         let callback: IMFAsyncCallback = EncoderWake {
             source: Arc::downgrade(&source),
             completed: tx,
+            lookahead: AtomicBool::new(false),
         }
         .into();
         unsafe { events.BeginGetEvent(&callback, None)? };
@@ -323,9 +423,18 @@ impl EventSubscription {
             // Still armed. Retrying a timed-out wait must not subscribe twice.
             return Ok(None);
         };
-        unsafe { events.BeginGetEvent(&self.callback, None) }
-            .map_err(|e| map_mf_err("BeginGetEvent", e))?;
-        event.map(Some).map_err(|e| map_mf_err("EndGetEvent", e))
+        match event {
+            EventDelivery::InputWithLookahead => Ok(Some(METransformNeedInput.0 as u32)),
+            completion => {
+                unsafe { events.BeginGetEvent(&self.callback, None) }
+                    .map_err(|e| map_mf_err("BeginGetEvent", e))?;
+                if let EventDelivery::Completed(event) = completion {
+                    event.map(Some).map_err(|e| map_mf_err("EndGetEvent", e))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 }
 
@@ -367,9 +476,9 @@ pub struct MfEncoder {
     /// The render GPU this encoder runs on; kept for [`Encoder::rebuild_at`]
     /// (a rebuild constructs a fresh MFT on the same device).
     gpu: Gpu,
-    converter: ColorConverter,
+    converter: EncoderConverter,
     sync: GpuSync,
-    nv12_pool: [ID3D11Texture2D; NV12_POOL_SIZE],
+    nv12_pool: [Nv12Target; NV12_POOL_SIZE],
     nv12_slot: usize,
     // Held (not read) to keep the D3D device manager alive for the encoder's lifetime.
     #[allow(dead_code)]
@@ -716,13 +825,11 @@ impl MfEncoder {
             // The BGRA -> NV12 converter plus the rotating encode-input
             // textures. The video processor's output view requires the
             // render-target bind flag on its NV12 destination.
-            let converter = ColorConverter::new(gpu)?;
+            let converter = EncoderConverter::new(gpu)?;
             let (render, misc) = (D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG(0));
-            let nv12_pool = [
-                create_nv12_texture(&gpu.device, w, h, render, misc)?,
-                create_nv12_texture(&gpu.device, w, h, render, misc)?,
-                create_nv12_texture(&gpu.device, w, h, render, misc)?,
-            ];
+            let target =
+                || converter.nv12_target(create_nv12_texture(&gpu.device, w, h, render, misc)?);
+            let nv12_pool = [target()?, target()?, target()?];
 
             // Probe gradual intra-refresh once at construction; only a claim
             // (`IsSupported == S_OK`) — real MFT behaviour stays on the debt list.
@@ -807,6 +914,26 @@ impl MfEncoder {
         self.codec
     }
 
+    fn input_sample(&self, nv12: &ID3D11Texture2D) -> Result<IMFSample, PlatformError> {
+        unsafe {
+            // Wrap the GPU texture; no pixel ever crosses to the CPU here.
+            let buffer =
+                MFCreateDXGISurfaceBuffer(&<ID3D11Texture2D as Interface>::IID, nv12, 0, false)
+                    .map_err(|e| map_mf_err("MFCreateDXGISurfaceBuffer", e))?;
+            let sample = MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| map_mf_err("IMFSample::AddBuffer", e))?;
+            sample
+                .SetSampleTime(self.sample_time)
+                .map_err(|e| map_mf_err("SetSampleTime", e))?;
+            sample
+                .SetSampleDuration(self.frame_ticks)
+                .map_err(|e| map_mf_err("SetSampleDuration", e))?;
+            Ok(sample)
+        }
+    }
+
     /// Submits one NV12 texture as input and returns an encoded frame when
     /// one is already ready (possibly from an earlier submission). This is
     /// the spike's single-frame encode path; [`Encoder::encode`] layers the
@@ -824,6 +951,15 @@ impl MfEncoder {
         // This is a public entry point too: it must work on a pipeline thread
         // that never ran init_mf, so join the MTA before touching COM.
         ensure_mta();
+        let sample = self.input_sample(nv12)?;
+        self.encode_sample(sample, force_keyframe)
+    }
+
+    fn encode_sample(
+        &mut self,
+        sample: IMFSample,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedFrame>, PlatformError> {
         let force = force_keyframe || self.force_next_keyframe;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -858,20 +994,6 @@ impl MfEncoder {
         }
 
         unsafe {
-            // Wrap the GPU texture; no pixel ever crosses to the CPU here.
-            let buffer =
-                MFCreateDXGISurfaceBuffer(&<ID3D11Texture2D as Interface>::IID, nv12, 0, false)
-                    .map_err(|e| map_mf_err("MFCreateDXGISurfaceBuffer", e))?;
-            let sample = MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| map_mf_err("IMFSample::AddBuffer", e))?;
-            sample
-                .SetSampleTime(self.sample_time)
-                .map_err(|e| map_mf_err("SetSampleTime", e))?;
-            sample
-                .SetSampleDuration(self.frame_ticks)
-                .map_err(|e| map_mf_err("SetSampleDuration", e))?;
             self.sample_time += self.frame_ticks;
 
             self.transform
@@ -910,6 +1032,7 @@ impl MfEncoder {
             return Err(poisoned_error(self.poisoned.as_deref()));
         }
         ensure_mta();
+        let sample = self.input_sample(nv12)?;
         let force = force_keyframe || self.force_next_keyframe;
         let mut ready: Vec<EncodedFrame> = self.pending.drain(..).collect();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -945,20 +1068,6 @@ impl MfEncoder {
         }
 
         unsafe {
-            // Wrap the GPU texture; no pixel ever crosses to the CPU here.
-            let buffer =
-                MFCreateDXGISurfaceBuffer(&<ID3D11Texture2D as Interface>::IID, nv12, 0, false)
-                    .map_err(|e| map_mf_err("MFCreateDXGISurfaceBuffer", e))?;
-            let sample = MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| map_mf_err("IMFSample::AddBuffer", e))?;
-            sample
-                .SetSampleTime(self.sample_time)
-                .map_err(|e| map_mf_err("SetSampleTime", e))?;
-            sample
-                .SetSampleDuration(self.frame_ticks)
-                .map_err(|e| map_mf_err("SetSampleDuration", e))?;
             self.sample_time += self.frame_ticks;
 
             self.transform
@@ -1289,21 +1398,25 @@ impl Encoder for MfEncoder {
             return Err(poisoned_error(self.poisoned.as_deref()));
         }
         ensure_mta();
+        // Keep conversion, hardware completion and readback on the same
+        // short-lived scheduling boost. No priority remains between frames.
+        let _priority = yq_core::thread_priority::PriorityGuard::video();
         let bgra = WinTexture::from_video(&frame.texture)?;
         let (w, h) = (u32::from(self.width), u32::from(self.height));
         // Rotating input textures: frame n+1's conversion must not overwrite
         // the texture the MFT may still be reading for frame n.
-        let nv12 = self.nv12_pool[self.nv12_slot % NV12_POOL_SIZE].clone();
+        let target = &self.nv12_pool[self.nv12_slot % NV12_POOL_SIZE];
         self.nv12_slot += 1;
         // Capture delivers BGRA: convert to the encoder's NV12 (scaling the
         // full source onto the encode resolution on the way).
-        self.converter
-            .bgra_to_nv12(&self.gpu.context, bgra, &nv12, w, h)?;
-        // The encode timestamp must reflect finished GPU work, so wait for
-        // the conversion before entering the MFT path; encode_done_ns below
-        // is only taken after this wait.
-        self.sync.flush_and_wait(&self.gpu.context)?;
-        let ready = match self.encode_nv12(&nv12, force_keyframe)? {
+        self.converter.bgra_to_target(bgra, target, w, h)?;
+        // Wrap the texture and set timestamps while the video processor is
+        // converting it. This only retains the surface, never maps it. The
+        // MFT cannot read the pixels until the completion barrier succeeds.
+        let sample = self
+            .sync
+            .flush_and_wait_with(&self.gpu.context, || self.input_sample(&target.texture))??;
+        let ready = match self.encode_sample(sample, force_keyframe)? {
             Some(out) => Some(out),
             // The single-frame path can beat the hardware: the first output
             // (and any output trailing its input by ~2 ms) arrives a moment
@@ -1328,7 +1441,7 @@ impl Encoder for MfEncoder {
             height: self.height,
             keyframe: out.keyframe,
             codec: self.codec,
-            data: out.data,
+            data: out.into_stream_bytes(self.codec),
             encode_done_ns: monotonic_ns(),
         })
     }
@@ -1492,6 +1605,89 @@ mod tests {
     use yq_core::protocol::{Codec, DisplayInfo};
 
     #[test]
+    fn only_long_zero_tails_after_annex_b_picture_slices_are_compacted() {
+        fn stream(codec: Codec, data: Vec<u8>) -> Vec<u8> {
+            super::EncodedFrame {
+                data,
+                keyframe: false,
+                frame_no: 3,
+            }
+            .into_stream_bytes(codec)
+        }
+        for (codec, bytes) in [
+            (Codec::Hevc, vec![0, 0, 0, 1, 2, 1, 0x91, 0x80]),
+            (
+                Codec::Hevc,
+                vec![0, 0, 0, 1, 0x4e, 1, 1, 1, 0x80, 0, 0, 1, 2, 1, 0xe1],
+            ),
+            (
+                Codec::H264,
+                vec![0, 0, 0, 1, 9, 0x10, 0, 0, 1, 0x41, 0, 0, 3, 0, 0x80],
+            ),
+            (
+                Codec::Hevc,
+                vec![0, 0, 0, 1, 0x40, 1, 1, 0, 0, 0, 1, 0x26, 1, 0x84],
+            ),
+        ] {
+            let padded = [bytes.as_slice(), &[0; 8192]].concat();
+            let small = [bytes.as_slice(), &[0; 16]].concat();
+            assert_eq!(
+                stream(codec, padded.clone()),
+                [bytes.as_slice(), &[0, 0]].concat()
+            );
+            assert_eq!(stream(codec, small.clone()), small);
+            assert_eq!(stream(Codec::Av1, padded.clone()), padded);
+            assert_eq!(stream(Codec::Yuv444, padded.clone()), padded);
+        }
+        for prefix in [
+            vec![],
+            vec![0, 0, 0, 1],
+            vec![0, 0, 0, 7, 9, 1],
+            vec![0, 0, 0, 1, 0x67, 1, 0, 0, 1, 6, 1],
+        ] {
+            let data = [prefix.as_slice(), &[0; 128]].concat();
+            assert_eq!(stream(Codec::H264, data.clone()), data);
+        }
+    }
+
+    #[test]
+    fn encoder_input_prefetch_is_bounded_ordered_and_recovers_from_rejected_rearm() {
+        use super::{EncoderWake, EventDelivery, METransformHaveOutput, METransformNeedInput};
+
+        let (completed, rx) = std::sync::mpsc::sync_channel(2);
+        let wake = EncoderWake {
+            source: std::sync::Weak::new(),
+            completed,
+            lookahead: std::sync::atomic::AtomicBool::new(false),
+        };
+        let input = METransformNeedInput.0 as u32;
+        for next in [input, METransformHaveOutput.0 as u32] {
+            // Model the next callback running *before* BeginGetEvent
+            // returns while the encoder thread is still descheduled.
+            wake.deliver(input, || {
+                wake.deliver(next, || panic!("prefetch must not chain"));
+                Ok(())
+            });
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(EventDelivery::InputWithLookahead)
+            ));
+            assert!(
+                matches!(rx.try_recv(), Ok(EventDelivery::Completed(Ok(kind))) if kind == next)
+            );
+            assert!(rx.try_recv().is_err());
+        }
+        wake.deliver(input, || Err(super::E_NOTIMPL.into()));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(EventDelivery::InputWithLookahead)
+        ));
+        assert!(matches!(rx.try_recv(), Ok(EventDelivery::RetryOnEncoder)));
+        drop(rx);
+        wake.deliver(input, || panic!("must not rearm after receiver drop"));
+    }
+
+    #[test]
     fn encoder_event_wait_survives_timeouts_and_drops_an_armed_subscription() {
         use windows::Win32::Media::MediaFoundation::{
             IMFMediaEventGenerator, MESessionClosed, MFCreateMediaSession,
@@ -1503,6 +1699,9 @@ mod tests {
         let session = unsafe { MFCreateMediaSession(None) }.unwrap();
         let events: IMFMediaEventGenerator = session.cast().unwrap();
         let subscription = super::EventSubscription::start(&events).unwrap();
+        let (mut flags, mut queue) = (u32::MAX, 0);
+        let policy = unsafe { subscription.callback.GetParameters(&mut flags, &mut queue) };
+        assert_eq!(policy.unwrap_err().code(), super::E_NOTIMPL);
         let weak = std::sync::Arc::downgrade(&subscription._source);
         for timeout in [Duration::ZERO, Duration::from_millis(1)] {
             assert_eq!(subscription.next(&events, timeout).unwrap(), None);

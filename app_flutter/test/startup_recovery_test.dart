@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi' as ffi;
 import 'dart:io';
 
@@ -22,6 +23,53 @@ class _VideoChannel extends YqVideoTextureChannel {
 void main() {
   final retry = find.byKey(const Key('startup_retry_button'));
   final copy = find.byKey(const Key('startup_copy_button'));
+
+  testWidgets('startup waits for the real bridge and releases a late result', (
+    tester,
+  ) async {
+    final pending = Completer<YqFfiBridge>();
+    final channel = _VideoChannel();
+    await tester.pumpWidget(YqDeskApp(createBridge: () => pending.future));
+    expect(find.byKey(const Key('startup_pending')), findsOneWidget);
+    expect(find.byType(MaterialApp), findsNothing);
+    expect(find.byType(Navigator), findsNothing);
+    expect(find.byType(HomeShell), findsNothing);
+    expect(find.byKey(const Key('partner_id_field')), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    pending.complete(YqFfiBridge.mock(videoTextureChannel: channel));
+    await tester.pumpAndSettle();
+    expect(channel.disposals, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('async loading failure and retry never overlap', (tester) async {
+    var starts = 0;
+    final first = Completer<YqFfiBridge>();
+    final second = Completer<YqFfiBridge>();
+    await tester.pumpWidget(
+      YqDeskApp(
+        createBridge: () {
+          starts++;
+          return starts == 1 ? first.future : second.future;
+        },
+      ),
+    );
+    first.completeError(YqStartupFailure.libraryUnavailable);
+    await tester.pumpAndSettle();
+    expect(find.text('YQ-101'), findsOneWidget);
+    final onRetry = tester.widget<FilledButton>(retry).onPressed!;
+    onRetry();
+    onRetry();
+    await tester.pump();
+    expect(starts, 2);
+    expect(find.byType(HomeShell), findsNothing);
+    second.complete(YqFfiBridge.mock());
+    await tester.pumpAndSettle();
+    expect(find.byType(HomeShell), findsOneWidget);
+    expect(find.byType(YqStartupErrorScreen), findsNothing);
+    expect(starts, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   test('missing and incompatible modules never create an offline bridge', () {
     expect(

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 part 'connection_trace.dart';
+part 'session_metrics.dart';
 
 /// Built-in official HTTPS directory & WebCodecs remote portal endpoint.
 const String kYqBuiltinServerUrl = 'https://desktop.homedns.net';
@@ -2765,6 +2766,8 @@ class YqSessionState {
     this.signal = YqSignalLevel.none,
     this.sessionTime = '00:00',
     this.hudTelemetry = '',
+    this.frameStats = const YqFrameStats(),
+    this.displayReport = const YqDisplayReport(),
     this.hudRelay = false,
     this.hudPathKind = '',
     this.hudGnbUpgradeReady = false,
@@ -2818,6 +2821,8 @@ class YqSessionState {
   final YqSignalLevel signal;
   final String sessionTime;
   final String hudTelemetry;
+  final YqFrameStats frameStats;
+  final YqDisplayReport displayReport;
   final bool hudRelay;
 
   /// A missing path is legacy data. An explicit 'unknown' means no selection.
@@ -2901,6 +2906,8 @@ class YqSessionState {
       signal: _parseSignalLevel(json['signal']),
       sessionTime: _asString(json['sessionTime'], fallback: '00:00'),
       hudTelemetry: _asString(json['hudTelemetry']),
+      frameStats: YqFrameStats.fromJson(json['frameStats']),
+      displayReport: YqDisplayReport.fromJson(json['displayReport']),
       hudRelay: _asBool(json['hudRelay']),
       hudPathKind: _asString(json['hudPathKind']),
       hudGnbUpgradeReady: _asBool(json['hudGnbUpgradeReady']),
@@ -2965,6 +2972,7 @@ class YqSessionState {
     signal: _parseSignalLevel(hud['signal'] as String),
     sessionTime: hud['sessionTime'] as String,
     hudTelemetry: hud['hudTelemetry'] as String,
+    frameStats: YqFrameStats.fromJson(hud['frameStats']),
     hudRelay: hud['hudRelay'] as bool,
     hudPathKind: hud['hudPathKind'] as String,
     hudGnbUpgradeReady: hud['hudGnbUpgradeReady'] as bool,
@@ -2988,6 +2996,8 @@ class YqSessionState {
     YqSignalLevel? signal,
     String? sessionTime,
     String? hudTelemetry,
+    YqFrameStats? frameStats,
+    YqDisplayReport? displayReport,
     bool? hudRelay,
     String? hudPathKind,
     bool? hudGnbUpgradeReady,
@@ -3042,6 +3052,8 @@ class YqSessionState {
       signal: signal ?? this.signal,
       sessionTime: sessionTime ?? this.sessionTime,
       hudTelemetry: hudTelemetry ?? this.hudTelemetry,
+      frameStats: frameStats ?? this.frameStats,
+      displayReport: displayReport ?? this.displayReport,
       hudRelay: hudRelay ?? this.hudRelay,
       hudPathKind: hudPathKind ?? this.hudPathKind,
       hudGnbUpgradeReady: hudGnbUpgradeReady ?? this.hudGnbUpgradeReady,
@@ -3101,6 +3113,8 @@ class YqSessionState {
         other.signal == signal &&
         other.sessionTime == sessionTime &&
         other.hudTelemetry == hudTelemetry &&
+        other.frameStats == frameStats &&
+        other.displayReport == displayReport &&
         other.hudRelay == hudRelay &&
         other.hudPathKind == hudPathKind &&
         other.hudGnbUpgradeReady == hudGnbUpgradeReady &&
@@ -3156,6 +3170,8 @@ class YqSessionState {
     signal,
     sessionTime,
     hudTelemetry,
+    frameStats,
+    displayReport,
     hudRelay,
     hudPathKind,
     hudGnbUpgradeReady,

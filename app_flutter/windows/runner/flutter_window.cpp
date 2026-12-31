@@ -122,7 +122,14 @@ bool FlutterWindow::OnCreate() {
       [this](bool locked) { return SetCursorLocked(locked); });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
+    if (::GetEnvironmentVariableW(L"YQDESK_STARTUP_TIMINGS", nullptr, 0)) {
+      LARGE_INTEGER ticks{};
+      if (::QueryPerformanceCounter(&ticks)) {
+        ::SetPropW(GetHandle(), L"YQdesk.FirstFrameTicks",
+                   reinterpret_cast<HANDLE>(ticks.QuadPart));
+      }
+    }
     this->Show();
   });
 
@@ -145,6 +152,8 @@ void FlutterWindow::OnDestroy() {
 
   HWND hwnd = GetHandle();
   if (hwnd != nullptr) {
+    ::RemovePropW(hwnd, L"YQdesk.FirstFrameTicks");
+    ::RemovePropW(hwnd, L"YQdesk.HomeFrameTicks");
     ::DragAcceptFiles(hwnd, FALSE);
     // Hide the window immediately so the user never sees a frozen frame while
     // `ShutdownFfi()` flushes disconnect frames and restores host state.

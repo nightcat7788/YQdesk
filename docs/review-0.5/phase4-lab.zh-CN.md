@@ -1,4 +1,6 @@
-# YQdesk 0.5 第四阶段实机验收
+# YQdesk 0.5 正式版候选包实机验收
+
+**本轮仅限隔离测试。** `previous` 中的 +23 仅用作升级基线。请在隔离机保持旧版 GNB 关闭，不要把旧版接入日常网络。双机测试请使用 `current` 的 +25，先完成现场工具包中的异常 UDP 对照检查。
 
 从可信渠道核对验收包 ZIP 的 SHA-256 后解压，在解压根目录执行命令。`current` 和 `previous` 各有 Windows x64 安装器、便携包和校验清单，需要核对完整版本和文件散列，同一版本号也可能对应不同构建。Mac 端提供 Python 互测脚本，不含 macOS 客户端或 GNB 配置。
 
@@ -45,7 +47,7 @@ pwsh -NoProfile -File packaging/windows/test-lifecycle.ps1 -OutputDir current -P
 
 核对退出码、日志目录中的 `CurrentUser.json` 和两端版本号。旧安装器仅登记三段版本时，以安装的 Flutter 程序文件版本补齐构建号。每条升级路径均需检查文件占用后的恢复、修复及卸载后的用户内容保留，已有系统安装与服务状态应保持一致。检查 `previousPortable` 和 `currentPortable` 与两份便携包的 SHA-256 一致。
 
-本周使用两个升级包，各自从干净快照开始。
+本轮从 `0.5.0+23`（GNB 1.7.0）升级至 `0.5.0+25`（GNB 1.7.0），要求验证降级拦截。旧版基线复测另用干净快照，以下为历史路径。
 
 - 从 `0.5.0+6` 升级到 `0.5.0+7`，脚本会再运行带降级保护的 +6 安装器。必须读到明确的降级拦截日志，确认完整载荷、卸载器与升级后的登记没有变动，报告应为 `downgradeRejectionTested=true`。
 - 从 `0.3.0+3` 升级时，旧安装器自身缺少保护，脚本跳过反向试装。报告应为 `downgradeRejectionTested=false`。不要用缺少保护的旧包覆盖新安装。
@@ -57,10 +59,11 @@ pwsh -NoProfile -File packaging/windows/test-lifecycle.ps1 -OutputDir current -P
 先在管理员 PowerShell 中执行只读预检。其他阶段需把示例 `LAB-WIN` 换成已批准的隔离机名称。脚本不会自动提权或重启。
 
 ```powershell
-pwsh -NoProfile -File packaging/windows/test-admin-lifecycle.ps1 -Phase Preflight
+pwsh -NoProfile -File packaging/windows/test-admin-lifecycle.ps1 -Phase Preflight | Tee-Object -FilePath Preflight.json
+$LASTEXITCODE
 ```
 
-先核对 `previousBuild`、`currentBuild`、两份安装器及便携包散列。`downgradeGuardAvailable` 表示旧包是否支持反向试装。对 +6 包应为 true，对 +3 包应为 false。
+先核对 `previousBuild`、`currentBuild`、两份安装器及便携包散列。`downgradeGuardAvailable` 表示旧包是否支持反向试装。本轮 +23 必须为 true。旧版使用 gnb-win64-0.5.0-18-23.json 的摘要，当前版使用 gnb-win64.json。检查升级后服务重新启动且客户端和服务版本与清单相符，四个 GNB 程序均通过摘要核对。两版上游版本号相同，当前版采用 winthreads 构建。须按文件摘要核对升级。
 
 只有 `readyForInstall=true` 且退出码为 0 才继续。退出码 2 会列出阻塞项。已有系统服务、安装目录、个人配置或测试检查点时换用干净快照，勿清空工作机数据。
 
@@ -78,7 +81,7 @@ pwsh -NoProfile -File packaging/windows/test-admin-lifecycle.ps1 -Phase Install 
 pwsh -NoProfile -File packaging/windows/test-admin-lifecycle.ps1 -Phase AfterReboot -TestMachine LAB-WIN
 ```
 
-+6 的反向试装还会核对服务进程、原身份与授权。保持开机前后两份安装器和两份便携包不变，保留检查点中的卸载器及权限摘要，缺失或失配时中止该轮验收。
+带降级保护的反向试装还会核对服务进程、原身份与授权。保持开机前后两份安装器和两份便携包不变，保留检查点中的卸载器及权限摘要，缺失或失配时中止该轮验收。
 
 系统启动时间必须晚于安装阶段。脚本核对检查点、已装文件、服务自启动、代理和身份，并再次创建临时网卡验证驱动可重新加载。检查 `AfterReboot.json` 后，在同一次开机期间执行卸载。
 
@@ -91,3 +94,14 @@ pwsh -NoProfile -File packaging/windows/test-admin-lifecycle.ps1 -Phase Uninstal
 ## 结果与清理
 
 收集 `%ProgramFiles%\YQdesk-Phase4-Lab` 下的 `Install.json`、`AfterReboot.json`、`Uninstall.json`。退出码非零或任何报告缺失均应注明失败步骤并保留本地日志。私有检查点和服务身份文件留在原机。遇到中断时不要跳过前序步骤，保存所需证据后从隔离快照还原整机，避免残留无人值守服务。
+
+
+## 离线核对验收记录
+
+把普通用户和管理员两次隔离验收保留的 `CurrentUser.json`、`Preflight.json`、`Install.json`、`AfterReboot.json`、`Uninstall.json` 放到本套件根目录新建的 `reports` 目录。原始日志留在隔离环境。运行以下命令。
+
+```powershell
+pwsh -NoProfile -File packaging/windows/test-upgrade-evidence.ps1 -ReportDir reports
+```
+
+该步骤只读校验构建号、四个文件的散列、升级和降级拦截、授权、驱动、重启次序与卸载记录。它无法确认记录来源，负责人还需核对原始日志及隔离机身份。不要分享私有检查点。

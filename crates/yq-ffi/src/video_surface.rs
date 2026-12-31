@@ -2,7 +2,7 @@
 //! Flutter Windows C++ runner (`FlutterDesktopTextureRegistrar`).
 //!
 //! On Windows, delegates to [`yq_platform_windows::flutter_present::FlutterSurfacePool`].
-//! On non-Windows targets, compiles cleanly as an inert no-op bridge.
+//! macOS uses a retained CVPixelBuffer. Other platforms use their own paths.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -103,6 +103,8 @@ impl VideoSurfaceBridge {
     pub fn clear_active(&self) {
         #[cfg(windows)]
         self.pool.clear_active();
+        #[cfg(target_os = "macos")]
+        crate::mac_controller::clear_active();
     }
 
     pub fn frame_metrics(&self) -> (u64, u32, u32) {
@@ -110,7 +112,11 @@ impl VideoSurfaceBridge {
         {
             self.pool.frame_metrics()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            crate::mac_controller::frame_metrics()
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             (0, 0, 0)
         }

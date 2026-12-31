@@ -14,7 +14,10 @@ class AppDelegate: FlutterAppDelegate {
   private func setupStatusBarItem() {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     if let button = item.button {
-      if let appIcon = NSApp.applicationIconImage?.copy() as? NSImage {
+      if let template = NSImage(named: "YQdeskTemplate") {
+        template.isTemplate = true
+        button.image = template
+      } else if let appIcon = NSApp.applicationIconImage?.copy() as? NSImage {
         appIcon.size = NSSize(width: 18, height: 18)
         button.image = appIcon
       } else if #available(macOS 11.0, *),
@@ -83,6 +86,7 @@ class AppDelegate: FlutterAppDelegate {
   }
 
   override func applicationWillTerminate(_ notification: Notification) {
+    (mainFlutterWindow as? MainFlutterWindow)?.videoTexture?.dispose()
     if let item = statusItem {
       NSStatusBar.system.removeStatusItem(item)
       statusItem = nil

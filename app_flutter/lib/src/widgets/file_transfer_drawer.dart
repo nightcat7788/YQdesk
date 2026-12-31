@@ -2475,14 +2475,17 @@ class _TransferItemCard extends StatelessWidget {
               ],
               const SizedBox(width: 6),
               Expanded(
-                child: Text(
-                  item.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: p.textPrimary,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
+                child: Tooltip(
+                  message: item.name,
+                  child: Text(
+                    item.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
               ),
@@ -2512,10 +2515,10 @@ class _TransferItemCard extends StatelessWidget {
                     borderRadius: BorderRadius.circular(6),
                     onTap: onPause,
                     child: Padding(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(10),
                       child: Icon(
                         Icons.pause_rounded,
-                        size: 15,
+                        size: 18,
                         color: p.warnFg,
                       ),
                     ),
@@ -2525,16 +2528,16 @@ class _TransferItemCard extends StatelessWidget {
               if (item.canResume) ...[
                 const SizedBox(width: 3),
                 Tooltip(
-                  message: '继续续传',
+                  message: '继续传输',
                   child: InkWell(
                     key: Key('transfer_resume_${item.id}'),
                     borderRadius: BorderRadius.circular(6),
                     onTap: onResume,
                     child: Padding(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(10),
                       child: Icon(
                         Icons.play_arrow_rounded,
-                        size: 15,
+                        size: 18,
                         color: p.okFg,
                       ),
                     ),
@@ -2550,10 +2553,10 @@ class _TransferItemCard extends StatelessWidget {
                     borderRadius: BorderRadius.circular(6),
                     onTap: onRetry,
                     child: Padding(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(10),
                       child: Icon(
                         Icons.refresh_rounded,
-                        size: 15,
+                        size: 18,
                         color: p.navActiveFg,
                       ),
                     ),
@@ -2568,10 +2571,10 @@ class _TransferItemCard extends StatelessWidget {
                     borderRadius: BorderRadius.circular(6),
                     onTap: onCancel,
                     child: Padding(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(10),
                       child: Icon(
                         Icons.close_rounded,
-                        size: 15,
+                        size: 18,
                         color: p.errorFg,
                       ),
                     ),
@@ -2586,10 +2589,10 @@ class _TransferItemCard extends StatelessWidget {
                     borderRadius: BorderRadius.circular(6),
                     onTap: onOpenFolder,
                     child: Padding(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(10),
                       child: Icon(
                         Icons.folder_open_rounded,
-                        size: 15,
+                        size: 18,
                         color: p.navActiveFg,
                       ),
                     ),

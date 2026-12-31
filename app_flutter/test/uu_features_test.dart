@@ -5,98 +5,98 @@ import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 
+import 'support/desktop_texture.dart';
+
 void main() {
-  test(
-    'YqState.fromJson parses R2/R3 session & persisted app fields and disconnect preserves rules/presets/macros',
-    () {
-      final parsed = YqState.fromJson({
-        'deviceId': '482910635',
-        'activeKeymapId': 'builtin-moba',
-        'portForwards': [
-          {
-            'id': 'pf-1',
-            'name': 'Web Dev',
-            'localPort': 8080,
-            'boundPort': 8080,
-            'remoteHost': '127.0.0.1',
-            'remotePort': 3000,
-            'enabled': true,
-            'activeConns': 2,
-            'txBytes': 2048,
-            'rxBytes': 8192,
-            'error': '',
-          },
-        ],
-        'keymapPresets': [
-          {
-            'id': 'builtin-moba',
-            'name': 'MOBA 轮盘',
-            'category': 'MOBA',
-            'builtin': true,
-            'bindings': [
-              {
-                'id': 'q',
-                'label': 'Q',
-                'kind': 'key',
-                'scancode': 0x10,
-                'x': 0.7,
-                'y': 0.6,
-              },
-            ],
-          },
-        ],
-        'shortcutMacros': [
-          {
-            'id': 'm-1',
-            'name': '全选复制',
-            'steps': [
-              {'scancode': 0x1D, 'extended': false, 'down': true, 'delayMs': 5},
-              {'scancode': 0x2E, 'extended': false, 'down': true, 'delayMs': 5},
-              {'scancode': 0x2E, 'extended': false, 'down': false, 'delayMs': 5},
-              {'scancode': 0x1D, 'extended': false, 'down': false, 'delayMs': 5},
-            ],
-          },
-        ],
-        'session': {
-          'phase': 'connected',
-          'peerLabel': '4K 工作站',
-          'colorMode': 'yuv444',
-          'colorSupported': true,
-          'targetFps': 144,
-          'highFpsSupported': true,
-          'gamepadEnabled': true,
-          'gamepadSupported': true,
-          'gamepadBackend': 'vigem',
-          'portForwardSupported': true,
+  setUp(mockDesktopTexture);
+  test('YqState.fromJson parses R2/R3 session & persisted app fields and disconnect preserves rules/presets/macros', () {
+    final parsed = YqState.fromJson({
+      'deviceId': '482910635',
+      'activeKeymapId': 'builtin-moba',
+      'portForwards': [
+        {
+          'id': 'pf-1',
+          'name': 'Web Dev',
+          'localPort': 8080,
+          'boundPort': 8080,
+          'remoteHost': '127.0.0.1',
+          'remotePort': 3000,
+          'enabled': true,
+          'activeConns': 2,
+          'txBytes': 2048,
+          'rxBytes': 8192,
+          'error': '',
         },
-      });
+      ],
+      'keymapPresets': [
+        {
+          'id': 'builtin-moba',
+          'name': 'MOBA 轮盘',
+          'category': 'MOBA',
+          'builtin': true,
+          'bindings': [
+            {
+              'id': 'q',
+              'label': 'Q',
+              'kind': 'key',
+              'scancode': 0x10,
+              'x': 0.7,
+              'y': 0.6,
+            },
+          ],
+        },
+      ],
+      'shortcutMacros': [
+        {
+          'id': 'm-1',
+          'name': '全选复制',
+          'steps': [
+            {'scancode': 0x1D, 'extended': false, 'down': true, 'delayMs': 5},
+            {'scancode': 0x2E, 'extended': false, 'down': true, 'delayMs': 5},
+            {'scancode': 0x2E, 'extended': false, 'down': false, 'delayMs': 5},
+            {'scancode': 0x1D, 'extended': false, 'down': false, 'delayMs': 5},
+          ],
+        },
+      ],
+      'session': {
+        'phase': 'connected',
+        'peerLabel': '4K 工作站',
+        'colorMode': 'yuv444',
+        'colorSupported': true,
+        'targetFps': 144,
+        'highFpsSupported': true,
+        'gamepadEnabled': true,
+        'gamepadSupported': true,
+        'gamepadBackend': 'vigem',
+        'portForwardSupported': true,
+      },
+    });
 
-      expect(parsed.session.colorMode, YqColorMode.yuv444);
-      expect(parsed.session.colorSupported, isTrue);
-      expect(parsed.session.targetFps, 144);
-      expect(parsed.session.highFpsSupported, isTrue);
-      expect(parsed.session.gamepadEnabled, isTrue);
-      expect(parsed.session.gamepadSupported, isTrue);
-      expect(parsed.session.gamepadBackend, 'vigem');
-      expect(parsed.session.portForwardSupported, isTrue);
-      expect(parsed.portForwards.length, 1);
-      expect(parsed.portForwards.first.boundPort, 8080);
-      expect(parsed.portForwards.first.activeConns, 2);
-      expect(parsed.keymapPresets.single.name, 'MOBA 轮盘');
-      expect(parsed.activeKeymapId, 'builtin-moba');
-      expect(parsed.shortcutMacros.single.steps.length, 4);
+    expect(parsed.session.colorMode, YqColorMode.yuv444);
+    expect(parsed.session.colorSupported, isTrue);
+    expect(parsed.session.targetFps, 144);
+    expect(parsed.session.highFpsSupported, isTrue);
+    expect(parsed.session.gamepadEnabled, isTrue);
+    expect(parsed.session.gamepadSupported, isTrue);
+    expect(parsed.session.gamepadBackend, 'vigem');
+    expect(parsed.session.portForwardSupported, isTrue);
+    expect(parsed.portForwards.length, 1);
+    expect(parsed.portForwards.first.boundPort, 8080);
+    expect(parsed.portForwards.first.activeConns, 2);
+    expect(parsed.keymapPresets.single.name, 'MOBA 轮盘');
+    expect(parsed.activeKeymapId, 'builtin-moba');
+    expect(parsed.shortcutMacros.single.steps.length, 4);
 
-      final bridge = YqFfiBridge.mock(initialState: parsed);
-      addTearDown(bridge.dispose);
-      bridge.disconnectSession();
-      expect(bridge.state.session.phase, YqSessionPhase.idle);
-      expect(bridge.state.portForwards.length, 1);
-      expect(bridge.state.portForwards.first.boundPort, 0);
-      expect(bridge.state.portForwards.first.activeConns, 0);
-      expect(bridge.state.keymapPresets.length, 1);
-      expect(bridge.state.shortcutMacros.length, 1);
-    },
-  );
+    final bridge = YqFfiBridge.mock(initialState: parsed);
+    addTearDown(bridge.dispose);
+    bridge.disconnectSession();
+    expect(bridge.state.session.phase, YqSessionPhase.idle);
+    expect(bridge.state.portForwards.length, 1);
+    expect(bridge.state.portForwards.first.boundPort, 0);
+    expect(bridge.state.portForwards.first.activeConns, 0);
+    expect(bridge.state.keymapPresets.length, 1);
+    expect(bridge.state.shortcutMacros.length, 1);
+  });
 
   testWidgets(
     'R1 Device Wall supports Grid/List toggle, Online/WOL filters, and 360x800 zero overflow',
@@ -378,17 +378,11 @@ void main() {
       final rKeyFinder = find.byKey(const Key('keymap_key_fps-r'));
       final g = await tester.startGesture(tester.getCenter(rKeyFinder));
       await tester.pump();
-      expect(
-        bridge.mockKeys.any((k) => k.scancode == 0x13 && k.down),
-        isTrue,
-      );
+      expect(bridge.mockKeys.any((k) => k.scancode == 0x13 && k.down), isTrue);
 
       await tester.tap(find.byKey(const Key('keymap_edit_mode_btn')));
       await tester.pumpAndSettle();
-      expect(
-        bridge.mockKeys.any((k) => k.scancode == 0x13 && !k.down),
-        isTrue,
-      );
+      expect(bridge.mockKeys.any((k) => k.scancode == 0x13 && !k.down), isTrue);
       expect(bridge.mockReleaseAllCount, greaterThan(beforeRelease));
       await g.up();
       await tester.pump();
@@ -582,7 +576,9 @@ void main() {
       await tester.ensureVisible(
         find.byKey(const Key('settings_default_gamepad_switch')),
       );
-      await tester.tap(find.byKey(const Key('settings_default_gamepad_switch')));
+      await tester.tap(
+        find.byKey(const Key('settings_default_gamepad_switch')),
+      );
       await tester.pumpAndSettle();
 
       expect(bridge.defaultColorMode, YqColorMode.yuv444);

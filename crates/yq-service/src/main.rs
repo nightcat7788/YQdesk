@@ -5,7 +5,8 @@
 //! - `uninstall [--data-dir <dir>]`
 //! - `start`
 //! - `stop [--data-dir <dir>]`
-//! - `sync [--seed-from <user_dir>] [--data-dir <dir>] [--owner-sid <SID>]`
+//! - `sync-config --seed-from <user_dir> [--data-dir <dir>] [--owner-sid <SID>]`
+//! - `upgrade-binaries` (installer only, service already stopped)
 //! - `status [--data-dir <dir>]`
 //! - `--service [--data-dir <dir>]` (Session 0 SCM dispatcher)
 //! - `--agent --data-dir <dir> [--session-id <id>] [--stop-event <name>]`
@@ -34,11 +35,12 @@ enum Action {
     Stop {
         data_dir: Option<PathBuf>,
     },
-    Sync {
-        seed_from: Option<PathBuf>,
+    SyncConfig {
+        seed_from: PathBuf,
         data_dir: Option<PathBuf>,
         owner_sid: Option<String>,
     },
+    UpgradeBinaries,
     Status {
         data_dir: Option<PathBuf>,
     },
@@ -55,7 +57,7 @@ enum Action {
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Action, String> {
     let items: Vec<String> = args.into_iter().collect();
     let Some(cmd) = items.first().map(String::as_str) else {
-        return Err("缺少子命令（支持 install / uninstall / start / stop / sync / status / --service / --agent）".to_owned());
+        return Err("缺少子命令（支持 install / uninstall / start / stop / sync-config / upgrade-binaries / status / --service / --agent）".to_owned());
     };
 
     let mut seed_from: Option<PathBuf> = None;
@@ -122,11 +124,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Action, String>
         "uninstall" => Ok(Action::Uninstall { data_dir }),
         "start" => Ok(Action::Start),
         "stop" => Ok(Action::Stop { data_dir }),
-        "sync" => Ok(Action::Sync {
-            seed_from,
+        // Older clients call `sync --seed-from`. Never infer an upgrade
+        // from a missing or empty configuration source.
+        "sync" | "sync-config" => Ok(Action::SyncConfig {
+            seed_from: seed_from
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| "同步配置需要 --seed-from <用户目录>".to_owned())?,
             data_dir,
             owner_sid,
         }),
+        "upgrade-binaries" if items.len() == 1 => Ok(Action::UpgradeBinaries),
+        "upgrade-binaries" => Err("升级服务程序不接受附加参数".to_owned()),
         "status" => Ok(Action::Status { data_dir }),
         "--service" => Ok(Action::Service { data_dir }),
         "--agent" => {
@@ -192,21 +200,15 @@ fn run(action: Action) -> Result<(), String> {
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
             scm::stop_service(&root)
         }
-        Action::Sync {
+        Action::SyncConfig {
             seed_from,
             data_dir,
             owner_sid,
         } => {
-            let custom = data_dir.is_some();
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
-            scm::sync_service(
-                &exe_path,
-                &root,
-                seed_from.as_deref(),
-                owner_sid.as_deref(),
-                custom,
-            )
+            scm::sync_service_config(&root, &seed_from, owner_sid.as_deref())
         }
+        Action::UpgradeBinaries => scm::upgrade_service_binaries(&exe_path),
         Action::Status { data_dir } => {
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
             scm::print_status(&root)
@@ -289,8 +291,8 @@ mod tests {
         );
         assert_eq!(
             parse_args(s(&["sync", "--seed-from", r"C:\Seed"])).unwrap(),
-            Action::Sync {
-                seed_from: Some(PathBuf::from(r"C:\Seed")),
+            Action::SyncConfig {
+                seed_from: PathBuf::from(r"C:\Seed"),
                 data_dir: None,
                 owner_sid: None,
             }
@@ -333,5 +335,35 @@ mod tests {
         assert!(parse_args(Vec::<String>::new()).is_err());
         assert!(parse_args(s(&["unknown"])).is_err());
         assert!(parse_args(s(&["install", "--seed-from"])).is_err());
+    }
+
+    #[test]
+    fn settings_sync_and_binary_upgrade_are_disjoint() {
+        for verb in ["sync-config", "sync"] {
+            assert_eq!(
+                parse_args(s(&[
+                    verb,
+                    "--seed-from",
+                    r"C:\Old portable",
+                    "--owner-sid",
+                    "S-1-5-21-11-22-33-1001",
+                ]))
+                .unwrap(),
+                Action::SyncConfig {
+                    seed_from: PathBuf::from(r"C:\Old portable"),
+                    data_dir: None,
+                    owner_sid: Some("S-1-5-21-11-22-33-1001".to_owned()),
+                }
+            );
+            assert!(parse_args(s(&[verb])).is_err());
+            assert!(parse_args(s(&[verb, "--seed-from", ""])).is_err());
+        }
+        assert_eq!(
+            parse_args(s(&["upgrade-binaries"])).unwrap(),
+            Action::UpgradeBinaries
+        );
+        assert!(parse_args(s(&["upgrade-binaries", "--seed-from", r"C:\Seed"])).is_err());
+        assert!(parse_args(s(&["upgrade-binaries", "--data-dir", r"C:\Data"])).is_err());
+        assert!(parse_args(s(&["upgrade-binaries", "--owner-sid", "S-1-5-18"])).is_err());
     }
 }

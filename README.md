@@ -1,6 +1,18 @@
-# YQdesk
+# <picture><source media="(prefers-color-scheme: dark)" srcset="docs/brand/YQdesk-on-dark.svg"><img alt="YQdesk" src="docs/brand/YQdesk.svg" width="240"></picture>
 
-> **0.5.0+7 内部测试**　[RC1 第 4 周变更与验证](docs/review-0.5/rc1-week4.zh-CN.md) · [0.5.0 RC1 计划](docs/YQDESK_0.5_RC1_PLAN.zh-CN.md) · [0.5 总体计划](docs/YQDESK_0.5_PLAN.zh-CN.md) · [项目审查与 OpenRemote 对照](docs/review-0.5/README.md)
+YQdesk 自研代码采用 [Apache License 2.0](LICENSE)。OpenGNB、Wintun 和其他第三方组件保留各自的许可。GNB 引擎源码单独管理，公开仓库包含 YQdesk 的组网和调用代码。参见[源码隔离与发布检查](docs/GNB_DISTRIBUTION.zh-CN.md)。
+
+> **0.5.0+27 内部测试**　[稳定性修复与验证记录](docs/review-0.5/ga-27.zh-CN.md) · [新版设备首页与桌面预览](docs/review-0.5/ga-26.zh-CN.md) · [Windows 快速入门](docs/QUICK_START.zh-CN.md) · [+25 验证记录](docs/review-0.5/ga-25.zh-CN.md) · [Windows 组网修复](docs/review-0.5/ga-24.zh-CN.md) · [0.5.0 RC1 计划](docs/YQDESK_0.5_RC1_PLAN.zh-CN.md) · [0.5 总体计划](docs/YQDESK_0.5_PLAN.zh-CN.md) · [项目审查与 OpenRemote 对照](docs/review-0.5/README.md)
+>
+> **0.6 开发中**　[+29 弱网恢复、操作延迟与高清文字](docs/review-0.6/desktop-29.zh-CN.md) · [+28 内测说明与实测结果](docs/review-0.6/desktop-28.zh-CN.md) · [Mac 主控与串流恢复](docs/superpowers/specs/2026-12-30-yqdesk-0.6-myvnc.md) · [PiuLink 源码对照与验收用例](docs/superpowers/specs/2026-12-30-yqdesk-0.6-piulink.md) · [固定画质修复与 Mac 主控验证](docs/review-0.6/controller-mac.zh-CN.md)
+>
+> **0.6.0+30**　桌面侧栏「我的设备」随设备上下线更新，只列出可以发起远程桌面的设备。列表可滚动。「全部设备」保留离线设备，方便唤醒和管理。
+>
+> **0.6.0+31**　修复 Windows 和 Mac 主控的中文输入法重连、全角标点和选词回车问题。终端在组词时保留方向键和回车给输入法。
+>
+> **0.6.0+32**　Windows 和 Mac 主控的普通窗口新增会话顶栏。点显示器可切屏、匹配窗口、选择远端虚拟屏分辨率或恢复原屏。点连接时长可查看近 60 秒延迟、帧率与解码码率。控制中心和断开按钮常驻顶栏。 [使用说明与验证记录](docs/review-0.6/desktop-32.zh-CN.md)
+>
+> **0.6.0+33**　远控窗口右上角的「控制中心」改为分级菜单。悬停或点击分类展开左侧选项，按 Esc 逐级收起。Ctrl+Alt+→ 切换下一屏，Windows 上 Ctrl+Alt+F 切换全屏。
 >
 > 当前开发版的[连接方式](docs/network-dual-mode-routing.md)仅允许局域网直连与 GNB 跨网。连接成功后提示实际线路，均不可用时说明原因并停止。[第四阶段验证](docs/review-0.5/phase4.zh-CN.md)记录本地回归、Windows 安装包和待实测项。[双机验收](docs/review-0.5/gnb-pair.zh-CN.md)与[管理员验收](docs/review-0.5/phase4-lab.zh-CN.md)分别收集跨网和系统重启证据。下方发布版本与试点包按各自版本说明使用。
 
@@ -21,7 +33,7 @@
   - `YQdesk-windows-x64.zip`：Windows x64 绿色便携包
   - `YQdesk-android-arm64.apk`：Android `arm64-v8a` 原生硬件解码控制端 APK（`MediaCodec` + `SurfaceTexture` + `AudioTrack`）
   - `yq-server-linux-x86_64.tar.gz`：Linux x86_64 自托管服务端与 `yq-cli`
-- **内置官方网页门户与目录中继**：`https://desktop.homedns.net`（零安装浏览器远控，支持扫码 `?id=` 直连、Web Audio 声音、中文输入法、双向剪贴板、触屏手势与 15 分钟只读分享）
+- **0.5 网页目录**　登录后可查看设备，扫码可复制设备号。请使用 YQdesk 客户端通过局域网直连或 GNB 跨网连接。公网目录不再提供浏览器远控或观看链接。自托管用户需同时更新服务端。
 - **更新日志**：详见 [CHANGELOG.md](CHANGELOG.md)
 
 ---
@@ -44,9 +56,9 @@
 │ Wire Protocol v2 · iroh QUIC · TUN 物理网卡绑定 · 静止锐化 · RS-FEC · YUV444   │
 │ Opus 音频 · 1 TiB/25 万文件 FileEngine · 端口转发 · 网络诊断 2.0 · OpenGNB      │
 └───────────────────▲────────────────────────────────────────────────────────────┘
-                    │ 目录注册 / 账号多租户 / 限时分享 / GNB 坐标 / 加密 QUIC 中继
+                    │ 目录注册 / 账号与设备列表 / GNB 协调
 ┌───────────────────▼────────────────────────────────────────────────────────────┐
-│ crates/yq-server/ (单二进制自托管目录 API + WebCodecs/Audio 门户 + iroh-relay)  │
+│ crates/yq-server/ (单二进制自托管目录 API + 网页设备列表)  │
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -57,8 +69,8 @@
 | `crates/yq-ffi` | `0.5.0` | 五端共用 C-ABI 动态/静态库（`yq_ffi`）：托管主控/被控运行时、局域网与 GNB 选路、Android 视频/音频环形队列桥、一键脱敏诊断包导出、高频零 JSON 键鼠、AI Agent 与 OpenGNB 宿主。 |
 | `crates/yq-service` | `0.5.0` | Windows `SYSTEM` 无人值守系统服务（`yq-service.exe`）：Session 0 守护、`Default ↔ Winlogon` 安全桌面跟随（穿透 UAC 与锁屏）、NTFS Owner/SDDL 加固与心跳失活无感回退。 |
 | `crates/yq-cli` | `0.5.0` | 跨平台 CLI 与 AI Agent 远程操控客户端（`yq-cli`）：免画面视频暂停直连，支持设备发现、网络诊断、远程终端、递归文件传输、截屏与 Windows UIA `--bg` 后台操作。 |
-| `crates/yq-server` | `0.3.0` | Linux / Windows 单二进制自托管服务端（SQLite WAL）：账号多租户、OpenGNB 协调、WebCodecs + Web Audio + 中文 IME + 双向剪贴板 + 触屏门户、15 分钟限时分享与内嵌 `iroh-relay`。 |
-| `app_flutter` | `0.5.0+7` | 五端自适应 Flutter 客户端（Windows / macOS / Linux / Android / iOS）：石板灰与雾白双主题、无边框沉浸窗、100%–300% 缩放镜、拖入三落点、手机 Snug 竖屏工作区、纯 Dart 二维码扫码快连与 Android `MediaCodec`/`AudioTrack` 引擎。 |
+| `crates/yq-server` | `0.3.0` | Linux / Windows 自托管目录、账号、设备列表与 GNB 协调服务。回环监听可用于本机预览，0.5 客户端禁用公网和中继回退。 |
+| `app_flutter` | `0.6.0+33` | 五端自适应 Flutter 客户端（Windows / macOS / Linux / Android / iOS），支持设备概览、授权后桌面预览、深浅主题、无边框窗口、100%–300% 缩放、拖放、手机竖屏布局、二维码快连与 Android `MediaCodec`/`AudioTrack` 引擎。 |
 | `crates/yq-app-desktop` | `0.3.0` | 归档旧版 Slint 桌面原型（已移出 `default-members`，按需通过 `-p yq-app-desktop` 编译，详见 [README](crates/yq-app-desktop/README.md)）。 |
 | `crates/yq-bench` | `0.3.0` | 端到端延迟、首帧、弱网损伤链路、FEC 与拥塞控制基准测试工具。 |
 
@@ -108,13 +120,12 @@ pwsh -NoProfile -File packaging/windows/test-package.ps1 -OutputDir dist/windows
 # Linux 需提前安装 cmake 与 pkg-config（用于内嵌 libopus 音频解码）
 CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release -p yq-server -p yq-cli
 
-# 示例启动（详见 crates/yq-server/deploy/README.md）
+# 0.5 目录示例使用默认 GNB 索引。关闭中继时，当前 CLI 会忽略 --public-host。
+# 既有自建索引部署请保留原设置，并在升级后核对实际下发的索引地址。
 ./target/release/yq-server \
   --db /var/lib/yq/yq.sqlite \
   --http 0.0.0.0:8710 \
-  --relay on \
-  --relay-http 0.0.0.0:8711 \
-  --public-host your.domain.example \
+  --relay off \
   --trust-proxy
 ```
 

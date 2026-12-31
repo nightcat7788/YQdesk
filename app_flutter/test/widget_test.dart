@@ -8,7 +8,10 @@ import 'package:yqdesk_flutter/src/input/scancode_map.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 import 'package:yqdesk_flutter/src/widgets/status_banner.dart';
 
+import 'support/desktop_texture.dart';
+
 void main() {
+  setUp(mockDesktopTexture);
   testWidgets(
     'Responsive layout switches between desktop sidebar and mobile NavigationBar',
     (WidgetTester tester) async {
@@ -224,6 +227,23 @@ void main() {
       );
       expect(okBanner.kind, YqNetworkStatusKind.ok);
       expect(find.text('服务器注册成功'), findsOneWidget);
+      bridge.setMockState(
+        bridge.state.copyWith(
+          networkStatus: '目录请求超时',
+          networkStatusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final diagnose = find.byKey(const Key('registration_run_doctor'));
+      await tester.ensureVisible(diagnose);
+      await tester.tap(diagnose);
+      await tester.pumpAndSettle();
+      expect(bridge.state.doctor.hasResult, isTrue);
+      expect(
+        fieldText('network_server_url_field'),
+        'https://dir.yqdesk.example:8443',
+      );
+      expect(fieldText('network_reg_code_field'), 'TEAM-2026');
     },
   );
 
@@ -235,6 +255,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '设计部渲染主机',
             signal: YqSignalLevel.good,
             sessionTime: '04:12',
@@ -528,6 +549,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '工作站 A',
             signal: YqSignalLevel.good,
             rttMs: 12,
@@ -755,6 +777,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '超长设备名称-生产渲染主机-01',
             signal: YqSignalLevel.fair,
             rttMs: 42,
@@ -830,7 +853,7 @@ void main() {
               cursorLockCalls.add(locked);
               return locked;
             }
-            if (call.method == 'ensureTexture') return null;
+            if (call.method == 'ensureTexture') return 77;
             return true;
           });
       addTearDown(() {
@@ -843,6 +866,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '游戏主机',
             signal: YqSignalLevel.good,
             rttMs: 8,
@@ -986,6 +1010,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '触控测试机',
             signal: YqSignalLevel.good,
             width: 1920,
@@ -1126,6 +1151,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'Mac 远控主机',
             signal: YqSignalLevel.good,
             width: 1920,
@@ -1238,6 +1264,52 @@ void main() {
       expect(bridge.mockKeys.any((k) => k.scancode == 0x38 && !k.down), isTrue);
     },
   );
+
+  testWidgets('terminal IME owns candidate navigation and confirmation', (
+    tester,
+  ) async {
+    final bridge = YqFfiBridge.mock();
+    addTearDown(bridge.dispose);
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(YqDeskApp(bridge: bridge));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('nav_item_devices')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('device_terminal_619204831')));
+    await tester.pumpAndSettle();
+    final input = find.byKey(const Key('terminal_input_field'));
+    await tester.enterText(input, 'first');
+    await tester.tap(find.byKey(const Key('terminal_send_btn')));
+    await tester.pumpAndSettle();
+    await tester.showKeyboard(input);
+    final controller = tester.widget<TextField>(input).controller!;
+    const spelling = TextEditingValue(
+      text: 'ni',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
+    );
+    tester.testTextInput.updateEditingValue(spelling);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(controller.text, 'ni');
+    tester.testTextInput.updateEditingValue(spelling);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    expect(controller.value, spelling);
+    expect(find.textContaining('executed: ni'), findsNothing);
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '你',
+        selection: TextSelection.collapsed(offset: 1),
+      ),
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('executed: 你'), findsOneWidget);
+  });
 
   testWidgets(
     'Stage 3A Dual-Mode Remote Terminal covers headless full-screen, desktop upgrade, drawer & 4 states',
@@ -1451,6 +1523,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '窄屏测试主机-01',
             signal: YqSignalLevel.good,
             rttMs: 19,
@@ -1549,6 +1622,7 @@ void main() {
           ],
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '内网跳板主机',
             signal: YqSignalLevel.good,
             width: 1920,
@@ -2040,10 +2114,7 @@ void main() {
         () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
       );
       expect(find.byKey(const Key('recent_devices_grid')), findsOneWidget);
-      expect(
-        find.byKey(const Key('recent_copy_id_619204831')),
-        findsOneWidget,
-      );
+      expect(find.byKey(const Key('recent_copy_id_619204831')), findsOneWidget);
       await tester.tap(find.byKey(const Key('recent_copy_id_619204831')));
       await tester.pumpAndSettle();
       expect(copiedId, '619204831');

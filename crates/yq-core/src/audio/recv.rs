@@ -45,8 +45,8 @@
 //! the "on change" notification alone does not cover the latency the link
 //! already has — then drains `due()` to the sink: a `Frame` is written as
 //! decoded, a `Missing` slot gets one silent frame (the codec is not on this
-//! side of the buffer), and when the sink is due for a frame and `due()` had
-//! nothing, `on_underflow` supplies the silent frame and the buffer's
+//! side of the buffer), and when a full frame of silence fits in a real gap,
+//! `on_underflow` supplies the silent frame and the buffer's
 //! underflow bookkeeping. While the `enabled` watch is low the cadence keeps
 //! running so the buffer stays bounded, but nothing is written.
 //!
@@ -198,20 +198,25 @@ pub fn run_audio_receiver<K: AudioCodec + 'static>(
         Arc::clone(&channel_drops),
         stop_rx.clone(),
     ));
-    let player = tokio::spawn(playout_loop(
-        session,
-        sink,
-        playout,
-        format,
-        offer_rx,
-        enabled,
-        video_latency,
-        stop_rx,
-        stop_tx.clone(),
-        stats_tx,
-        channel_drops,
-        now_ns,
-    ));
+    // A device write may block for a full audio period. Keep it off the
+    // network executor and keep the sink on the same thread for its lifetime.
+    let player_stop_tx = stop_tx.clone();
+    let player = tokio::task::spawn_blocking(move || {
+        playout_loop(
+            session,
+            sink,
+            playout,
+            format,
+            offer_rx,
+            enabled,
+            video_latency,
+            stop_rx,
+            player_stop_tx,
+            stats_tx,
+            channel_drops,
+            now_ns,
+        )
+    });
     Ok(AudioReceiverHandle {
         stats: stats_rx,
         stop_tx,
@@ -431,128 +436,138 @@ async fn read_loop<K: AudioCodec>(
     }
 }
 
+/// The controller clock runs at 1x, but a sampled clock can publish the
+/// same value across several device polls. Keep its epoch and use only
+/// elapsed monotonic time between samples. A stopped clock can coast for
+/// at most one PCM period. Never rewind on a delayed update.
+struct PlayoutClock {
+    anchor: u64,
+    since: std::time::Instant,
+    last: u64,
+    period: Duration,
+}
+
+impl PlayoutClock {
+    fn new(sample: u64, at: std::time::Instant, period: Duration) -> Self {
+        Self {
+            anchor: sample,
+            since: at,
+            last: sample,
+            period,
+        }
+    }
+
+    fn sample(&mut self, sample: u64, at: std::time::Instant) -> u64 {
+        if sample > self.anchor {
+            self.anchor = sample;
+            self.since = at;
+        }
+        let elapsed = at.saturating_duration_since(self.since).min(self.period);
+        self.last = self
+            .last
+            .max(self.anchor.saturating_add(elapsed.as_nanos() as u64));
+        self.last
+    }
+}
+
 /// The playout task: offers what the datagram task decoded, and on the 2 ms
 /// cadence feeds the buffer its two inputs (the session clock, the video
 /// latency watch), drains `due()` to the sink, and runs the underflow
 /// bookkeeping when the sink is due for a frame and `due()` had nothing.
 #[allow(clippy::too_many_arguments)]
-async fn playout_loop(
+fn playout_loop(
     session: Arc<ControllerSession>,
     mut sink: Box<dyn AudioSink>,
     mut playout: AudioPlayout,
     format: AudioFormat,
     mut offers: mpsc::Receiver<WireOffer>,
     enabled: watch::Receiver<bool>,
-    mut video_latency: watch::Receiver<Option<u64>>,
-    mut stop: watch::Receiver<bool>,
+    video_latency: watch::Receiver<Option<u64>>,
+    stop: watch::Receiver<bool>,
     stop_tx: watch::Sender<bool>,
     stats_tx: watch::Sender<AudioStats>,
     channel_drops: Arc<AtomicU64>,
     now_ns: impl Fn() -> u64,
 ) {
-    let frame_ns = u64::from(format.frame_ms) * NS_PER_MS;
-    let silent_frame = vec![0i16; format.samples_per_frame() * usize::from(format.channels.max(1))];
-    // The video-latency watch's sender lives with the app's wiring; if it is
-    // ever dropped, no change will ever come again and the arm retires (a
-    // resolved-Err select arm would otherwise spin).
-    let mut listen_video = true;
-    // When the sink was last fed (any write): the underflow detector's
-    // "the sink is due for its next frame" test runs against it.
-    let mut last_write: Option<u64> = None;
+    #[cfg(windows)]
+    let _priority = crate::thread_priority::PriorityGuard::audio();
+    let silent_frame = vec![0i16; format.samples_per_frame() * usize::from(format.channels)];
     let mut warned_sink = false;
-    let mut play_tick = tokio::time::interval(PLAY_TICK);
-    play_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = stop.changed() => {
-                if *stop.borrow() {
-                    break;
-                }
-            }
-            _ = session.wait_closed() => break,
-            offer = offers.recv() => match offer {
-                Some(WireOffer { frame, plc }) => {
-                    if plc {
-                        playout.offer_plc(frame, now_ns());
-                    } else {
-                        playout.offer(frame, now_ns());
-                    }
-                }
-                // The datagram side is gone: the path is over.
-                None => break,
-            },
-            res = video_latency.changed(), if listen_video => {
-                match res {
-                    Ok(()) => {
-                        if let Some(g2g) = *video_latency.borrow() {
-                            playout.set_video_latency_ns(g2g);
-                        }
-                    }
-                    Err(_) => listen_video = false,
-                }
-            }
-            _ = play_tick.tick() => {
-                let now = now_ns();
-                // Every round: the session clock's latest view.
-                let clock = session.clock();
-                playout.set_offset_ns(clock.offset_ns, clock.rtt_ns);
-                let on = *enabled.borrow();
-                let mut wrote = false;
-                for item in playout.due(now) {
-                    match item {
-                        PlayoutItem::Frame(frame) => {
-                            if on && write(&mut sink, &frame.pcm, format, &mut warned_sink) {
-                                wrote = true;
-                            }
-                        }
-                        // A slot nothing filled (a gap the wire never
-                        // covered, silence the sender did not send, the
-                        // stream's end): one silent frame.
-                        PlayoutItem::Missing { .. } => {
-                            if on && write(&mut sink, &silent_frame, format, &mut warned_sink) {
-                                wrote = true;
-                            }
-                        }
-                    }
-                }
-                if wrote {
-                    last_write = Some(now);
-                }
-                // The sink consumed the last frame's worth of time and this
-                // round had nothing for it: an underflow — the buffer counts
-                // it and may deepen its target; the sink gets its silence.
-                if on
-                    && !wrote
-                    && last_write.is_some_and(|at| now >= at.saturating_add(frame_ns))
-                {
-                    let (samples, _) = playout.on_underflow(now);
-                    let wrote_ok = if samples == silent_frame.len() {
-                        write(&mut sink, &silent_frame, format, &mut warned_sink)
-                    } else {
-                        let frame = vec![0i16; samples];
-                        write(&mut sink, &frame, format, &mut warned_sink)
-                    };
-                    if wrote_ok {
-                        last_write = Some(now);
-                    }
-                }
-                // The buffer's counters plus the offer channel's drops,
-                // which live in the datagram task and are folded in here
-                // (N-1).
-                let mut stats = playout.stats();
-                stats.channel_full_drops = channel_drops.load(Ordering::Relaxed);
-                stats_tx.send_replace(stats);
+    let mut next_tick = std::time::Instant::now();
+    let mut media_time = PlayoutClock::new(
+        now_ns(),
+        std::time::Instant::now(),
+        Duration::from_millis(u64::from(format.frame_ms)),
+    );
+    let mut read_clock = || media_time.sample(now_ns(), std::time::Instant::now());
+    // Closing the session ends read_loop and drops the only offer sender.
+    // A blocking task must also exit on runtime shutdown, when its reader
+    // is cancelled without getting a chance to send a stop signal.
+    while !*stop.borrow() && !offers.is_closed() {
+        let now = read_clock();
+        let clock = session.clock();
+        playout.set_offset_ns(clock.offset_ns, clock.rtt_ns);
+        if let Some(g2g) = *video_latency.borrow() {
+            playout.set_video_latency_ns(g2g);
+        }
+        // Drain only the queue snapshot. Continuous input cannot starve a
+        // deadline, and already queued RED/PLC frames precede the gap check.
+        let queued = offers.len();
+        for _ in 0..queued {
+            let Ok(WireOffer { frame, plc }) = offers.try_recv() else {
+                break;
+            };
+            if plc {
+                playout.offer_plc(frame, now);
+            } else {
+                playout.offer(frame, now);
             }
         }
-        if *stop.borrow() {
-            break;
+        let items = playout.due(now);
+        let mut changed = queued > 0 || !items.is_empty();
+        let can_write = || *enabled.borrow() && !*stop.borrow() && !offers.is_closed();
+        // A failed write is a device error, never a reason to send the
+        // device another full silent period on this tick.
+        if items.is_empty() && can_write() && playout.needs_silence(now) {
+            let (samples, _) = playout.on_underflow(now);
+            debug_assert_eq!(samples, silent_frame.len());
+            if write(&mut sink, &silent_frame, format, &mut warned_sink) {
+                playout.note_silence_write(read_clock());
+            }
+            changed = true;
+        }
+        for item in items {
+            if !can_write() {
+                break;
+            }
+            let pcm = match &item {
+                PlayoutItem::Frame(frame) => frame.pcm.as_slice(),
+                PlayoutItem::Missing { seq, .. } if !playout.prepare_missing(*seq, now) => continue,
+                PlayoutItem::Missing { .. } => &silent_frame,
+            };
+            if !write(&mut sink, pcm, format, &mut warned_sink) {
+                break;
+            }
+            playout.note_sink_write(read_clock());
+        }
+        if changed {
+            let mut stats = playout.stats();
+            stats.channel_full_drops = channel_drops.load(Ordering::Relaxed);
+            stats_tx.send_replace(stats);
+        }
+        // Use a monotonic deadline even with a stepped media clock. If a
+        // blocking write overran the tick, resume without a burst of polls.
+        next_tick += PLAY_TICK;
+        let after = std::time::Instant::now();
+        if next_tick > after {
+            std::thread::sleep(next_tick - after);
+        } else {
+            next_tick = after;
         }
     }
     let mut stats = playout.stats();
     stats.channel_full_drops = channel_drops.load(Ordering::Relaxed);
     stats_tx.send_replace(stats);
-    // Wake the other unit from its wait, whatever ended this loop.
     let _ = stop_tx.send(true);
 }
 
@@ -581,6 +596,18 @@ fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stepped_playout_clock_tracks_elapsed_time_only_for_one_period() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut clock = PlayoutClock::new(10 * NS_PER_MS, start, Duration::from_millis(20));
+        assert_eq!(clock.sample(10 * NS_PER_MS, at(2)), 12 * NS_PER_MS);
+        assert_eq!(clock.sample(10 * NS_PER_MS, at(42)), 30 * NS_PER_MS);
+        assert_eq!(clock.sample(19 * NS_PER_MS, at(43)), 30 * NS_PER_MS);
+        assert_eq!(clock.sample(54 * NS_PER_MS, at(44)), 54 * NS_PER_MS);
+        assert_eq!(clock.sample(55 * NS_PER_MS, at(45)), 55 * NS_PER_MS);
+    }
     use crate::audio::codec::AudioError;
     use crate::protocol::AUDIO_CODEC_OPUS;
     use std::sync::atomic::{AtomicU64, Ordering};

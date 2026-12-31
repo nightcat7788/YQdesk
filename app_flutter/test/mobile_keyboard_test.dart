@@ -1,8 +1,11 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+
+import 'support/desktop_texture.dart';
 
 const _phones = TargetPlatformVariant({
   TargetPlatform.android,
@@ -11,7 +14,7 @@ const _phones = TargetPlatformVariant({
 const _desktops = TargetPlatformVariant({
   TargetPlatform.windows,
   TargetPlatform.linux,
-  TargetPlatform.macOS,
+  if (bool.fromEnvironment('YQ_MAC_CONTROL')) TargetPlatform.macOS,
 });
 
 Future<YqFfiBridge> _start(WidgetTester tester, Size size) async {
@@ -20,6 +23,7 @@ Future<YqFfiBridge> _start(WidgetTester tester, Size size) async {
       deviceId: '310031137',
       session: YqSessionState(
         phase: YqSessionPhase.connected,
+        frameSeq: 1,
         peerLabel: '测试主机',
         width: 1920,
         height: 1080,
@@ -43,6 +47,7 @@ Future<void> _tap(WidgetTester tester, String id) async {
 }
 
 void main() {
+  setUp(mockDesktopTexture);
   testWidgets('the phone dock and keybar toggle the same native keyboard', (
     tester,
   ) async {
@@ -140,7 +145,12 @@ void main() {
       expect(find.byKey(const Key('keybar_ime_btn')), findsNothing);
       tester.view.physicalSize = const Size(1024, 768);
       await tester.pumpAndSettle();
-      await _tap(tester, 'hud_floating_ball');
+      await _tap(
+        tester,
+        defaultTargetPlatform == TargetPlatform.linux
+            ? 'hud_floating_ball'
+            : 'session_controls',
+      );
       expect(find.byKey(const Key('hud_action_soft_keyboard')), findsNothing);
     },
     variant: _desktops,

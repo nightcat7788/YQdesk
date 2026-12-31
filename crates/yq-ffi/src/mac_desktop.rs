@@ -1,5 +1,5 @@
 //! Mac desktop policy shared by the controller and the native macOS host.
-//! Directory metadata can prevent an unsupported connection. Only the
+//! Old directories can report 'macos' even for an updated host. Only the
 //! authenticated session's feature exchange may enable capture or input.
 use yq_core::protocol::{
     FEATURE_MAC_HOST, FEATURE_MAC_INPUT, FEATURE_MAC_SCREEN, FEATURE_MAC_UNAVAILABLE,
@@ -194,6 +194,22 @@ pub(super) mod native {
 mod tests {
     use super::native::*;
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_host_advertises_desktop_capability_to_directory_and_lan() {
+        assert_eq!(crate::state::current_platform(), "macos-desktop");
+    }
+
+    #[test]
+    fn legacy_mac_hint_needs_real_host_and_screen_features() {
+        assert!(desktop_error(true, FEATURE_MAC_SCREEN | FEATURE_MAC_INPUT).is_some());
+        assert!(desktop_error(true, FEATURE_MAC_HOST).is_some());
+        let view_only = FEATURE_MAC_HOST | FEATURE_MAC_SCREEN;
+        assert!(desktop_error(true, view_only).is_none());
+        assert!(!input_allowed(true, view_only));
+        assert!(!input_allowed(false, view_only | FEATURE_MAC_INPUT));
+    }
 
     #[test]
     fn mac_input_requires_control_screen_and_accessibility() {

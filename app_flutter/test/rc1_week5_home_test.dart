@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
@@ -38,6 +39,44 @@ void main() {
   final local = _key('assist_local_device_card');
   final partner = _key('assist_partner_connect_card');
   final recent = _key('recent_devices_grid');
+
+  testWidgets('local info jump and Escape move focus without enabling access', (
+    tester,
+  ) async {
+    final bridge = await _home(
+      tester,
+      size: const Size(360, 640),
+      state: const YqState(allowRemote: false),
+    );
+    final jump = _key('jump_to_local');
+    await tester.tap(jump);
+    await tester.pumpAndSettle();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'assist_local');
+    expect(find.textContaining('本机未开启被控'), findsOneWidget);
+    expect(bridge.state.allowRemote, isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'assist_jump');
+    expect(jump.hitTestable(), findsOneWidget);
+    expect(bridge.state.allowRemote, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('reduced motion jumps to the local controls in a single frame', (
+    tester,
+  ) async {
+    final platform = tester.binding.platformDispatcher;
+    platform.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+      disableAnimations: true,
+    );
+    addTearDown(platform.clearAccessibilityFeaturesTestValue);
+    final bridge = await _home(tester, size: const Size(360, 720));
+    bridge.clearMockInputLogs();
+    await tester.tap(_key('jump_to_local'));
+    await tester.pump();
+    expect(_key('copy_device_id_button').hitTestable(), findsOneWidget);
+    expect(bridge.mockDispatchedCommands, isEmpty);
+  });
 
   for (final size in [const Size(360, 800), const Size(1280, 800)]) {
     testWidgets('recent devices stay compact and expand at $size', (
@@ -86,6 +125,44 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets(
+    'typed id with an old Mac hint still negotiates a view-only desktop',
+    (tester) async {
+      final bridge = await _home(
+        tester,
+        state: const YqState(
+          account: YqAccountState(loggedIn: true, thisDeviceBound: true),
+          devices: [
+            YqDeviceItem(
+              id: '100000001',
+              name: 'Mac Studio',
+              platform: 'macos',
+              online: true,
+              controlled: false,
+              accountBound: true,
+            ),
+          ],
+        ),
+      );
+      await tester.tap(_key('nav_item_assist'));
+      await tester.pumpAndSettle();
+      await tester.enterText(target, '100000001');
+      await tester.tap(find.text('仅观看'));
+      await tester.pumpAndSettle();
+      expect(find.text('对方暂不支持桌面'), findsNothing);
+      await tester.tap(_key('connect_partner_button'));
+      await tester.pumpAndSettle();
+      final request = bridge.mockDispatchedCommands.singleWhere(
+        (c) => c['op'] == 'connect',
+      );
+      expect(request['permission'], 'view');
+      expect(request['target'], '100000001');
+      expect(request['headlessFiles'], isFalse);
+      expect(request['headlessTerminal'], isFalse);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
 
   testWidgets(
     'prefill keeps view permission, clears credentials and waits for submit',

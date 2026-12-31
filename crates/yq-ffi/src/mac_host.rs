@@ -58,12 +58,28 @@ unsafe extern "C" {
     fn yqm_mouse(action: i32, button: i32, x: u16, y: u16, dx: i32, dy: i32, flags: u64);
 }
 
-fn display() -> Option<(u32, DisplayInfo)> {
-    let (mut width, mut height) = (0, 0);
-    let id = unsafe { yqm_display(&mut width, &mut height) };
-    let (width, height) = dimensions(width, height)?;
-    (id != 0).then_some((
-        id,
+// Source geometry must remain distinct from the capped NV12 surface.
+// A 4K display and a 1440p display can both encode at 1920x1080.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Surface {
+    id: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Surface {
+    fn current() -> Self {
+        let (mut width, mut height) = (0, 0);
+        let id = unsafe { yqm_display(&mut width, &mut height) };
+        Self { id, width, height }
+    }
+}
+
+fn display() -> Option<(Surface, DisplayInfo)> {
+    let surface = Surface::current();
+    let (width, height) = dimensions(surface.width, surface.height)?;
+    (surface.id != 0).then_some((
+        surface,
         DisplayInfo {
             display_id: 0,
             width,
@@ -117,6 +133,7 @@ impl Drop for Buffer {
 
 struct Screen {
     ptr: Ptr,
+    surface: Surface,
     encoder: Arc<Mutex<VideoToolbox>>,
     generation: u64,
     display: DisplayInfo,
@@ -155,6 +172,7 @@ impl Capture for Screen {
         Ok(Some(CapturedFrame {
             texture: VideoTexture::new(Pixel {
                 buffer: Buffer(pixel),
+                surface: self.surface,
                 generation: self.generation,
                 encoder: Arc::downgrade(&self.encoder),
             }),
@@ -171,7 +189,7 @@ struct Source {
     input: Input,
     current: Option<Screen>,
     display: DisplayInfo,
-    id: u32,
+    surface: Surface,
     last_check: Instant,
 }
 
@@ -210,6 +228,18 @@ impl Capture for Source {
         // A lost display can already have been replaced by another main
         // display. Close input before the sender starts draining its writer.
         if matches!(&result, Err(PlatformError::DeviceLost(_))) {
+            // ScreenCaptureKit can stop the old stream during a mode switch,
+            // before the next periodic display check. Reopen only on evidence
+            // of a resize of the same authorized display, never on a generic
+            // stream failure or when the main display has been replaced.
+            if unsafe { yqm_screen() }
+                && let Some((surface, size)) = display()
+                && surface.id == self.surface.id
+                && surface != self.surface
+            {
+                self.update_display(generation, surface, size);
+                return Ok(None);
+            }
             let mut keys = self.input.lock();
             if keys.generation != generation {
                 return Ok(None);
@@ -222,16 +252,21 @@ impl Capture for Source {
 
 impl Source {
     fn display_ready(&mut self, generation: u64) -> Result<bool, PlatformError> {
-        let (_, size) = display()
-            .filter(|(id, _)| *id == self.id)
+        let (surface, size) = display()
+            .filter(|(surface, _)| surface.id == self.surface.id)
             .ok_or_else(|| PlatformError::DeviceLost("main display changed".into()))?;
+        Ok(self.update_display(generation, surface, size))
+    }
+
+    fn update_display(&mut self, generation: u64, surface: Surface, size: DisplayInfo) -> bool {
         let mut keys = self.input.lock();
         if keys.generation != generation {
-            return Ok(false);
+            return false;
         }
-        if !keys.refresh && (size.width, size.height) == (self.display.width, self.display.height) {
-            return Ok(true);
+        if !keys.refresh && surface == self.surface {
+            return true;
         }
+        self.surface = surface;
         self.display = size;
         // Invalidate even an in-flight encode before dropping the old
         // surface. Never overwrite a pause which won the race.
@@ -245,7 +280,7 @@ impl Source {
             true
         });
         self.current = None;
-        Ok(false)
+        false
     }
 
     fn poll_active(
@@ -258,14 +293,17 @@ impl Source {
             .current
             .as_ref()
             .is_none_or(|s| s.generation != generation);
-        if (opening || recheck) && !self.display_ready(generation)? {
+        // Input or the encoder may already have noticed a resize. Rebuild
+        // on the next capture poll instead of waiting for the periodic check.
+        let check_display = opening || recheck || self.input.lock().refresh;
+        if check_display && !self.display_ready(generation)? {
             return Ok(None);
         }
         if opening {
             self.current = None;
             let ptr = unsafe {
                 yqm_start(
-                    self.id,
+                    self.surface.id,
                     self.display.width,
                     self.display.height,
                     std::ptr::from_ref(&self.active).cast(),
@@ -300,6 +338,7 @@ impl Source {
             let encoder = Arc::new(Mutex::new(VideoToolbox(encoder)));
             self.current = Some(Screen {
                 ptr,
+                surface: self.surface,
                 encoder,
                 generation,
                 display: self.display.clone(),
@@ -340,12 +379,12 @@ impl Drop for VideoToolbox {
 // or feed stale pixels into the next generation's reference chain.
 struct Pixel {
     buffer: Buffer,
+    surface: Surface,
     generation: u64,
     encoder: Weak<Mutex<VideoToolbox>>,
 }
 
 struct H264 {
-    display_id: u32,
     encoder: Weak<Mutex<VideoToolbox>>,
     kbps: u32,
     input: Input,
@@ -462,20 +501,33 @@ impl Encoder for H264 {
         };
         let resumed = self.generation != Some(pixel.generation);
         let result = self.encode_pixel(&frame, pixel, &encoder, force, resumed);
+        let current = Surface::current();
         // Pause or device loss can win while VideoToolbox is running. Check
         // before propagating an obsolete result or authorizing input.
         let mut keys = self.input.lock();
         if keys.generation != pixel.generation {
             return Ok(skipped());
         }
-        let bytes = result?;
+        // A live resize can race any frame, including a delta on an already
+        // authorized desktop. Never publish or continue that reference chain.
+        if keys.refresh || current != pixel.surface {
+            keys.invalidate_surface();
+            return Ok(skipped());
+        }
+        // VideoToolbox can advance its reference chain before a sample is
+        // dropped or fails conversion. Require a fresh IDR on the next
+        // frame, without reopening capture or hiding the encoder failure.
+        let bytes = result.inspect_err(|_| {
+            self.generation = None;
+            // Don't keep dragging or typing against an obsolete image.
+            // Keep the stream generation so the next IDR can resume input
+            // without reopening ScreenCaptureKit or resetting permissions.
+            keys.surface = None;
+            keys.release();
+        })?;
         if resumed {
             self.generation = Some(pixel.generation);
-            keys.surface = (self.can_input && !keys.revoked).then_some((
-                self.display_id,
-                frame.display.width,
-                frame.display.height,
-            ));
+            keys.surface = (self.can_input && !keys.revoked).then_some(pixel.surface);
         }
         Ok(bytes)
     }
@@ -496,10 +548,9 @@ fn open(
     active: watch::Sender<Option<u64>>,
     input: Input,
     can_input: bool,
-    (id, display): (u32, DisplayInfo),
+    (surface, display): (Surface, DisplayInfo),
 ) -> (Source, H264) {
     let encoder = H264 {
-        display_id: id,
         encoder: Weak::new(),
         kbps: KBPS,
         input: input.clone(),
@@ -512,7 +563,7 @@ fn open(
             input,
             current: None,
             display,
-            id,
+            surface,
             last_check: Instant::now(),
         },
         encoder,
@@ -535,7 +586,7 @@ impl Input {
 #[derive(Default)]
 struct Keys {
     generation: u64,
-    surface: Option<(u32, u16, u16)>,
+    surface: Option<Surface>,
     refresh: bool,
     revoked: bool,
     held: BTreeSet<u16>,
@@ -546,6 +597,12 @@ struct Keys {
 }
 
 impl Keys {
+    fn invalidate_surface(&mut self) {
+        self.surface = None;
+        self.refresh = true;
+        self.release();
+    }
+
     fn deactivate(&mut self) -> u64 {
         self.surface = None;
         self.refresh = false;
@@ -606,10 +663,8 @@ impl InputInjector for Input {
         }
         // The Quartz coordinate space may change before the next capture
         // poll. Block input until the new geometry has a fresh keyframe.
-        if display().map(|(id, size)| (id, size.width, size.height)) != Some(surface) {
-            keys.surface = None;
-            keys.refresh = true;
-            keys.release();
+        if Surface::current() != surface {
+            keys.invalidate_surface();
             return Ok(());
         }
         match *event {

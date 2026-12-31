@@ -12,8 +12,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use yq_core::file::{Direction, TransferState, TransferView, bundle_file_name_for_name};
+use yq_core::file::engine::{PullRequest, PullResponse};
+use yq_core::file::{Direction, TransferState, TransferView};
 use yq_core::protocol::TransferId;
 
 const MAX_REMEMBERED_SOURCES: usize = 512;
@@ -56,12 +58,6 @@ impl ReconnectTransfers {
     }
 }
 
-#[derive(Clone, Debug)]
-struct PendingPull {
-    remote_path: String,
-    expected_names: Vec<String>,
-}
-
 /// Computes `(can_pause, can_resume, can_retry)` UI action flags for one
 /// [`TransferView`].
 pub fn transfer_action_flags(
@@ -74,20 +70,6 @@ pub fn transfer_action_flags(
     let can_resume = supports_pause && view.state == TransferState::Paused;
     let can_retry = view.state == TransferState::Failed && has_retry_source;
     (can_pause, can_resume, can_retry)
-}
-
-/// Extracts the final path component from either a Windows or POSIX remote path.
-pub fn remote_path_basename(remote_path: &str) -> Option<String> {
-    let trimmed = remote_path.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let tail = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
-    if tail.is_empty() {
-        None
-    } else {
-        Some(tail.to_owned())
-    }
 }
 
 /// Returns `true` when an error string on a `Failed` transfer indicates a
@@ -123,7 +105,7 @@ pub fn is_transient_disconnect_error(err: Option<&str>) -> bool {
 pub struct TransferResumeRegistry {
     order: VecDeque<TransferId>,
     sources: HashMap<TransferId, TransferSource>,
-    pending_pulls: VecDeque<PendingPull>,
+    pending_pulls: VecDeque<Arc<PullRequest>>,
     user_cancelled: HashSet<TransferId>,
     paused: HashSet<TransferId>,
 }
@@ -147,47 +129,34 @@ impl TransferResumeRegistry {
         );
     }
 
-    pub fn record_pending_pull(&mut self, remote_path: String) {
-        let mut expected_names = Vec::with_capacity(2);
-        if let Some(base) = remote_path_basename(&remote_path) {
-            let bundle = bundle_file_name_for_name(&base);
-            expected_names.push(base);
-            if !expected_names.contains(&bundle) {
-                expected_names.push(bundle);
-            }
-        }
-        self.pending_pulls.push_back(PendingPull {
-            remote_path,
-            expected_names,
-        });
+    pub fn record_pending_pull(&mut self, pull: Arc<PullRequest>) {
+        self.pending_pulls.push_back(pull);
         while self.pending_pulls.len() > MAX_REMEMBERED_SOURCES {
             self.pending_pulls.pop_front();
         }
     }
 
-    /// Associates newly-arrived inbound [`TransferView`]s with pending pull
-    /// requests so they can be retried or auto-resumed after a reconnect.
+    /// Read the engine's decision for this exact request. Offers do not
+    /// carry a path, so historical rows must never be matched by name.
     pub fn bind_views(&mut self, views: &[TransferView]) {
-        if !self.pending_pulls.is_empty() {
-            for view in views {
-                if view.dir != Direction::Recv || self.sources.contains_key(&view.id) {
-                    continue;
-                }
-                let pos = self.pending_pulls.iter().position(|p| {
-                    p.expected_names
-                        .iter()
-                        .any(|cand| cand.eq_ignore_ascii_case(&view.name))
-                });
-                if let Some(idx) = pos
-                    && let Some(pending) = self.pending_pulls.remove(idx)
+        for _ in 0..self.pending_pulls.len() {
+            let Some(pull) = self.pending_pulls.pop_front() else {
+                break;
+            };
+            match pull.response() {
+                PullResponse::Failed => {}
+                PullResponse::Offered(id)
+                    if views.iter().any(|v| v.id == id && v.dir == Direction::Recv) =>
                 {
                     self.insert_source(
-                        view.id,
+                        id,
                         TransferSource::RemotePull {
-                            remote_path: pending.remote_path,
+                            remote_path: pull.remote_path().to_owned(),
                         },
                     );
                 }
+                // The current snapshot may have been taken before the offer.
+                _ => self.pending_pulls.push_back(pull),
             }
         }
         for v in views {
@@ -260,8 +229,11 @@ impl TransferResumeRegistry {
             }
         }
         for pending in self.pending_pulls.drain(..) {
+            if pending.response() == PullResponse::Failed {
+                continue;
+            }
             let src = TransferSource::RemotePull {
-                remote_path: pending.remote_path,
+                remote_path: pending.remote_path().to_owned(),
             };
             if !out.automatic.contains(&src) {
                 out.automatic.push(src);
@@ -315,7 +287,12 @@ mod tests {
     fn a_pause_survives_a_stream_error_and_cancellation_still_wins() {
         let mut reg = TransferResumeRegistry::default();
         reg.record_send([1; 16], "a.iso".into(), false, false);
-        reg.record_pending_pull("D:/folder".into());
+        reg.insert_source(
+            [2; 16],
+            TransferSource::RemotePull {
+                remote_path: "D:/folder".into(),
+            },
+        );
         let mut views = [
             mk_view(1, Direction::Send, "a.iso", TransferState::Paused, None, 1),
             mk_view(2, Direction::Recv, "folder", TransferState::Paused, None, 2),
@@ -413,7 +390,12 @@ mod tests {
             false,
             false,
         );
-        reg.record_pending_pull(r"C:\Remote\BigFolder".to_owned());
+        reg.insert_source(
+            [4; 16],
+            TransferSource::RemotePull {
+                remote_path: r"C:\Remote\BigFolder".to_owned(),
+            },
+        );
         reg.mark_cancelled([2; 16]);
 
         let views = vec![

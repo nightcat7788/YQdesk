@@ -35,6 +35,7 @@ Future<YqFfiBridge> _open(
   Size size = const Size(1120, 800),
   YqGnbState network = _gnb,
   ThemeMode theme = ThemeMode.light,
+  String? lanFailure,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -44,6 +45,18 @@ Future<YqFfiBridge> _open(
       deviceId: '123456789',
       networkRouteMode: reason == 'gnb_disabled' ? 'standard' : 'gnb_first',
       gnb: network,
+      devices: [
+        if (lanFailure != null)
+          const YqDeviceItem(
+            id: '987654321',
+            name: '工作站',
+            platform: 'windows',
+            online: true,
+            controlled: false,
+            isLan: true,
+            lanAddr: '192.168.1.3:65057',
+          ),
+      ],
     ),
   );
   addTearDown(bridge.dispose);
@@ -56,7 +69,11 @@ Future<YqFfiBridge> _open(
       ),
       connectionTrace: _trace([
         _check,
-        if (reason.startsWith('gnb_')) ...[
+        if (lanFailure != null) ...[
+          {'stage': 'candidate', 'route': 'lan'},
+          {..._failedLan, 'reason': lanFailure},
+          {'stage': 'unavailable', 'route': 'gnb', 'reason': 'gnb_not_running'},
+        ] else if (reason.startsWith('gnb_')) ...[
           _failedLan,
           {'stage': 'unavailable', 'route': 'gnb', 'reason': reason},
         ],
@@ -74,6 +91,65 @@ Future<YqFfiBridge> _open(
 }
 
 void main() {
+  for (final (failure, terminal, title) in [
+    ('lan_failed', 'gnb_not_running', '局域网直连失败'),
+    ('timeout', 'lan_failed', '局域网直连超时'),
+  ]) {
+    testWidgets(
+      'an attempted LAN dial remains actionable when $terminal ends the trace',
+      (tester) async {
+        final bridge = await _open(
+          tester,
+          terminal,
+          lanFailure: failure,
+          network: const YqGnbState(supported: true, serviceManaged: true),
+          size: const Size(360, 800),
+          theme: ThemeMode.dark,
+        );
+        expect(find.text(title), findsOneWidget);
+        expect(find.text('$title · GNB 未运行'), findsOneWidget);
+        expect(find.text('GNB 未运行'), findsOneWidget);
+        expect(find.textContaining('局域网直连无需 GNB'), findsOneWidget);
+        expect(find.textContaining('防火墙'), findsOneWidget);
+        expect(find.text('打开组网设置'), findsNothing);
+        expect(find.textContaining('旧版提示密码'), findsNothing);
+        expect(bridge.state.connectionTrace!.events.last.reason, terminal);
+        await tester.tap(_key('session_repair_action'));
+        await tester.pumpAndSettle();
+        expect(bridge.state.session.phase, YqSessionPhase.idle);
+        expect(_key('devices_filter_lan'), findsOneWidget);
+        expect(
+          bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+          isEmpty,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  test('earlier LAN errors never override a later refusal or retry', () {
+    final failed = {..._failedLan, 'reason': 'timeout'};
+    for (final reason in ['identity_changed', 'permission_denied']) {
+      final trace = _trace([
+        _check,
+        failed,
+        {'stage': 'failed', 'reason': reason},
+      ]);
+      expect(trace.lanDialFailureLabel, isNull);
+      expect(trace.summary, trace.events.last.description);
+    }
+    final retry = _trace([
+      _check,
+      failed,
+      {'stage': 'retrying'},
+      _check,
+      _failedLan,
+      {'stage': 'failed', 'reason': 'gnb_not_running'},
+    ]);
+    expect(retry.lanDialFailureLabel, isNull);
+    expect(retry.summary, '连接失败 · GNB 未运行');
+  });
+
   test('new dial clears earlier lane errors and frame evidence', () {
     final trace = _trace([
       _check,

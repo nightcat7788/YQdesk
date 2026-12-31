@@ -124,13 +124,9 @@ function Invoke-UserLifecycle([string]$Scenario, $First, $Upgrade) {
 }
 Assert-NoUserInstall
 Assert-ClientIdle
-$current = Read-LocalPackage $OutputDir
+$current = Read-LabPackage $OutputDir
 if ($current.Version -cne $current.Build) { throw 'Current installer must register its full build number' }
-$lock = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gnb-win64.json') -Raw | ConvertFrom-Json -AsHashtable
-foreach ($name in $lock.files.Keys) {
-    if ($current.Files["gnb/$name"] -cne $lock.files[$name]) { throw "Bad GNB component $name" }
-}
-$previous = if ($PreviousDir) { Read-LocalPackage $PreviousDir } else { $current }
+$previous = if ($PreviousDir) { Read-LabPackage $PreviousDir -Previous } else { $current }
 if ($PreviousDir) { Assert-UpgradePair $previous $current }
 $baseline = @(Get-MachineBaseline) -join '|'
 $token = [guid]::NewGuid().ToString('N')

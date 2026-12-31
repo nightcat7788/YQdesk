@@ -1,6 +1,5 @@
 // Run explicitly after building the Windows Rust client. This checks the
 // shipping library instead of a stub, in a new, isolated user profile.
-import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -23,9 +22,16 @@ void main() {
       }
       final profile = Directory.systemTemp.createTempSync('yqdesk-startup-');
       addTearDown(() => profile.deleteSync(recursive: true));
-      final dll = DynamicLibrary.open(
-        File('../target/release/yq_ffi.dll').absolute.path,
+      const releaseDir = String.fromEnvironment(
+        'YQDESK_TEST_RELEASE_DIR',
+        defaultValue: '../target/release',
       );
+      final dll = await tester.runAsync(
+        () => YqFfiBridge.openWindowsImage(
+          File('$releaseDir/yq_ffi.dll').absolute.path,
+        ),
+      );
+      expect(dll, isNotNull);
       for (var launch = 0; launch < 2; launch++) {
         final bridge = YqFfiBridge.fromNativeLibrary(
           dll,

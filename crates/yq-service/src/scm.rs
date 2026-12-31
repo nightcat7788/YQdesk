@@ -1,5 +1,5 @@
 //! Windows Service Control Manager (SCM) lifecycle management (`install`,
-//! `uninstall`, `start`, `stop`, `sync`, `status`) and Session 0 service
+//! `uninstall`, `start`, `stop`, `sync-config`, `upgrade-binaries`, `status`) and Session 0 service
 //! dispatcher (`--service`).
 
 use std::path::{Path, PathBuf};
@@ -182,6 +182,7 @@ pub fn stage_service_binaries_to_dir(
     };
     include(exe_path.to_owned(), staged_exe.clone(), true)?;
     for name in [
+        "LICENSE",
         "yq-cli.exe",
         "msvcp140.dll",
         "vcruntime140.dll",
@@ -206,7 +207,6 @@ pub fn stage_service_binaries_to_dir(
             "LICENSE.txt",
             "WINTUN-LICENSE.txt",
             "NOTICE.txt",
-            "opengnb-source.zip",
         ] {
             include(src_gnb.join(name), dst_gnb.join(name), false)?;
         }
@@ -547,39 +547,44 @@ mod win_impl {
         )
     }
 
-    pub fn sync_service(
-        exe_path: &Path,
+    pub fn sync_service_config(
         root_dir: &Path,
-        seed_from: Option<&Path>,
+        seed_dir: &Path,
         owner_sid: Option<&str>,
-        custom_data_dir: bool,
     ) -> Result<(), String> {
         let scm = open_manager()?;
-        let existing = existing_service(&scm)?;
-        let was_running = running_before_update(existing.as_ref())?;
+        let svc = existing_service(&scm)?.ok_or_else(|| "系统服务尚未安装".to_owned())?;
+        let was_running = running_before_update(Some(&svc))?;
         run_service_update(
             was_running,
             was_running,
             || stop_service(root_dir),
             || {
                 setup_program_data_layout(root_dir, owner_sid)?;
-                // Reject incomplete upgrades before changing the device identity.
-                if let Some(svc) = existing.as_ref().filter(|_| !custom_data_dir) {
-                    let target_dir = default_program_files_install_dir();
-                    let exe = stage_service_binaries_to_dir(exe_path, &target_dir, true)?;
-                    update_service_config(svc.0, &build_service_binary_path(&exe, None))?;
-                }
-                if let Some(seed_dir) = seed_from {
-                    let private_dir = service_private_dir(root_dir);
-                    seed_user_data(seed_dir, &private_dir)?;
-                    let priv_sddl =
-                        with_protected_owner_sddl(PRIVATE_DIR_SDDL, preferred_service_owner_code());
-                    apply_sddl_to_path(&private_dir, &priv_sddl)?;
-                }
-                Ok(())
+                let private_dir = service_private_dir(root_dir);
+                seed_user_data(seed_dir, &private_dir)?;
+                let priv_sddl =
+                    with_protected_owner_sddl(PRIVATE_DIR_SDDL, preferred_service_owner_code());
+                apply_sddl_to_path(&private_dir, &priv_sddl)
             },
             start_service,
         )
+    }
+
+    // The installer checks the incoming build and owns stop/restore. If the
+    // service has been removed or started since then, abort before staging.
+    pub fn upgrade_service_binaries(exe_path: &Path) -> Result<(), String> {
+        let scm = open_manager()?;
+        let svc = existing_service(&scm)?.ok_or_else(|| "系统服务尚未安装".to_owned())?;
+        if query_state(svc.0)? != SERVICE_STOPPED {
+            return Err("升级前需要停止系统服务".to_owned());
+        }
+        // The registered path was checked by Setup. A different administrator
+        // may be running this upgrade. Reinitializing ProgramData here would
+        // grant that account the original desktop user's owner files.
+        let target_dir = default_program_files_install_dir();
+        stage_service_binaries_to_dir(exe_path, &target_dir, true)?;
+        Ok(())
     }
 
     pub fn start_service() -> Result<(), String> {
@@ -767,7 +772,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    install_service, run_scm_service, start_service, stop_service, sync_service, uninstall_service,
+    install_service, run_scm_service, start_service, stop_service, sync_service_config,
+    uninstall_service, upgrade_service_binaries,
 };
 
 #[cfg(not(windows))]
@@ -782,13 +788,16 @@ pub fn install_service(
 }
 
 #[cfg(not(windows))]
-pub fn sync_service(
-    _exe_path: &Path,
+pub fn sync_service_config(
     _root_dir: &Path,
-    _seed_from: Option<&Path>,
+    _seed_dir: &Path,
     _owner_sid: Option<&str>,
-    _custom_data_dir: bool,
 ) -> Result<(), String> {
+    Err("仅支持 Windows 平台".to_owned())
+}
+
+#[cfg(not(windows))]
+pub fn upgrade_service_binaries(_exe_path: &Path) -> Result<(), String> {
     Err("仅支持 Windows 平台".to_owned())
 }
 
@@ -872,6 +881,28 @@ mod tests {
     }
 
     #[test]
+    fn binary_upgrade_does_not_import_installers_owner_files() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let service = "yq-service.exe";
+        let user_files = ["owner_control.json", "owner_code.json", "settings.json"];
+        std::fs::write(src.path().join(service), b"upgrade").unwrap();
+        std::fs::write(dst.path().join(service), b"installed").unwrap();
+        for file in user_files {
+            std::fs::write(src.path().join(file), b"other admin").unwrap();
+            std::fs::write(dst.path().join(file), b"original user").unwrap();
+        }
+        stage_service_binaries_to_dir(&src.path().join(service), dst.path(), false).unwrap();
+        assert_eq!(std::fs::read(dst.path().join(service)).unwrap(), b"upgrade");
+        for file in user_files {
+            assert_eq!(
+                std::fs::read(dst.path().join(file)).unwrap(),
+                b"original user"
+            );
+        }
+    }
+
+    #[test]
     fn incomplete_mesh_upgrade_keeps_previous_installation_and_ignores_work_files() {
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
@@ -887,6 +918,8 @@ mod tests {
         std::fs::write(gnb.join("gnb_ctl.exe"), b"ctl").unwrap();
         std::fs::write(gnb.join("gnb.map"), b"runtime").unwrap();
         std::fs::write(gnb.join("node.conf"), b"private").unwrap();
+        std::fs::write(gnb.join("opengnb-source.zip"), b"legacy source").unwrap();
+        std::fs::write(src.path().join("LICENSE"), b"YQdesk license").unwrap();
         std::fs::write(src.path().join("vcruntime140.dll"), b"runtime").unwrap();
         assert!(stage_service_binaries_to_dir(&exe, dst.path(), false).is_err());
         std::fs::write(gnb.join("wintun.dll"), b"").unwrap();
@@ -902,6 +935,11 @@ mod tests {
         );
         assert!(!dst.path().join("gnb/gnb.map").exists());
         assert!(!dst.path().join("gnb/node.conf").exists());
+        assert!(!dst.path().join("gnb/opengnb-source.zip").exists());
+        assert_eq!(
+            std::fs::read(dst.path().join("LICENSE")).unwrap(),
+            b"YQdesk license"
+        );
         assert_eq!(std::fs::read(user_file).unwrap(), b"preserve");
     }
 

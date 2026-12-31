@@ -45,7 +45,7 @@ use yq_core::platform::{Capture, CapturedFrame, PlatformError};
 use yq_core::protocol::DisplayInfo;
 
 use crate::gpu::{Gpu, create_bgra_texture, upload_bytes};
-use crate::gpu_wait::gpu_flush_and_wait;
+use crate::gpu_wait::GpuSync;
 use crate::texture::WinTexture;
 
 /// How many frames may be in flight before a texture is reused (the DXGI
@@ -302,6 +302,7 @@ fn wait_until_due(due_ns: u64, timeout: Duration) -> bool {
 /// The synthetic capture source; see the module header.
 pub struct SynthCapture {
     context: ID3D11DeviceContext,
+    sync: GpuSync,
     width: u32,
     height: u32,
     interval_ns: u64,
@@ -407,6 +408,7 @@ impl SynthCapture {
 
         Ok(Self {
             context: gpu.context.clone(),
+            sync: GpuSync::new(&gpu.device)?,
             width,
             height,
             interval_ns: 1_000_000_000 / u64::from(fps),
@@ -443,7 +445,7 @@ impl SynthCapture {
             SynthDetail::Plain => self.produce_plain(slot, &tex, frame_no)?,
             SynthDetail::Rich => self.produce_rich(&tex, frame_no)?,
         }
-        gpu_flush_and_wait(&self.context)?;
+        self.sync.flush_and_wait(&self.context)?;
         self.last_generate_ns = monotonic_ns().saturating_sub(started);
         Ok(CapturedFrame {
             texture: WinTexture::new(tex).as_video_texture(),

@@ -47,7 +47,8 @@
 //!    trace unconfirmed 200 ms after submission enters the ring with
 //!    `render_done_ns: None` and is never updated again (the window ended
 //!    up covered or minimized).
-//! 5. **report task** (`tokio::spawn`): every `report_interval` sends
+//! 5. **report task** (`tokio::spawn`): each `report_interval` (advanced
+//!    when a recovery key is presented to release the sender's gate) sends
 //!    [`ControlMessage::ReceiverReport`] followed by
 //!    [`ControlMessage::StreamReport`] — the receiver's cumulative account
 //!    (completed bytes, late frames holed and starved, the latest decoded
@@ -55,7 +56,8 @@
 //!    fps of the trailing second). It is also the one place that sends
 //!    [`ControlMessage::KeyframeRequest`]: woken when the break point
 //!    advances (the break paths bump a `watch` epoch), it asks for the newest
-//!    recorded break point. Only an independently recovered chain can
+//!    recorded break point unless a newer keyframe has already been
+//!    presented and restored sync. Only an independently recovered chain can
 //!    ask again after [`NEW_BREAK_FLOOR`]. Unanswered requests back off
 //!    from [`KEYFRAME_RETRY`] up to [`KEYFRAME_RETRY_MAX`], even as the
 //!    break point advances. It also
@@ -225,6 +227,15 @@ pub struct ReceiverSnapshot {
     /// Median render stage (`render_done_ns − submitted_ns`) over the same
     /// window; only frames with a render confirmation count.
     pub render_p50_ns: Option<u64>,
+    /// Counts of the actual observations behind each median, excluding
+    /// missing confirmations and unavailable cross-clock measurements.
+    pub glass_to_glass_samples: u32,
+    pub capture_to_recv_samples: u32,
+    pub decode_samples: u32,
+    pub render_samples: u32,
+    /// Newest local submission or render confirmation in this window.
+    /// Zero for an empty window. Reporting alone never advances this clock.
+    pub latest_trace_ns: u64,
     /// Payload bytes of frames that decoded *and* presented in the last
     /// report period, as bytes per second; 0 on the first report. The
     /// counter sits in the present-success arm: a frame that decoded but was
@@ -248,6 +259,8 @@ pub struct ReceiverSnapshot {
     pub longest_gap_ns: u64,
     /// Keyframe requests the report task actually sent.
     pub keyframe_requests: u64,
+    /// Otherwise eligible requests covered by a newer submitted keyframe.
+    pub coalesced_keyframe_requests: u64,
     /// Frames counted as presented: confirmed renders, plus frames whose
     /// confirmation never came (counted at their submission instead).
     pub presented: u64,
@@ -317,8 +330,35 @@ impl HeaderWindow {
     }
 }
 
+/// A paused sender restarts at seq 0 on the same transport. A retransmitted
+/// old header can otherwise raise the loss breakpoint above *all* new frames.
+/// Both frame and FEC ingress use the same remote timestamp, without comparing
+/// clocks on different machines. Bound the wait if the initial IDR is lost.
+#[derive(Default)]
+struct RestartBoundary {
+    waiting_since: Option<Instant>,
+    first_capture: Option<u64>,
+}
+
+impl RestartBoundary {
+    fn accepts(&mut self, header: &crate::protocol::FrameHeader, now: Instant) -> bool {
+        if let Some(first) = self.first_capture {
+            return header.capture_ns >= first;
+        }
+        if !(header.seq == 0 && header.is_keyframe())
+            && now.duration_since(*self.waiting_since.get_or_insert(now)) < Duration::from_secs(1)
+        {
+            return false;
+        }
+        self.first_capture = Some(header.capture_ns);
+        true
+    }
+}
+
 /// State shared by the six execution units.
 pub(crate) struct Pipeline {
+    pub(super) expected_display_id: Option<u8>,
+    restart: Option<Mutex<RestartBoundary>>,
     stop_tx: watch::Sender<bool>,
     /// False once the stop flag fired — via [`Pipeline::signal_stop`], i.e.
     /// `stop()`, a unit giving up, or the accept task stopping the pipeline
@@ -378,9 +418,10 @@ pub(crate) struct Pipeline {
     /// 经 [`Pipeline::resync`] 清回 [`SYNCED`]；“在等关键帧”是派生读
     /// [`Pipeline::awaiting`]。
     sync_state: AtomicU64,
-    /// 唤醒 report 任务时一并保留断点。后续关键帧可能已在解码线程恢复同步，
-    /// 此时仍要上报这次缺口，但不再为它重试。
+    /// 保留通知里的断点，便于报告任务判断它是否已被新提交的关键帧覆盖。
     request_point_tx: watch::Sender<u64>,
+    // Coalesce completed recovery keys while control writes are blocked.
+    recovery_decoded: tokio::sync::Notify,
     /// Submission timestamps of presented frames, pruned by the report task.
     submitted_times: Mutex<Vec<u64>>,
     /// Freeze meter, fed by the decode thread's render reclaim (confirmed
@@ -393,6 +434,7 @@ pub(crate) struct Pipeline {
     presented: AtomicU64,
     /// Keyframe requests the report task actually sent.
     keyframe_requests: AtomicU64,
+    coalesced_keyframe_requests: AtomicU64,
     /// Traces of rendered frames, oldest first, capped at
     /// [`TRACE_RING_CAPACITY`]; drained by `ReceiverHandle::drain_traces`.
     traces: Mutex<VecDeque<FrameTrace>>,
@@ -406,6 +448,12 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
+    pub(super) fn accepts_generation(&self, header: &crate::protocol::FrameHeader) -> bool {
+        self.restart
+            .as_ref()
+            .is_none_or(|gate| lock_shared(gate).accepts(header, Instant::now()))
+    }
+
     /// Sets the stop flag; every unit observes it within one [`POLL`].
     fn signal_stop(&self) {
         self.running.store(false, Ordering::Relaxed);
@@ -498,7 +546,7 @@ impl Pipeline {
     fn resync(&self, keyframe_seq: u64) {
         let _guard = lock_shared(&self.accepted_seq);
         self.last_decoded_keyframe_seq
-            .store(keyframe_seq, Ordering::Relaxed);
+            .store(keyframe_seq, Ordering::Release);
         let mut current = self.sync_state.load(Ordering::Relaxed);
         loop {
             match current {
@@ -510,7 +558,12 @@ impl Pipeline {
                 point if keyframe_seq > point => {}
                 // 断点在关键帧处或其后：不得清除（可能在解更旧的关键帧 K 时，
                 // 更新的 K+2 已被挤掉——K 完成时不清除）
-                _ => return,
+                _ => {
+                    // The key may have answered an earlier request. Revisit
+                    // the *current* break without waiting out the old backoff.
+                    self.recovery_decoded.notify_one();
+                    return;
+                }
             }
             match self.sync_state.compare_exchange(
                 current,
@@ -518,7 +571,12 @@ impl Pipeline {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if current != NO_BREAK {
+                        self.recovery_decoded.notify_one();
+                    }
+                    return;
+                }
                 // 有断点刚落下：以新值为准重新判断
                 Err(actual) => current = actual,
             }
@@ -592,6 +650,8 @@ fn start_receiver<D: Decoder + 'static, P: Presenter + 'static>(
     let (first_frame_tx, first_frame_rx) = watch::channel(None);
     let (request_point_tx, request_point_rx) = watch::channel(NO_BREAK);
     let pipeline = Arc::new(Pipeline {
+        expected_display_id: decoder.expected_display_id(),
+        restart: session.take_video_restart().then(Mutex::default),
         stop_tx,
         running,
         snapshot_tx,
@@ -618,11 +678,13 @@ fn start_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         // 积压里的 P 帧没有它引用的帧，解出来也只是垃圾
         sync_state: AtomicU64::new(NO_BREAK),
         request_point_tx,
+        recovery_decoded: tokio::sync::Notify::new(),
         submitted_times: Mutex::new(Vec::new()),
         freeze_meter: Mutex::new(FreezeMeter::new(Duration::from_nanos(1_000_000_000 / 60))),
         freeze_totals: Mutex::new(FreezeReport::default()),
         presented: AtomicU64::new(0),
         keyframe_requests: AtomicU64::new(0),
+        coalesced_keyframe_requests: AtomicU64::new(0),
         traces: Mutex::new(VecDeque::new()),
         trace_limit,
         pending: Mutex::new(Vec::new()),
@@ -856,6 +918,13 @@ async fn accept_task(
                     let _ = stream.recv.stop(0u32.into());
                     continue;
                 }
+                if pipeline
+                    .expected_display_id
+                    .is_some_and(|id| stream.header.display_id != id)
+                {
+                    let _ = stream.recv.stop(0u32.into());
+                    continue;
+                }
                 if !codec_matches(cfg.expected_codec, stream.header.codec) {
                     debug!(
                         seq = stream.header.seq,
@@ -863,6 +932,10 @@ async fn accept_task(
                         expected = ?cfg.expected_codec,
                         "stopping stale video stream with mismatched codec at ingress"
                     );
+                    let _ = stream.recv.stop(0u32.into());
+                    continue;
+                }
+                if !pipeline.accepts_generation(&stream.header) {
                     let _ = stream.recv.stop(0u32.into());
                     continue;
                 }
@@ -1225,6 +1298,11 @@ fn decode_loop<D: Decoder, P: Presenter>(
                 }
                 Err(err) => {
                     consecutive_decode += 1;
+                    // A failed IDR may be the last packet of a static desktop.
+                    // Start the existing rate-limited request path immediately.
+                    if frame.coded.header.is_keyframe() {
+                        pipeline.break_sync(frame.coded.header.seq);
+                    }
                     warn!(
                         error = %err,
                         consecutive = consecutive_decode,
@@ -1337,6 +1415,46 @@ fn record_rendered(pipeline: &Pipeline, trace: FrameTrace) {
     }
 }
 
+/// Keep timing values, sample counts and freshness on the same trace window.
+fn trace_snapshot(traces: &VecDeque<FrameTrace>, offset_ns: Option<i64>) -> ReceiverSnapshot {
+    let mut g2g = Samples::new();
+    let mut capture_to_recv = Samples::new();
+    let mut decode = Samples::new();
+    let mut render = Samples::new();
+    let mut latest_trace_ns = 0;
+    for trace in traces.iter().rev().take(SNAPSHOT_TRACE_WINDOW) {
+        // A timed-out submission can enter the ring after a newer confirmed frame.
+        latest_trace_ns = latest_trace_ns.max(trace.submitted_ns);
+        if let Some(glass) = trace.glass_to_glass_ns {
+            g2g.push(glass.max(0) as f64);
+        }
+        if let Some(offset) = offset_ns {
+            // Use signed wide arithmetic across clocks, clamping negative jitter to zero.
+            let stage =
+                i128::from(trace.recv_done_ns) - i128::from(trace.capture_ns) + i128::from(offset);
+            capture_to_recv.push(stage.max(0) as f64);
+        }
+        decode.push(trace.decode_done_ns.saturating_sub(trace.recv_done_ns) as f64);
+        if let Some(render_done_ns) = trace.render_done_ns {
+            latest_trace_ns = latest_trace_ns.max(render_done_ns);
+            render.push(render_done_ns.saturating_sub(trace.submitted_ns) as f64);
+        }
+    }
+    let p50 = |samples: &Samples| samples.percentile(50.0).map(|p| p as u64);
+    ReceiverSnapshot {
+        glass_to_glass_p50_ns: p50(&g2g),
+        capture_to_recv_p50_ns: p50(&capture_to_recv),
+        decode_p50_ns: p50(&decode),
+        render_p50_ns: p50(&render),
+        glass_to_glass_samples: g2g.len() as u32,
+        capture_to_recv_samples: capture_to_recv.len() as u32,
+        decode_samples: decode.len() as u32,
+        render_samples: render.len() as u32,
+        latest_trace_ns,
+        ..ReceiverSnapshot::default()
+    }
+}
+
 /// Unit 5: reports, refreshes the snapshot, sends every `KeyframeRequest`,
 /// and stops everything when the connection closes.
 async fn report_task(
@@ -1347,6 +1465,8 @@ async fn report_task(
     cfg: ReceiverConfig,
 ) {
     let mut ticker = tokio::time::interval(cfg.report_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_reported_key = 0;
     let mut closed = false;
     let mut stopping = false;
     // 请求步骤的退避状态：距上一条请求的时刻（从没请求过 = “很久以前”）、当前
@@ -1381,6 +1501,24 @@ async fn report_task(
                     &mut last_request,
                 ).await;
                 continue;
+            }
+            _ = pipeline.recovery_decoded.notified() => {
+                // Request backoff and ACK progress are independent. Another
+                // request may already have replaced the one this key answered.
+                // Recheck the live break even if a tick raced the notification.
+                let key = pipeline.last_decoded_keyframe_seq.load(Ordering::Acquire);
+                deferred = request_keyframes(
+                    &session,
+                    &pipeline,
+                    None,
+                    &mut last_request_ns,
+                    &mut retry_interval,
+                    &mut last_request,
+                ).await;
+                if key <= last_reported_key {
+                    continue;
+                }
+                ticker.reset();
             }
             _ = ticker.tick() => {
                 // 统计断流即作废静止判据，避免死链被误判成静态画面。
@@ -1456,6 +1594,10 @@ async fn report_task(
             }
         }
 
+        // Pin the key before sampling the decoded sequence and before
+        // either control write can yield. A key presented mid-write will
+        // advance the next pair, never acknowledge beyond this report.
+        last_reported_key = pipeline.last_decoded_keyframe_seq.load(Ordering::Acquire);
         let report = ReceiverReport {
             received: pipeline.received.load(Ordering::Relaxed),
             decoded: pipeline.decoded.load(Ordering::Relaxed),
@@ -1480,52 +1622,13 @@ async fn report_task(
                 );
             }
         }
-        let (glass_to_glass_p50_ns, capture_to_recv_p50_ns, decode_p50_ns, render_p50_ns, fps) = {
-            // p50 用 crate 里现成的 Samples（线性插值百分位）；负数估计
-            // （时钟抖动）照旧按 0 计。窗口里没有样本就是 None，单位纳秒。
-            // 三个分环中位数与玻璃到玻璃用同一个窗口（最近
-            // SNAPSHOT_TRACE_WINDOW 条迹），各用一个 Samples。
-            let (g2g, capture_to_recv, decode, render) = {
-                // 采集到收到是跨时钟差：时钟偏差还没估出来时整轮都是 None
-                let offset = session.clock().offset_ns;
-                let traces = lock_shared(&pipeline.traces);
-                let mut g2g = Samples::new();
-                let mut capture_to_recv = Samples::new();
-                let mut decode = Samples::new();
-                let mut render = Samples::new();
-                for trace in traces.iter().rev().take(SNAPSHOT_TRACE_WINDOW) {
-                    if let Some(glass) = trace.glass_to_glass_ns {
-                        g2g.push(glass.max(0) as f64);
-                    }
-                    if let Some(offset) = offset {
-                        // 负数按 0 计，i128 防极端/伪造时间戳减法溢出
-                        let stage = i128::from(trace.recv_done_ns) - i128::from(trace.capture_ns)
-                            + i128::from(offset);
-                        capture_to_recv.push(stage.max(0) as f64);
-                    }
-                    // 解码完成减负载收齐：同一时钟上的两个戳
-                    decode.push(trace.decode_done_ns.saturating_sub(trace.recv_done_ns) as f64);
-                    // 渲染环节只统计有渲染确认的帧
-                    if let Some(render_done_ns) = trace.render_done_ns {
-                        render.push(render_done_ns.saturating_sub(trace.submitted_ns) as f64);
-                    }
-                }
-                (g2g, capture_to_recv, decode, render)
-            };
-            let p50 = |samples: Samples| samples.percentile(50.0).map(|p| p as u64);
+        let offset = session.clock().offset_ns;
+        let timings = trace_snapshot(&lock_shared(&pipeline.traces), offset);
+        let fps = {
             let now_ns = monotonic_ns();
-            let fps = {
-                let mut times = lock_shared(&pipeline.submitted_times);
-                times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
-                times.len() as f32
-            };
-            (
-                p50(g2g),
-                p50(capture_to_recv),
-                p50(decode),
-                p50(render),
-                fps,
-            )
+            let mut times = lock_shared(&pipeline.submitted_times);
+            times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
+            times.len() as f32
         };
         // 接收码率：本轮与上一轮 decoded_bytes 读数的差，按两轮之间经过的
         // 时间折算成每秒；第一轮没有上一轮，是 0。
@@ -1554,7 +1657,7 @@ async fn report_task(
             completed_bytes: pipeline.completed_bytes.load(Ordering::Relaxed),
             late_holed: pipeline.late_holed.load(Ordering::Relaxed),
             late_starved: pipeline.late_starved.load(Ordering::Relaxed),
-            last_keyframe_seq: pipeline.last_decoded_keyframe_seq.load(Ordering::Relaxed),
+            last_keyframe_seq: last_reported_key,
             fec_recovered: pipeline.fec_recovered.load(Ordering::Relaxed),
             parity_bytes: pipeline.parity_bytes.load(Ordering::Relaxed),
         };
@@ -1581,10 +1684,6 @@ async fn report_task(
         }
         pipeline.snapshot_tx.send_replace(ReceiverSnapshot {
             report,
-            glass_to_glass_p50_ns,
-            capture_to_recv_p50_ns,
-            decode_p50_ns,
-            render_p50_ns,
             decoded_bytes_per_sec,
             fps,
             awaiting_keyframe: pipeline.awaiting(),
@@ -1592,12 +1691,16 @@ async fn report_task(
             freeze: *lock_shared(&pipeline.freeze_totals),
             longest_gap_ns,
             keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
+            coalesced_keyframe_requests: pipeline
+                .coalesced_keyframe_requests
+                .load(Ordering::Relaxed),
             presented: pipeline.presented.load(Ordering::Relaxed),
             fec_frames: pipeline.fec_frames.load(Ordering::Relaxed),
             fec_recovered: pipeline.fec_recovered.load(Ordering::Relaxed),
             parity_bytes: pipeline.parity_bytes.load(Ordering::Relaxed),
             late_holed: pipeline.late_holed.load(Ordering::Relaxed),
             late_starved: pipeline.late_starved.load(Ordering::Relaxed),
+            ..timings
         });
     }
 }
@@ -1655,11 +1758,18 @@ async fn request_keyframes(
     retry_interval: &mut Duration,
     previous: &mut Option<KeyRequest>,
 ) -> Option<Instant> {
-    let state = pipeline.sync_state.load(Ordering::Relaxed);
+    // Take a coherent pair under the same lock as break_sync and resync.
+    // A key only enters this pair after present() succeeds on this receiver.
+    let (state, decoded_keyframe) = {
+        let _guard = lock_shared(&pipeline.accepted_seq);
+        (
+            pipeline.sync_state.load(Ordering::Relaxed),
+            pipeline.last_decoded_keyframe_seq.load(Ordering::Relaxed),
+        )
+    };
     // 上一条请求之后又解码成功过一条关键帧（或此刻已同步）：上一场等待结束
     // 了，退避从头开始。按解码出来的序号判断而不只看 SYNCED——解码与紧随其
     // 后的新断点落在同一拍里时，SYNCED 那一瞬没人看见，回头路也不能丢
-    let decoded_keyframe = pipeline.last_decoded_keyframe_seq.load(Ordering::Relaxed);
     if state == SYNCED || previous.is_none_or(|r| r.answered_by(decoded_keyframe)) {
         *retry_interval = KEYFRAME_RETRY;
     }
@@ -1670,6 +1780,14 @@ async fn request_keyframes(
         && now.saturating_duration_since(last) < spacing
     {
         return deferred_retry(state, last, spacing, now);
+    }
+    // Count only requests that the normal retry floor would have allowed.
+    // A stale notification must not delay a subsequent, independent break.
+    if state == SYNCED && decoded_keyframe > wanted {
+        pipeline
+            .coalesced_keyframe_requests
+            .fetch_add(1, Ordering::Relaxed);
+        return None;
     }
     *last_request_ns = Some(now);
     if let Err(err) = session
@@ -1701,6 +1819,72 @@ mod tests {
         FLAG_KEYFRAME, FrameHeader, MAX_VIDEO_FRAME_BYTES, MAX_VIDEO_FRAME_DIM,
         VIDEO_PAYLOAD_STREAM_INIT_CAP,
     };
+
+    #[test]
+    fn trace_snapshot_keeps_missing_times_absent_and_idle_samples_stable() {
+        let mut traces = VecDeque::new();
+        assert_eq!(trace_snapshot(&traces, None), ReceiverSnapshot::default());
+        traces.push_back(FrameTrace {
+            capture_ns: 110,
+            recv_done_ns: 100,
+            decode_done_ns: 100,
+            submitted_ns: 120,
+            ..FrameTrace::default()
+        });
+        let first = trace_snapshot(&traces, None);
+        assert_eq!(first.decode_p50_ns, Some(0));
+        assert_eq!(first.decode_samples, 1);
+        assert_eq!(first.capture_to_recv_p50_ns, None);
+        assert_eq!(first.capture_to_recv_samples, 0);
+        assert_eq!(first.render_p50_ns, None);
+        assert_eq!(first.render_samples, 0);
+        assert_eq!(first.glass_to_glass_p50_ns, None);
+        assert_eq!(first.glass_to_glass_samples, 0);
+        assert_eq!(first.latest_trace_ns, 120);
+        assert_eq!(trace_snapshot(&traces, None), first);
+
+        // A clock estimate can arrive without a new video event.
+        let synced = trace_snapshot(&traces, Some(17));
+        assert_eq!(synced.capture_to_recv_p50_ns, Some(7));
+        assert_eq!(synced.capture_to_recv_samples, 1);
+        assert_eq!(synced.latest_trace_ns, first.latest_trace_ns);
+        traces.push_back(FrameTrace {
+            submitted_ns: 130,
+            ..traces[0]
+        });
+        assert_eq!(trace_snapshot(&traces, Some(17)).latest_trace_ns, 130);
+    }
+
+    #[test]
+    fn trace_snapshot_counts_only_eligible_samples_in_the_recent_window() {
+        // An old confirmed outlier must not contribute to any statistic.
+        let mut traces = VecDeque::from([FrameTrace {
+            render_done_ns: Some(u64::MAX),
+            glass_to_glass_ns: Some(i64::MAX),
+            ..FrameTrace::default()
+        }]);
+        for n in 0..120 {
+            traces.push_back(FrameTrace {
+                capture_ns: 5,
+                recv_done_ns: 10,
+                decode_done_ns: 40_000_010,
+                submitted_ns: 40_000_020 + n,
+                render_done_ns: (n < 2).then_some(40_000_220 + n),
+                glass_to_glass_ns: (n == 1).then_some(40_000_216),
+                ..FrameTrace::default()
+            });
+        }
+        let sample = trace_snapshot(&traces, Some(0));
+        assert_eq!(sample.capture_to_recv_samples, 120);
+        assert_eq!(sample.capture_to_recv_p50_ns, Some(5));
+        assert_eq!(sample.decode_samples, 120);
+        assert_eq!(sample.decode_p50_ns, Some(40_000_000));
+        assert_eq!(sample.render_samples, 2);
+        assert_eq!(sample.render_p50_ns, Some(200));
+        assert_eq!(sample.glass_to_glass_samples, 1);
+        assert_eq!(sample.glass_to_glass_p50_ns, Some(40_000_216));
+        assert_eq!(sample.latest_trace_ns, 40_000_221);
+    }
 
     #[test]
     fn reverse_completions_do_not_restart_the_same_gap_budget() {
@@ -1821,6 +2005,86 @@ mod tests {
         assert_eq!(request_point(NO_BREAK, None), None);
     }
 
+    #[tokio::test]
+    async fn a_presented_key_coalesces_only_the_old_notification_and_deltas_keep_decoding() {
+        use crate::testutil::{FakeDecoder, FakePresenter, connected_pair};
+
+        let (remote, session) = connected_pair().await;
+        let mut control = remote.subscribe_control();
+        let receiver = run_receiver(
+            session,
+            FakeDecoder {
+                delay: Duration::ZERO,
+            },
+            FakePresenter::default(),
+            ReceiverConfig::default(),
+        )
+        .unwrap();
+        let mut snapshots = receiver.snapshot.clone();
+        let send = async |seq: u64, flags| {
+            let header = FrameHeader {
+                seq,
+                flags,
+                capture_ns: monotonic_ns(),
+                payload_len: 8,
+                ..base_header()
+            };
+            let mut frame = remote.open_video(&header).await.unwrap();
+            frame.write_payload(&seq.to_le_bytes()).await.unwrap();
+            frame.finish().unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            send(7, FLAG_KEYFRAME).await;
+            snapshots.wait_for(|s| s.report.decoded == 1).await.unwrap();
+            // Deliver the watch event after present(7), independent of the
+            // scheduler's ordering of the decode thread and report task.
+            receiver.pipeline.request_point_tx.send_replace(6);
+            send(8, 0).await;
+            let snapshot = snapshots
+                .wait_for(|s| s.coalesced_keyframe_requests == 1 && s.report.decoded == 2)
+                .await
+                .unwrap()
+                .clone();
+            assert_eq!(snapshot.keyframe_requests, 0);
+            assert_eq!(snapshot.report.last_decoded_seq, 8);
+            assert!(!snapshot.awaiting_keyframe);
+
+            // Presenting delta 8 does not make key 7 newer than point 7.
+            receiver.pipeline.request_point_tx.send_replace(7);
+            loop {
+                if let ControlMessage::KeyframeRequest { after_seq } = control.recv().await.unwrap()
+                {
+                    assert_eq!(after_seq, 7);
+                    break;
+                }
+            }
+
+            // A new break still needs an IDR. A late wakeup for point 6
+            // cannot suppress or replace the new request on the wire.
+            assert!(receiver.pipeline.break_sync(8));
+            receiver.pipeline.request_point_tx.send_replace(6);
+            loop {
+                if let ControlMessage::KeyframeRequest { after_seq } = control.recv().await.unwrap()
+                {
+                    assert_eq!(after_seq, 8);
+                    break;
+                }
+            }
+            send(10, FLAG_KEYFRAME).await;
+            snapshots.wait_for(|s| s.report.decoded == 3).await.unwrap();
+            send(11, 0).await;
+            let snapshot = snapshots.wait_for(|s| s.report.decoded == 4).await.unwrap();
+            assert_eq!(snapshot.report.last_decoded_seq, 11);
+            assert_eq!(snapshot.coalesced_keyframe_requests, 1);
+            assert!(!snapshot.awaiting_keyframe);
+        })
+        .await
+        .expect("old request was sent or the fresh break did not recover");
+        receiver.stop();
+        receiver.join().await.unwrap();
+    }
+
     fn base_header() -> FrameHeader {
         FrameHeader {
             seq: 1,
@@ -1832,6 +2096,31 @@ mod tests {
             height: 1080,
             payload_len: 4096,
         }
+    }
+
+    #[test]
+    fn restart_allows_sibling_stripes_and_eventually_recovers_a_lost_initial_header() {
+        let mut gate = RestartBoundary::default();
+        let start = Instant::now();
+        let mut hdr = base_header();
+        assert!(!gate.accepts(&hdr, start));
+        hdr.seq = 0;
+        hdr.flags = 0;
+        assert!(!gate.accepts(&hdr, start));
+        hdr.flags = FLAG_KEYFRAME;
+        assert!(gate.accepts(&hdr, start));
+        assert!(gate.accepts(&hdr, start)); // Another FEC stripe of the same IDR.
+        hdr.capture_ns -= 1;
+        assert!(!gate.accepts(&hdr, start + Duration::from_secs(2)));
+
+        let mut fallback = RestartBoundary::default();
+        hdr.seq = 2;
+        assert!(!fallback.accepts(&hdr, start));
+        hdr.seq = 70;
+        hdr.capture_ns += 100;
+        assert!(fallback.accepts(&hdr, start + Duration::from_secs(1)));
+        hdr.capture_ns -= 50;
+        assert!(!fallback.accepts(&hdr, start + Duration::from_secs(2)));
     }
 
     #[test]

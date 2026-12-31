@@ -43,6 +43,69 @@ pub struct InputStats {
     pub failed: u64,
 }
 
+/// Only absolute datagrams can supersede each other. Keep the latest position
+/// on *each* side of an already queued button/key, including during a drag.
+/// The reliable stream (including relative deltas) is never reordered.
+#[derive(Default)]
+struct ReadyInput {
+    moves: Vec<InputEvent>,
+    next_reliable: Option<InputEvent>,
+}
+
+impl ReadyInput {
+    async fn next(
+        &mut self,
+        stream: &mut mpsc::Receiver<InputEvent>,
+        datagrams: &mut mpsc::Receiver<InputEvent>,
+        stats: &mut InputStats,
+    ) -> Option<InputEvent> {
+        if let Some(event) = self.next_reliable.take() {
+            return Some(event);
+        }
+        let barrier = if self.moves.is_empty() {
+            tokio::select! {
+                biased;
+                event = stream.recv() => Some(event?),
+                Some(position) = datagrams.recv() => {
+                    self.moves.push(position);
+                    None
+                }
+            }
+        } else {
+            match stream.try_recv() {
+                Ok(event) => Some(event),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+            }
+        };
+        // Snapshot the queue length. Never wait for another position or
+        // chase a continuously refilled queue ahead of a pending key-up.
+        for _ in 0..datagrams.len().min(INPUT_QUEUE - self.moves.len()) {
+            let Ok(position) = datagrams.try_recv() else {
+                break;
+            };
+            self.moves.push(position);
+        }
+        let before = self.moves.len();
+        let latest = self
+            .moves
+            .extract_if(.., |m| barrier.as_ref().is_none_or(|e| m.seq <= e.seq))
+            .max_by_key(|m| m.seq);
+        let release = barrier
+            .as_ref()
+            .is_some_and(|e| matches!(e.kind, InputKind::ReleaseAll));
+        if let Some(position) = latest
+            && !release
+        {
+            stats.skipped_stale += (before - self.moves.len() - 1) as u64;
+            self.next_reliable = barrier;
+            return Some(position);
+        }
+        stats.skipped_stale += (before - self.moves.len()) as u64;
+        barrier
+    }
+}
+
 /// How the input run itself can fail. The loop runs to the stream's end and
 /// counts per-event failures, so this only names the channel-level endings.
 #[derive(Debug, thiserror::Error)]
@@ -139,9 +202,7 @@ pub async fn run_input_with_gamepad(
     let mut last_seq: u32 = 0;
     let mut stats = InputStats::default();
     let mut receipt_sent = false;
-    // The datagram branch is switched off once its task is gone, so the
-    // select does not spin on a closed channel.
-    let mut moves_open = true;
+    let mut ready = ReadyInput::default();
     // The whole run holds the injector in the drop guard: the two `recv()`
     // awaits below are where a cancellation lands, and the guard is what
     // makes an aborted future release anyway.
@@ -149,21 +210,7 @@ pub async fn run_input_with_gamepad(
         injector: Some(injector),
         gamepad,
     };
-    loop {
-        let event = tokio::select! {
-            event = stream_rx.recv() => match event {
-                Some(event) => event,
-                // The stream reader ended: the input channel is done.
-                None => break,
-            },
-            event = move_rx.recv(), if moves_open => match event {
-                Some(event) => event,
-                None => {
-                    moves_open = false;
-                    continue;
-                }
-            },
-        };
+    while let Some(event) = ready.next(&mut stream_rx, &mut move_rx, &mut stats).await {
         if !should_apply(&event, last_seq) {
             stats.skipped_stale += 1;
             continue;
@@ -298,6 +345,148 @@ fn should_apply(event: &InputEvent, last_seq: u32) -> bool {
 mod tests {
     use super::*;
     use crate::protocol::MouseButton;
+
+    fn position(seq: u32) -> InputEvent {
+        InputEvent {
+            seq,
+            t_ns: u64::from(seq) * 2_000_000,
+            kind: InputKind::MouseMove {
+                x: seq as u16,
+                y: 0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_datagram_backlog_delivers_the_newest_position_once() {
+        let (_tx, mut stream) = mpsc::channel(INPUT_QUEUE);
+        let (tx, mut moves) = mpsc::channel(INPUT_QUEUE);
+        // The old FIFO would apply all 64 positions in order, starting with
+        // one 126 ms behind the newest sample at this simulated 2 ms cadence.
+        for seq in 1..=INPUT_QUEUE as u32 {
+            tx.try_send(position(seq)).unwrap();
+        }
+        let mut ready = ReadyInput::default();
+        let mut stats = InputStats::default();
+        assert_eq!(
+            ready.next(&mut stream, &mut moves, &mut stats).await,
+            Some(position(64))
+        );
+        assert_eq!(stats.skipped_stale, 63);
+        assert!(moves.is_empty() && ready.moves.is_empty());
+        // A delayed datagram arrives last. Arrival order is not cursor order.
+        tx.try_send(position(66)).unwrap();
+        tx.try_send(position(65)).unwrap();
+        assert_eq!(
+            ready.next(&mut stream, &mut moves, &mut stats).await,
+            Some(position(66))
+        );
+        assert_eq!(stats.skipped_stale, 64);
+    }
+
+    #[tokio::test]
+    async fn ready_positions_do_not_cross_a_drag_key_or_release_barrier() {
+        let (keys, mut stream) = mpsc::channel(INPUT_QUEUE);
+        let (tx, mut moves) = mpsc::channel(INPUT_QUEUE);
+        let click = |seq: u32, down| InputEvent {
+            seq,
+            t_ns: 0,
+            kind: InputKind::MouseButton {
+                button: MouseButton::Left,
+                down,
+                x: seq as u16,
+                y: 2,
+            },
+        };
+        let key = |seq, down| InputEvent {
+            seq,
+            t_ns: 0,
+            kind: if down {
+                InputKind::KeyDown {
+                    scan: 30,
+                    extended: false,
+                }
+            } else {
+                InputKind::KeyUp {
+                    scan: 30,
+                    extended: false,
+                }
+            },
+        };
+        let release = InputEvent {
+            seq: 14,
+            t_ns: 0,
+            kind: InputKind::ReleaseAll,
+        };
+        for event in [
+            click(3, true),
+            click(7, false),
+            key(8, true),
+            key(11, false),
+            release.clone(),
+        ] {
+            keys.try_send(event).unwrap();
+        }
+        for seq in [15, 5, 6, 4, 2, 1, 10, 9, 13, 12] {
+            tx.try_send(position(seq)).unwrap();
+        }
+        let mut ready = ReadyInput::default();
+        let mut stats = InputStats::default();
+        let expected = [
+            position(2),
+            click(3, true),
+            position(6),
+            click(7, false),
+            key(8, true),
+            position(10),
+            key(11, false),
+            release,
+            position(15),
+        ];
+        for event in expected {
+            assert_eq!(
+                ready.next(&mut stream, &mut moves, &mut stats).await,
+                Some(event)
+            );
+        }
+        assert!(stream.is_empty() && moves.is_empty() && ready.moves.is_empty());
+        assert_eq!(stats.skipped_stale, 6);
+    }
+
+    #[tokio::test]
+    async fn reliable_stream_only_moves_and_relative_deltas_survive_unchanged() {
+        let (tx, mut stream) = mpsc::channel(INPUT_QUEUE);
+        let (other, mut moves) = mpsc::channel(INPUT_QUEUE);
+        drop(other);
+        let mut ready = ReadyInput::default();
+        let mut stats = InputStats::default();
+        let expected = [
+            position(1),
+            position(2),
+            InputEvent {
+                seq: 3,
+                t_ns: 0,
+                kind: InputKind::MouseRel { dx: 9, dy: 4 },
+            },
+            InputEvent {
+                seq: 4,
+                t_ns: 0,
+                kind: InputKind::MouseRel { dx: -9, dy: 7 },
+            },
+        ];
+        for event in expected.iter().cloned() {
+            tx.try_send(event).unwrap();
+        }
+        drop(tx);
+        for event in expected {
+            assert_eq!(
+                ready.next(&mut stream, &mut moves, &mut stats).await,
+                Some(event)
+            );
+        }
+        assert_eq!(ready.next(&mut stream, &mut moves, &mut stats).await, None);
+        assert_eq!(stats.skipped_stale, 0);
+    }
 
     #[test]
     fn the_ordering_rule_skips_only_stale_moves() {

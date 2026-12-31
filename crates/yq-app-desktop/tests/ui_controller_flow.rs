@@ -42,6 +42,7 @@ use yq_core::transport::controlled::{
 };
 use yq_core::transport::keys::NodeKey;
 use yq_core::transport::{EndpointConfig, build_endpoint};
+use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 
 /// 全程外界：一条真会话（握手 + 首帧 + 统计 tick）只防挂起，不当速度断言。
 const TEST_BOUND: Duration = Duration::from_secs(90);
@@ -259,11 +260,85 @@ fn ladder_offer() -> VideoOffer {
     }
 }
 
-fn make_controller_ui(
-    window: StreamWindowHandle,
-    handoff: UiHandoff,
-    gpu: yq_platform_windows::gpu::Gpu,
-) -> ControllerUi {
+/// 注入的管线不做硬件解码，ControllerUi 仍需要有效的 D3D11 设备。
+/// 仅在生产选卡逻辑已穷尽硬件适配器时允许无头测试使用 WARP。
+fn fixture_gpu(selected: Result<Gpu, CorePlatformError>) -> Result<Gpu, CorePlatformError> {
+    match selected {
+        Err(CorePlatformError::Unsupported(reason))
+            if reason == "no adapter drives the primary display" =>
+        {
+            warp_gpu().map_err(|e| CorePlatformError::Other(format!("测试：创建 WARP 设备：{e}")))
+        }
+        other => other,
+    }
+}
+
+fn warp_gpu() -> windows::core::Result<Gpu> {
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::{D3D11_SDK_VERSION, D3D11CreateDevice};
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIAdapter1, IDXGIDevice};
+    use windows::core::Interface;
+
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: WARP 必须传空适配器。输出槽在调用期间有效，描述取自同一设备。
+    unsafe {
+        D3D11CreateDevice(
+            None::<&IDXGIAdapter>,
+            D3D_DRIVER_TYPE_WARP,
+            Default::default(),
+            Default::default(),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+        let device = device.expect("WARP 未返回 D3D11 设备");
+        let dxgi: IDXGIDevice = device.cast()?;
+        let adapter: IDXGIAdapter1 = dxgi.GetAdapter()?.cast()?;
+        Ok(Gpu {
+            device,
+            context: context.expect("WARP 未返回立即上下文"),
+            adapter: adapter.GetDesc1()?,
+        })
+    }
+}
+
+#[test]
+fn missing_render_adapter_uses_a_working_warp_device() {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+    use yq_platform_windows::gpu::{create_bgra_texture, readback_bytes, upload_bytes};
+
+    let gpu = fixture_gpu(Err(CorePlatformError::Unsupported(
+        "no adapter drives the primary display".into(),
+    )))
+    .expect("无硬件适配器时应能创建 WARP 设备");
+    assert_ne!(gpu.adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+    let texture = create_bgra_texture(&gpu.device, 2, 2, Default::default(), Default::default())
+        .expect("WARP 应能创建纹理");
+    let pixels = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+    upload_bytes(&gpu.context, &texture, &pixels, 8).unwrap();
+    assert_eq!(
+        readback_bytes(&gpu.context, &texture, 8, 2).unwrap(),
+        pixels
+    );
+}
+
+#[test]
+fn fixture_does_not_mask_other_gpu_errors() {
+    assert!(matches!(
+        fixture_gpu(Err(CorePlatformError::Unsupported("feature level".into()))),
+        Err(CorePlatformError::Unsupported(reason)) if reason == "feature level"
+    ));
+    assert!(matches!(
+        fixture_gpu(Err(CorePlatformError::DeviceLost("reset".into()))),
+        Err(CorePlatformError::DeviceLost(reason)) if reason == "reset"
+    ));
+}
+
+fn make_controller_ui(window: StreamWindowHandle, handoff: UiHandoff) -> ControllerUi {
+    let gpu = fixture_gpu(pick_render_gpu()).expect("测试：枚举渲染 GPU");
     let (disconnect_tx, disconnect_rx) = tokio::sync::mpsc::unbounded_channel();
     ControllerUi {
         host: yq_app_desktop::controlled::UiHost::detached(),
@@ -342,8 +417,7 @@ async fn the_stream_window_rides_the_main_process() {
     // 连接前的状态是「连接中…」。
     assert_eq!(read_status(&window), "连接中…", "连接前必须是连接中");
 
-    let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
-    let ui = make_controller_ui(window.clone(), handoff, gpu);
+    let ui = make_controller_ui(window.clone(), handoff);
     let opts = ControllerOpts {
         target: ConnectTarget::Directory {
             short_id,
@@ -480,8 +554,7 @@ async fn the_in_process_flow_ends_when_the_stream_window_closes() {
         let handoff = UiHandoff::headless(window.clone()).expect("测试：无头 handoff");
         (window, handoff)
     });
-    let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
-    let ui = make_controller_ui(window.clone(), handoff, gpu);
+    let ui = make_controller_ui(window.clone(), handoff);
     let opts = ControllerOpts {
         target: ConnectTarget::Ticket(ticket.encode_to_string()),
         no_pin: true,
@@ -633,8 +706,7 @@ async fn a_failed_session_assembly_still_hides_the_stream_window() {
     };
     assert!(visible(&window), "前置：show 过的串流窗口必须可见");
 
-    let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
-    let ui = make_controller_ui(window.clone(), handoff, gpu);
+    let ui = make_controller_ui(window.clone(), handoff);
     let opts = ControllerOpts {
         target: ConnectTarget::Ticket(ticket.encode_to_string()),
         no_pin: true,
@@ -729,8 +801,7 @@ async fn closing_stream_window_before_connected_exits_and_releases_flight() {
         let handoff = UiHandoff::headless(window.clone()).expect("测试：无头 handoff");
         (window, handoff)
     });
-    let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
-    let ui = make_controller_ui(window.clone(), handoff, gpu);
+    let ui = make_controller_ui(window.clone(), handoff);
     let opts = ControllerOpts {
         target: ConnectTarget::Ticket(ticket.encode_to_string()),
         no_pin: true,

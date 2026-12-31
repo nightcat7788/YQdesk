@@ -22,6 +22,17 @@ pub const MISSING_SERVER_URL_MSG: &str = "请先在设置 › 网络配置目录
 const DEFAULT_TTL_SECS: u32 = 900;
 const MAX_TTL_SECS: u32 = 3_600;
 
+// Do not send a viewing code to a public directory, including older servers.
+fn local_preview_url(raw: &str) -> bool {
+    let Some(rest) = raw.trim_end_matches('/').strip_prefix("http://127.0.0.1") else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.strip_prefix(':').is_some_and(|port| {
+            port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n != 0)
+        })
+}
+
 pub struct ShareHost {
     runtime: tokio::runtime::Handle,
     data_dir: PathBuf,
@@ -118,6 +129,9 @@ impl ShareHost {
             return self.set_error("请先开启“允许远程协助”后再生成分享链接");
         }
 
+        if !local_preview_url(&server_url) {
+            return self.set_error("网页只读预览仅限本机。请对方在 YQdesk 客户端选择仅观看模式。");
+        }
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -348,5 +362,22 @@ fn map_share_error(err: DirectoryError) -> String {
             "无法连接目录服务器，请检查服务器地址与网络连接".to_owned()
         }
         other => format!("生成分享链接失败：{other}"),
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    #[test]
+    fn public_directories_never_receive_preview_codes() {
+        assert!(super::local_preview_url("http://127.0.0.1:8710/"));
+        for url in [
+            "https://directory.example",
+            "http://127.0.0.1.example",
+            "http://127.0.0.1:8710@example",
+            "http://10.199.0.1:8710",
+            "http://127.0.0.1:0",
+        ] {
+            assert!(!super::local_preview_url(url));
+        }
     }
 }

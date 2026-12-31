@@ -284,10 +284,19 @@ pub(crate) async fn spawn_relay_with_context(
     let listener = std::net::TcpListener::bind(http_bind).map_err(|error| {
         ServerError::Relay(format!("bind relay http listener on {http_bind}: {error}"))
     })?;
+    start_bound_relay(listener, opts, db, admission).await
+}
+
+async fn start_bound_relay(
+    listener: std::net::TcpListener,
+    opts: RelayOpts,
+    db: Option<Arc<Db>>,
+    admission: RelayAdmission,
+) -> Result<RelayHandle, ServerError> {
     let bind_addr = listener
         .local_addr()
         .map_err(|error| ServerError::Relay(format!("relay listener address: {error}")))?;
-    let udp_target = SocketAddr::new(http_bind.ip(), bind_addr.port());
+    let udp_target = SocketAddr::new(bind_addr.ip(), bind_addr.port());
     let mut relay_config = iroh_relay::server::RelayConfig::from_http_listener(listener)
         .map_err(|error| ServerError::Relay(format!("relay config: {error}")))?;
     if opts.restrict_relay {
@@ -423,17 +432,31 @@ mod tests {
 
     #[tokio::test]
     async fn occupied_udp_port_warns_without_blocking_tcp_relay() {
-        // Reserve a deterministic port on UDP first, then ask `spawn_relay` to bind TCP+UDP on it.
-        let occupied_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = occupied_udp.local_addr().unwrap().port();
-        let bind_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-
-        let relay = spawn_relay(RelayOpts {
-            http_bind: Some(bind_addr),
-            quic_bind: None,
-            public_host: Some("127.0.0.1".to_owned()),
-            restrict_relay: false,
-        })
+        // UDP's ephemeral port allocator knows nothing about TCP. Keep the
+        // TCP reservation alive all the way into the real relay startup.
+        let (listener, occupied_udp) = (0..16)
+            .find_map(|_| {
+                let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+                    Ok(udp) => Some((tcp, udp)),
+                    Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => None,
+                    Err(err) => panic!("cannot reserve UDP port: {err}"),
+                }
+            })
+            .expect("reserve a loopback port for both transports");
+        let bind_addr = occupied_udp.local_addr().unwrap();
+        let port = bind_addr.port();
+        let relay = start_bound_relay(
+            listener,
+            RelayOpts {
+                http_bind: Some(bind_addr),
+                quic_bind: None,
+                public_host: Some("127.0.0.1".to_owned()),
+                restrict_relay: false,
+            },
+            None,
+            RelayAdmission::new(),
+        )
         .await
         .expect("TCP relay must still start when companion UDP bind fails");
         assert_eq!(relay.http_port(), Some(port));

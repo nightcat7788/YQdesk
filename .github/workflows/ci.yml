@@ -29,6 +29,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  source-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check GNB source isolation and guard regressions
+        run: |
+          python3 -B tools/check_gnb_source.py --tracked
+          python3 -B -m unittest discover -s tools/tests -p test_gnb_source.py
+
   core:
     name: yq-core on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -115,8 +124,28 @@ jobs:
         with:
           channel: stable
           cache: true
-      - run: cargo test --locked -p yq-ffi --lib mac_desktop
-      - run: bash tools/build-macos-host.sh
+      - name: Run VideoToolbox, controller and RunnerTests
+        run: bash tools/test-macos-controller.sh
+      - name: Build direct-distribution host and verify embedded FFI
+        run: bash tools/build-macos-host.sh
+
+  android-native:
+    name: Android video queue unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run JVM video queue tests
+        working-directory: app_flutter/android
+        run: ./gradlew testDebugUnitTest
 
   flutter:
     name: Flutter analyze and test

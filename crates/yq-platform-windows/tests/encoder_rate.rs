@@ -259,6 +259,219 @@ fn set_bitrate_kbps_is_accepted_but_not_followed() {
     );
 }
 
+/// Decode the exact same hardware samples with and without transport
+/// compaction. Compare every displayed pixel, including the warm-up and IDRs.
+fn compare_stream_pixels(codec: Codec) {
+    use std::time::Duration;
+    use windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET;
+    use yq_core::platform::{CodedFrame, Decoder, VideoTexture};
+    use yq_core::protocol::{FLAG_KEYFRAME, FrameHeader};
+    use yq_platform_windows::color::ColorConverter;
+    use yq_platform_windows::decoder::MfDecoder;
+    use yq_platform_windows::gpu::{create_bgra_texture, readback_bytes};
+    use yq_platform_windows::texture::WinTexture;
+
+    let gpu = pick_render_gpu().unwrap();
+    let mut enc = MfEncoder::new(&gpu, codec, W as u16, H as u16, 8000, GOP).unwrap();
+    let rig = Rig::new(&gpu);
+    let mut samples = Vec::new();
+    rig.feed_plain(&mut enc, 0..SEGMENT, 0, &mut samples);
+    Rig::drain(&mut enc, 0, &mut samples);
+    drop(enc);
+
+    let mut original = MfDecoder::new(&gpu, codec, W as u16, H as u16).unwrap();
+    let mut compact = MfDecoder::new(&gpu, codec, W as u16, H as u16).unwrap();
+    let conv = ColorConverter::new(&gpu).unwrap();
+    let bgra = create_bgra_texture(
+        &gpu.device,
+        W,
+        H,
+        D3D11_BIND_RENDER_TARGET,
+        D3D11_RESOURCE_MISC_FLAG(0),
+    )
+    .unwrap();
+    let pixels = |video: &VideoTexture| {
+        let nv12 = WinTexture::from_video(video).unwrap();
+        conv.nv12_to_bgra(&gpu.context, nv12, &bgra, W, H).unwrap();
+        gpu_flush_and_wait(&gpu.context).unwrap();
+        readback_bytes(&gpu.context, &bgra, W as usize * 4, H as usize).unwrap()
+    };
+    let mut compared = 0;
+    let mut compare = |a: Option<VideoTexture>, b: Option<VideoTexture>| match (a, b) {
+        (Some(left), Some(right)) => {
+            assert!(
+                pixels(&left) == pixels(&right),
+                "pixel mismatch at frame {compared}"
+            );
+            compared += 1;
+        }
+        (None, None) => (),
+        _ => panic!("different decoder output counts at frame {compared}"),
+    };
+
+    let (mut raw_bytes, mut wire_bytes) = (0, 0);
+    for (seq, sample) in samples {
+        let mut frame = CodedFrame {
+            header: FrameHeader {
+                seq,
+                capture_ns: seq * 16_666_667,
+                codec: codec.as_u8(),
+                flags: if sample.keyframe { FLAG_KEYFRAME } else { 0 },
+                display_id: 0,
+                width: W as u16,
+                height: H as u16,
+                payload_len: sample.data.len() as u32,
+            },
+            data: sample.data.clone(),
+        };
+        let left = original.decode(&frame).unwrap();
+        raw_bytes += frame.data.len();
+        frame.data = sample.into_stream_bytes(codec);
+        frame.header.payload_len = frame.data.len() as u32;
+        wire_bytes += frame.data.len();
+        compare(left, compact.decode(&frame).unwrap());
+    }
+    let wait = Duration::from_secs(2);
+    loop {
+        let a = original.drain(wait).unwrap();
+        let b = compact.drain(wait).unwrap();
+        if a.is_none() && b.is_none() {
+            break;
+        }
+        compare(a, b);
+    }
+    println!(
+        "{codec:?} {compared} identical frames: {raw_bytes} encoded, {wire_bytes} transmitted payload bytes"
+    );
+    assert_eq!(compared, SEGMENT);
+    assert!(wire_bytes <= raw_bytes);
+}
+
+#[test]
+#[ignore = "需要 H.264 硬件编解码"]
+fn h264_transport_compaction_preserves_pixels() {
+    compare_stream_pixels(Codec::H264);
+}
+
+#[test]
+#[ignore = "需要 HEVC 硬件编解码"]
+fn hevc_transport_compaction_preserves_pixels() {
+    compare_stream_pixels(Codec::Hevc);
+}
+
+/// Independent software decode for PCs that have an HEVC encoder but no
+/// decoder MFT. Set YQ_TEST_FFMPEG to the local FFmpeg executable.
+#[test]
+#[ignore = "需要 HEVC 硬件编码及本地 FFmpeg"]
+fn hevc_transport_compaction_matches_software_decode() {
+    use std::process::Command;
+    let ffmpeg = std::env::var_os("YQ_TEST_FFMPEG").expect("set YQ_TEST_FFMPEG");
+    let dir = tempfile::tempdir().unwrap();
+    let decode = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let output = Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-xerror", "-f", "hevc", "-i"])
+            .arg(path)
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "framehash",
+                "-hash",
+                "sha256",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hashes = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            hashes.lines().filter(|line| line.starts_with("0,")).count(),
+            SEGMENT as usize
+        );
+        hashes
+    };
+    let gpu = pick_render_gpu().unwrap();
+    let rig = Rig::new(&gpu);
+    for rich in [false, true] {
+        let mut enc = MfEncoder::new(&gpu, Codec::Hevc, W as u16, H as u16, 8000, GOP).unwrap();
+        let mut samples = Vec::new();
+        if rich {
+            rig.feed_rich(&mut enc, 0..SEGMENT, 0, &mut samples);
+        } else {
+            rig.feed_plain(&mut enc, 0..SEGMENT, 0, &mut samples);
+        }
+        Rig::drain(&mut enc, 0, &mut samples);
+        drop(enc);
+        assert_eq!(samples.len(), SEGMENT as usize);
+        let (mut raw, mut wire) = (Vec::new(), Vec::new());
+        let (mut padded, mut trimmed) = (0, 0);
+        for (_, sample) in samples {
+            padded += usize::from(sample.data.ends_with(&[0; 64]));
+            let n = sample.data.len();
+            raw.extend_from_slice(&sample.data);
+            let bytes = sample.into_stream_bytes(Codec::Hevc);
+            trimmed += usize::from(bytes.len() < n);
+            wire.extend_from_slice(&bytes);
+        }
+        println!(
+            "HEVC rich={rich}: {SEGMENT} frames, {padded} padded, {trimmed} trimmed, {} encoded, {} wire",
+            raw.len(),
+            wire.len()
+        );
+        assert!(
+            decode("encoded.hevc", &raw) == decode("wire.hevc", &wire),
+            "HEVC frame mismatch, rich={rich}"
+        );
+    }
+}
+
+/// Exercise the fixed-tier downshift and both recovery steps on the real MFT.
+/// This checks the encoder's settled padding budget, independently of the
+/// feedback loop and independently of network throughput.
+#[test]
+#[ignore = "需要桌面会话和显卡"]
+fn fixed_tier_recovery_restores_the_hardware_budget_and_keyframe() {
+    let gpu = pick_render_gpu().unwrap();
+    let mut enc = MfEncoder::new(&gpu, Codec::H264, W as u16, H as u16, 4000, GOP).unwrap();
+    let rig = Rig::new(&gpu);
+    let mut means = Vec::new();
+    for kbps in [4000, 2000, 3000, 4000] {
+        if !means.is_empty() {
+            enc.rebuild_at(kbps).unwrap();
+        }
+        let mut frames = Vec::new();
+        rig.feed_plain(&mut enc, 0..2 * SEGMENT, 0, &mut frames);
+        Rig::drain(&mut enc, 0, &mut frames);
+        assert!(
+            frames.iter().any(|(n, f)| *n == 0 && f.keyframe),
+            "missing initial keyframe at {kbps} kbps"
+        );
+        let lo = 2 * u64::from(GOP) + 1;
+        let hi = 2 * SEGMENT;
+        let count = frames
+            .iter()
+            .filter(|(n, f)| (lo..hi).contains(n) && !f.keyframe)
+            .count();
+        assert!(count >= 110, "only {count} settled P frames at {kbps} kbps");
+        let mean = mean_p_bytes(&frames, lo, hi);
+        let expected = kbps as usize * 1000 / 8 / 60;
+        println!("fixed tier {kbps} kbps: keyframe at 0, {count} settled P frames, {mean} B/frame");
+        assert!(
+            mean.abs_diff(expected) <= expected / 16,
+            "expected {expected} B/frame, got {mean}"
+        );
+        means.push(mean);
+    }
+    assert!(means[1] < means[2] && means[2] < means[3]);
+    assert!(means[0].abs_diff(means[3]) <= means[0] / 16);
+}
+
 /// (b) `rebuild_at(2000)` moves the padding budget: the plain frames of the
 /// fresh stream settle on the 2000 kbps budget (4166 B/frame; probe measured
 /// 4166/4168 B), and the first frame of the fresh stream is a keyframe

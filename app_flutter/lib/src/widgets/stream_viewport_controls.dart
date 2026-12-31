@@ -51,8 +51,60 @@ Rect computeZoomedVideoRect(Rect baseRect, double scale, Offset pan) {
   return Rect.fromCenter(center: center, width: w, height: h);
 }
 
-/// Floating viewport zoom & 4-way pan capsule shown whenever
-/// the stream viewport is zoomed above `100%`.
+/// The destination is shared by the texture and every pointer mapping.
+/// A 1:1 surface has one *physical* screen pixel per decoded pixel, even
+/// when Windows scales the UI. A fitted image must never be cropped.
+({Rect rect, FilterQuality filter}) streamVideoLayout({
+  required Size canvas,
+  required Size source,
+  required double devicePixelRatio,
+  required double scale,
+  required Offset pan,
+  required bool sharpText,
+  required bool nativePixels,
+}) {
+  if (canvas.isEmpty || source.isEmpty) {
+    return (rect: Rect.zero, filter: FilterQuality.medium);
+  }
+  final fit = Alignment.center.inscribe(
+    applyBoxFit(BoxFit.contain, source, canvas).destination,
+    Offset.zero & canvas,
+  );
+  final zoomed = computeZoomedVideoRect(fit, scale, pan);
+  final dpr = devicePixelRatio;
+  final exact =
+      (zoomed.width * dpr - source.width).abs() < 1e-6 &&
+      (zoomed.height * dpr - source.height).abs() < 1e-6;
+  if (!sharpText || (!nativePixels && !exact)) {
+    return (rect: zoomed, filter: FilterQuality.medium);
+  }
+
+  // Snap the origin too. Centring a 1920px image in a 1921px window
+  // otherwise leaves every glyph halfway between physical pixels.
+  double origin(
+    double logicalExtent,
+    double pixels,
+    double delta,
+    double fitted,
+  ) {
+    if (!nativePixels && scale > 1.001) return (fitted * dpr).round() / dpr;
+    final spare = (logicalExtent * dpr).round() - pixels;
+    if (spare >= 0) return (spare / 2).round() / dpr;
+    return (spare / 2 + delta * dpr).round().clamp(spare, 0) / dpr;
+  }
+
+  return (
+    rect: Rect.fromLTWH(
+      origin(canvas.width, source.width, pan.dx, zoomed.left),
+      origin(canvas.height, source.height, pan.dy, zoomed.top),
+      source.width / dpr,
+      source.height / dpr,
+    ),
+    filter: FilterQuality.none,
+  );
+}
+
+/// Floating zoom controls and steps for inspecting a larger desktop.
 class YqViewportZoomBar extends StatelessWidget {
   const YqViewportZoomBar({
     super.key,
@@ -61,6 +113,9 @@ class YqViewportZoomBar extends StatelessWidget {
     required this.onZoomReset,
     required this.onZoomIn,
     required this.onPanStep,
+    this.nativePixels = false,
+    this.panHorizontal = true,
+    this.panVertical = true,
   });
 
   final double scale;
@@ -68,6 +123,9 @@ class YqViewportZoomBar extends StatelessWidget {
   final VoidCallback onZoomReset;
   final VoidCallback onZoomIn;
   final ValueChanged<Offset> onPanStep;
+  final bool nativePixels;
+  final bool panHorizontal;
+  final bool panVertical;
 
   @override
   Widget build(BuildContext context) {
@@ -112,12 +170,13 @@ class YqViewportZoomBar extends StatelessWidget {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        _ZoomIconButton(
-                          key: const Key('stream_zoom_out_btn'),
-                          icon: Icons.remove_rounded,
-                          tooltip: '缩小画面',
-                          onTap: onZoomOut,
-                        ),
+                        if (!nativePixels)
+                          _ZoomIconButton(
+                            key: const Key('stream_zoom_out_btn'),
+                            icon: Icons.remove_rounded,
+                            tooltip: '缩小画面',
+                            onTap: onZoomOut,
+                          ),
                         InkWell(
                           key: const Key('stream_zoom_reset_btn'),
                           borderRadius: BorderRadius.circular(999),
@@ -128,7 +187,7 @@ class YqViewportZoomBar extends StatelessWidget {
                               vertical: 3,
                             ),
                             child: Text(
-                              pct,
+                              nativePixels ? '适应窗口' : pct,
                               style: YqTheme.monoStyle(
                                 color: YqTheme.primaryHover,
                                 fontSize: 11.5,
@@ -137,42 +196,48 @@ class YqViewportZoomBar extends StatelessWidget {
                             ),
                           ),
                         ),
-                        _ZoomIconButton(
-                          key: const Key('stream_zoom_in_btn'),
-                          icon: Icons.add_rounded,
-                          tooltip: '放大画面',
-                          onTap: onZoomIn,
-                        ),
-                        Container(
-                          width: 1,
-                          height: 14,
-                          margin: const EdgeInsets.symmetric(horizontal: 4),
-                          color: YqPalette.dark.border,
-                        ),
-                        _ZoomIconButton(
-                          key: const Key('stream_pan_left_btn'),
-                          icon: Icons.chevron_left_rounded,
-                          tooltip: '向左平移视口',
-                          onTap: () => onPanStep(const Offset(96, 0)),
-                        ),
-                        _ZoomIconButton(
-                          key: const Key('stream_pan_up_btn'),
-                          icon: Icons.keyboard_arrow_up_rounded,
-                          tooltip: '向上平移视口',
-                          onTap: () => onPanStep(const Offset(0, 96)),
-                        ),
-                        _ZoomIconButton(
-                          key: const Key('stream_pan_down_btn'),
-                          icon: Icons.keyboard_arrow_down_rounded,
-                          tooltip: '向下平移视口',
-                          onTap: () => onPanStep(const Offset(0, -96)),
-                        ),
-                        _ZoomIconButton(
-                          key: const Key('stream_pan_right_btn'),
-                          icon: Icons.chevron_right_rounded,
-                          tooltip: '向右平移视口',
-                          onTap: () => onPanStep(const Offset(-96, 0)),
-                        ),
+                        if (!nativePixels)
+                          _ZoomIconButton(
+                            key: const Key('stream_zoom_in_btn'),
+                            icon: Icons.add_rounded,
+                            tooltip: '放大画面',
+                            onTap: onZoomIn,
+                          ),
+                        if (panHorizontal || panVertical)
+                          Container(
+                            width: 1,
+                            height: 14,
+                            margin: const EdgeInsets.symmetric(horizontal: 4),
+                            color: YqPalette.dark.border,
+                          ),
+                        if (panHorizontal)
+                          _ZoomIconButton(
+                            key: const Key('stream_pan_left_btn'),
+                            icon: Icons.chevron_left_rounded,
+                            tooltip: '向左平移视口',
+                            onTap: () => onPanStep(const Offset(96, 0)),
+                          ),
+                        if (panVertical)
+                          _ZoomIconButton(
+                            key: const Key('stream_pan_up_btn'),
+                            icon: Icons.keyboard_arrow_up_rounded,
+                            tooltip: '向上平移视口',
+                            onTap: () => onPanStep(const Offset(0, 96)),
+                          ),
+                        if (panVertical)
+                          _ZoomIconButton(
+                            key: const Key('stream_pan_down_btn'),
+                            icon: Icons.keyboard_arrow_down_rounded,
+                            tooltip: '向下平移视口',
+                            onTap: () => onPanStep(const Offset(0, -96)),
+                          ),
+                        if (panHorizontal)
+                          _ZoomIconButton(
+                            key: const Key('stream_pan_right_btn'),
+                            icon: Icons.chevron_right_rounded,
+                            tooltip: '向右平移视口',
+                            onTap: () => onPanStep(const Offset(-96, 0)),
+                          ),
                       ],
                     ),
                   ),

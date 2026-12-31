@@ -8,4 +8,6 @@ The Windows client uses native Rust components built from the YQdesk workspace. 
 
 The Windows build uses the Microsoft Visual C++ x64 runtime. The package includes Microsoft-signed copies of `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` from Visual Studio’s redistributable directory. See Microsoft’s [application-local deployment instructions](https://learn.microsoft.com/en-us/cpp/windows/walkthrough-deploying-a-visual-cpp-application-to-an-application-local-folder?view=msvc-170). Review redistribution terms before shipping and keep these files current with each build.
 
-The standard Windows development build includes OpenGNB Dev 1.7.0 and Wintun 0.14.1 for x64 in the gnb directory. See gnb/NOTICE.txt for provenance, gnb/LICENSE.txt and gnb/WINTUN-LICENSE.txt for the respective licenses, and gnb/opengnb-source.zip for the accompanying OpenGNB development source snapshot. The reduced build omits this directory. Keep the accompanying notices and distribution materials with the components.
+YQdesk's original code is licensed under Apache-2.0. See LICENSE. Third-party licenses remain in effect.
+
+The standard Windows development build includes OpenGNB Dev 1.7.0 and Wintun 0.14.1 for x64 in the gnb directory. See gnb/NOTICE.txt for provenance and gnb/LICENSE.txt and gnb/WINTUN-LICENSE.txt for the respective licenses. The reduced build omits this directory. The runtime bundle excludes engine sources. Keep it internal pending confirmation of separate distribution rights that cover these specific binaries and their dependencies.

@@ -4,6 +4,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/macos_desktop.m");
+    println!("cargo:rerun-if-changed=src/macos_decoder.m");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -14,31 +15,34 @@ fn main() {
         "x86_64" => "x86_64",
         other => panic!("unsupported macOS architecture {other}"),
     };
-    let obj = out.join("macos_desktop.o");
     let lib = out.join("libyqdesktop.a");
-    let status = Command::new("xcrun")
-        .args([
-            "--sdk",
-            "macosx",
-            "clang",
-            "-arch",
-            arch,
-            "-mmacosx-version-min=12.0",
-            "-O2",
-            "-fobjc-arc",
-            "-fblocks",
-            "-c",
-            "src/macos_desktop.m",
-            "-o",
-        ])
-        .arg(&obj)
-        .status()
-        .expect("macOS desktop requires Xcode command line tools");
-    assert!(status.success(), "cannot compile macOS desktop bridge");
+    let objects = ["macos_desktop", "macos_decoder"].map(|name| {
+        let obj = out.join(format!("{name}.o"));
+        let status = Command::new("xcrun")
+            .args([
+                "--sdk",
+                "macosx",
+                "clang",
+                "-arch",
+                arch,
+                "-mmacosx-version-min=12.0",
+                "-O2",
+                "-fobjc-arc",
+                "-fblocks",
+                "-c",
+            ])
+            .arg(format!("src/{name}.m"))
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .expect("macOS desktop requires Xcode command line tools");
+        assert!(status.success(), "cannot compile {name} bridge");
+        obj
+    });
     let status = Command::new("xcrun")
         .args(["--sdk", "macosx", "ar", "rcs"])
         .arg(lib)
-        .arg(obj)
+        .args(objects)
         .status()
         .expect("macOS ar");
     assert!(status.success(), "cannot archive macOS desktop bridge");

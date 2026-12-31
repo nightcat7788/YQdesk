@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use yq_core::clock::monotonic_ns;
 use yq_core::media::send::{
-    HOLD_BOUND_NS, INTRA_REFRESH_PERIOD, RECOVERY_FLOOR_KBPS, SenderConfig, run_sender,
+    AdaptMode, HOLD_BOUND_NS, INTRA_REFRESH_PERIOD, RECOVERY_FLOOR_KBPS, SenderConfig, run_sender,
 };
 use yq_core::platform::{
     CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, PlatformError, ScaleTier,
@@ -59,8 +59,11 @@ impl Encoder for RecordingIrEncoder {
     }
 }
 
-#[tokio::test]
-async fn a_keyframe_storm_rebuilds_once_at_half_the_constructed_bitrate() {
+async fn fixed_rebuilds(
+    bitrate_kbps: u32,
+    requests: u64,
+    duration: Duration,
+) -> Vec<(u32, ScaleTier)> {
     let (remote, session) = connected_pair().await;
     let (capture, control) = FakeCapture::new(1920, 1080);
     let ledger = Arc::new(Mutex::new(EncLedger::default()));
@@ -76,18 +79,19 @@ async fn a_keyframe_storm_rebuilds_once_at_half_the_constructed_bitrate() {
             ledger: Arc::clone(&ledger),
         },
         SenderConfig {
-            bitrate_kbps: 4000,
+            bitrate_kbps,
+            adapt: AdaptMode::Off,
             ..SenderConfig::default()
         },
     )
     .unwrap();
-    for i in 0..3u64 {
+    for i in 0..requests {
         session
             .send_control(ControlMessage::KeyframeRequest { after_seq: i })
             .await
             .unwrap();
     }
-    let end = tokio::time::Instant::now() + Duration::from_millis(600);
+    let end = tokio::time::Instant::now() + duration;
     while tokio::time::Instant::now() < end {
         control.push_frame();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -95,16 +99,54 @@ async fn a_keyframe_storm_rebuilds_once_at_half_the_constructed_bitrate() {
     let snap = sender.snapshot.borrow().clone();
     sender.stop();
     let _ = sender.join().await;
+    assert_eq!(snap.keyframe_requests, requests);
+    assert_eq!(snap.recovery_episodes, u32::from(requests >= 3));
     let guard = ledger.lock().unwrap();
-    assert_eq!(snap.recovery_episodes, 1);
-    assert_eq!(
-        guard.rebuilds,
-        vec![((4000 / 2).max(RECOVERY_FLOOR_KBPS), ScaleTier::Full)]
-    );
+    let applied = guard
+        .rebuilds
+        .last()
+        .map_or(bitrate_kbps, |&(kbps, _)| kbps);
+    assert_eq!(snap.stats.target_bitrate_kbps, applied);
     assert!(
         guard.intra_refresh.is_empty(),
         "intra_refresh defaults off; lever must not fire"
     );
+    guard.rebuilds.clone()
+}
+
+#[tokio::test]
+async fn a_keyframe_storm_rebuilds_once_at_half_the_constructed_bitrate() {
+    assert_eq!(
+        fixed_rebuilds(4000, 3, Duration::from_secs(1)).await,
+        vec![((4000 / 2).max(RECOVERY_FLOOR_KBPS), ScaleTier::Full)]
+    );
+}
+
+#[tokio::test]
+async fn fixed_quality_recovers_after_the_storm_without_repeated_rebuilds() {
+    // Observe encoder calls beyond the two-second quiet tail. The configured
+    // target in SenderStats alone cannot prove that the encoder was restored.
+    let calls = fixed_rebuilds(4000, 3, Duration::from_secs(5)).await;
+    assert_eq!(
+        calls,
+        [
+            (2000, ScaleTier::Full),
+            (3000, ScaleTier::Full),
+            (4000, ScaleTier::Full)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fixed_quality_ignores_isolated_keyframe_requests() {
+    let calls = fixed_rebuilds(4000, 2, Duration::from_millis(600)).await;
+    assert!(calls.is_empty(), "{calls:?}");
+}
+
+#[tokio::test]
+async fn fixed_quality_never_raises_a_low_target_to_the_recovery_floor() {
+    let calls = fixed_rebuilds(RECOVERY_FLOOR_KBPS / 2, 3, Duration::from_secs(3)).await;
+    assert!(calls.is_empty(), "{calls:?}");
 }
 
 #[tokio::test]
@@ -247,6 +289,62 @@ async fn p_frames_are_held_until_stream_report_confirms_then_release_cleanly() {
 }
 
 #[tokio::test]
+async fn lost_ack_resends_the_final_change_as_a_key_in_under_one_second() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let mut sender = run_sender(
+        remote,
+        capture,
+        RecordingIrEncoder {
+            caps: EncoderCapabilities::default(),
+            ledger: Arc::default(),
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    session
+        .send_control(ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 1,
+            ..StreamReport::default()
+        }))
+        .await
+        .unwrap();
+    for after_seq in 0..3 {
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq })
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while sender.snapshot.borrow().recovery_episodes == 0 {
+            sender.snapshot.changed().await.unwrap();
+        }
+        while sender.snapshot.borrow().held_frames < 2 {
+            control.push_frame();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("recovery must start before the hold deadline");
+    // Neither another capture nor an ACK will wake the sender.
+    let key = sender.snapshot.borrow().last_seq_sent;
+    let update = tokio::time::timeout(Duration::from_millis(900), async {
+        loop {
+            let stream = session.next_frame_stream().await.unwrap().unwrap();
+            if stream.header.seq > key {
+                break stream.header;
+            }
+        }
+    })
+    .await
+    .expect("the last change must not wait for the two-second bound");
+    assert_eq!(update.seq, key + 1);
+    assert!(update.is_keyframe());
+    sender.stop();
+    let _ = sender.join().await;
+}
+
+#[tokio::test]
 async fn ack_releases_the_last_capture_even_if_the_screen_stops_changing() {
     let (remote, session) = connected_pair().await;
     let (capture, control) = FakeCapture::new(1920, 1080);
@@ -302,6 +400,20 @@ async fn ack_releases_the_last_capture_even_if_the_screen_stops_changing() {
     .await
     .expect("last update stranded until the next capture");
     assert_eq!(sender.snapshot.borrow().last_seq_sent, last_key + 1);
+    let resumed = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            let frame = session.next_frame_stream().await.unwrap().unwrap();
+            if frame.header.seq > last_key {
+                break frame.header;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !resumed.is_keyframe(),
+        "ACK release must not rely on the timeout IDR"
+    );
     sender.stop();
     let _ = sender.join().await;
 }

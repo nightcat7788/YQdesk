@@ -64,12 +64,63 @@ Future<void> _quick(WidgetTester tester) async {
 }
 
 void main() {
+  test(
+    'reuse ordering and search only for an unchanged directory and identity',
+    () {
+      final index = DeviceListIndex(_state);
+      expect(index.rows, [_lan, _desktop]);
+      expect(index.online, 2);
+      expect(index.lan, 1);
+      final text = index.searchText(_desktop);
+      expect(text, contains('10.199.0.2'));
+      expect(identical(text, index.searchText(_desktop)), isTrue);
+      expect(index.matches(_state.copyWith(footerStatus: '更新状态')), isTrue);
+      for (final changed in [
+        _state.copyWith(devices: [_desktop]),
+        _state.copyWith(gnb: _state.gnb.copyWith(running: false)),
+        _state.copyWith(account: const YqAccountState()),
+        _state.copyWith(serverUrl: 'https://other.invalid'),
+        _state.copyWith(localLanIp: '192.168.1.99'),
+        _state.copyWith(deviceId: '999888777'),
+      ]) {
+        expect(index.matches(changed), isFalse);
+      }
+    },
+  );
+
+  testWidgets('stopped GNB preserves a discovered account LAN target', (
+    tester,
+  ) async {
+    final device = _desktop.copyWith(
+      isLan: true,
+      lanAddr: '192.168.1.3:65057',
+      lanTarget: 'lan:known',
+      gnbDirect: false,
+    );
+    final bridge = await _devices(
+      tester,
+      _state.copyWith(
+        devices: [device],
+        gnb: _state.gnb.copyWith(running: false),
+      ),
+    );
+    expect(find.text('局域网已发现'), findsOneWidget);
+    expect(find.text('局域网可用'), findsNothing);
+    await tester.tap(find.byKey(const Key('device_desktop_111222333')));
+    await tester.pump();
+    final request = bridge.mockDispatchedCommands.singleWhere(
+      (c) => c['op'] == 'connect',
+    );
+    expect(request['target'], device.lanTarget);
+  });
+
   testWidgets('dual candidates are distinct from the selected route', (
     tester,
   ) async {
     final both = _desktop.copyWith(isLan: true, lanAddr: '192.168.1.3:65057');
     final bridge = await _devices(tester, _state.copyWith(devices: [both]));
-    expect(find.text('局域网可用'), findsOneWidget);
+    expect(find.text('局域网已发现'), findsOneWidget);
+    expect(find.text('局域网可用'), findsNothing);
     expect(find.text('GNB 可用'), findsOneWidget);
     expect(find.byKey(const Key('global_quick_connect_btn')), findsNothing);
     expect(find.text('GNB 直连'), findsNothing);
@@ -81,19 +132,40 @@ void main() {
     );
     bridge.setMockState(bridge.state.copyWith(networkRouteMode: 'standard'));
     await tester.pumpAndSettle();
-    expect(find.text('局域网可用'), findsOneWidget);
+    expect(find.text('局域网已发现'), findsOneWidget);
     expect(find.text('GNB 可用'), findsNothing);
     expect(find.text('GNB 未选用'), findsOneWidget);
     expect(find.text('10.199.0.2'), findsOneWidget);
     expect(find.byKey(const Key('devices_filter_gnb')), findsNothing);
   });
 
+  testWidgets(
+    'stale Mac directory label tries desktop without granting access',
+    (tester) async {
+      final mac = _desktop.copyWith(platform: 'macos');
+      final bridge = await _devices(tester, _state.copyWith(devices: [mac]));
+      expect(find.text('尝试远程桌面'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('device_desktop_111222333')));
+      await tester.pumpAndSettle();
+      final request = bridge.mockDispatchedCommands.singleWhere(
+        (c) => c['op'] == 'connect',
+      );
+      expect(request['target'], mac.id);
+      expect(request['headlessFiles'], isNot(true));
+      expect(request['headlessTerminal'], isNot(true));
+    },
+  );
+
   testWidgets('Mac file shortcut opens only the file workbench', (
     tester,
   ) async {
     final mac = _desktop.copyWith(platform: 'macos');
     final bridge = await _devices(tester, _state.copyWith(devices: [mac]));
-    await tester.tap(find.byKey(const Key('device_files_111222333')));
+    await tester.tap(find.byKey(const Key('device_more_menu_111222333')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const Key('device_menu_headless_files_111222333')),
+    );
     await tester.pumpAndSettle();
     expect(bridge.state.session.headlessFiles, isTrue);
     expect(bridge.state.session.headlessTerminal, isFalse);
@@ -155,6 +227,8 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(YqDeskApp(bridge: bridge));
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav_item_assist')));
+      await tester.pumpAndSettle();
       for (final id in [_lan.id, _lan.lanTarget]) {
         await tester.enterText(find.byKey(const Key('partner_id_field')), id);
         await tester.tap(find.byKey(const Key('connect_partner_button')));
@@ -189,6 +263,8 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav_item_assist')));
       await tester.pumpAndSettle();
       expect(
         tester
@@ -243,7 +319,6 @@ void main() {
       }
     },
     variant: const TargetPlatformVariant({
-      TargetPlatform.macOS,
       TargetPlatform.iOS,
       TargetPlatform.linux,
     }),
@@ -393,19 +468,22 @@ void main() {
   testWidgets(
     'Ctrl+K and device wall disable offline and unsupported desktops',
     (tester) async {
-      final mac = _desktop.copyWith(name: '本机', platform: 'macos');
+      final unsupported = _desktop.copyWith(
+        name: 'Linux PC',
+        platform: 'linux',
+      );
       final bridge = await _devices(
         tester,
-        _state.copyWith(devices: [mac, _lan.copyWith(online: false)]),
+        _state.copyWith(devices: [unsupported, _lan.copyWith(online: false)]),
       );
-      expect(find.text('macOS 设备'), findsOneWidget);
+      expect(find.text('Linux PC'), findsOneWidget);
       expect(find.byKey(const Key('device_desktop_111222333')), findsNothing);
       expect(find.text('对方暂不支持桌面'), findsOneWidget);
       final button = tester.widget<FilledButton>(
         find.byKey(const Key('device_files_111222333')),
       );
       expect(button.onPressed, isNotNull);
-      await tester.tap(find.text('macOS 设备'));
+      await tester.tap(find.text('Linux PC'));
       await tester.pumpAndSettle();
       expect(bridge.mockDispatchedCommands, isEmpty);
       expect(

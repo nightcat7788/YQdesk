@@ -693,6 +693,7 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
     // controller never held.
     let wait_started = tokio::time::Instant::now();
     let mut targets_seen: Vec<u32> = Vec::new();
+    let mut supplied_for = 0;
     loop {
         let snap = stream.sender.snapshot.borrow().clone();
         let view = snap.control;
@@ -700,8 +701,11 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
         if !targets_seen.contains(&view.bitrate_kbps) {
             targets_seen.push(view.bitrate_kbps);
         }
-        let served = requests.lock().unwrap().rebuilds.len();
-        if served >= counted {
+        let (served, encoded) = {
+            let log = requests.lock().unwrap();
+            (log.rebuilds.len(), log.keyed_after_rebuild.len())
+        };
+        if served >= counted && encoded == served {
             println!(
                 "the encoder caught up with the controller's rebuild count in {} ms",
                 wait_started.elapsed().as_millis()
@@ -712,6 +716,13 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
             wait_started.elapsed() < Duration::from_secs(5),
             "the rebuilds the controller counted did not all reach the encoder"
         );
+        // push_until stops at the decision, not its application. The last
+        // input may already be encoded. Provide a fresh capture for each
+        // newly observed decision, then require its actual post-rebuild frame.
+        if served < counted && supplied_for < counted {
+            stream.control.push_frame();
+            supplied_for = counted;
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     {
@@ -768,9 +779,8 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
     stop(stream).await;
 }
 
-/// With the controller off the pipeline makes no adaptation requests; only
-/// plan 3A's keyframe-storm recovery episode may issue a single half-bitrate
-/// rebuild.
+/// With adaptation off, the only permitted bitrate changes are a temporary
+/// storm cut and the return to the fixed target.
 #[tokio::test]
 async fn without_the_controller_nothing_is_asked_of_the_encoder() {
     let requests = Arc::new(Mutex::new(Requests::default()));
@@ -791,20 +801,40 @@ async fn without_the_controller_nothing_is_asked_of_the_encoder() {
     );
     assert_eq!(last.sender.control, ControlView::default());
     assert_eq!(last.sender.source_fps, 0);
-    assert_eq!(last.sender.stats.target_bitrate_kbps, 8000);
     {
         let requests = requests.lock().unwrap();
-        let recovery_kbps = (8000 / 2).max(yq_core::media::send::RECOVERY_FLOOR_KBPS);
         assert!(requests.bitrates.is_empty(), "{requests:?}");
-        assert_eq!(
-            requests.rebuilds.len(),
-            last.sender.recovery_episodes as usize,
-            "{requests:?}"
-        );
+        let mut previous = 8000;
+        let mut cuts = 0;
+        for &kbps in &requests.rebuilds {
+            assert!(
+                matches!(
+                    (previous, kbps),
+                    (8000 | 6000, 4000) | (4000, 6000 | 8000) | (6000, 8000)
+                ),
+                "{requests:?}"
+            );
+            cuts += u32::from(kbps == 4000);
+            previous = kbps;
+        }
+        assert!(cuts <= last.sender.recovery_episodes, "{requests:?}");
+        // The last stats tick can precede the latest rebuild by one frame.
+        let target = last.sender.stats.target_bitrate_kbps;
         assert!(
-            requests.rebuilds.iter().all(|&kbps| kbps == recovery_kbps),
-            "{requests:?}"
+            target == previous
+                || target
+                    == requests
+                        .rebuilds
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .copied()
+                        .unwrap_or(8000)
         );
+        if last.sender.recovery_episodes == 0 {
+            assert_eq!(target, 8000);
+            assert!(requests.rebuilds.is_empty());
+        }
     }
     stop(stream).await;
 }

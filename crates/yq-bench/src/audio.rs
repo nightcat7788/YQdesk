@@ -215,7 +215,6 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
     let mut offers: Vec<(AudioFrame, bool)> = Vec::new();
     let mut fed_g2g = script_g2g_ns(0, window_ns);
     playout.set_video_latency_ns(fed_g2g);
-    let mut last_write: Option<u64> = None;
     let mut latencies: Vec<u64> = Vec::new();
 
     while now < end {
@@ -240,8 +239,9 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
             playout.set_video_latency_ns(want);
             fed_g2g = want;
         }
-        let mut wrote = false;
-        for item in playout.due(now) {
+        let items = playout.due(now);
+        let idle = items.is_empty();
+        for item in items {
             match item {
                 PlayoutItem::Frame(frame) => {
                     // The fake sink records the write; the latency metric is
@@ -251,27 +251,24 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
                     sink.write(&frame.pcm, FORMAT)
                         .expect("the fake sink never fails");
                     latencies.push(now.saturating_sub(frame.t_ns));
-                    wrote = true;
+                    playout.note_sink_write(now);
                 }
+                PlayoutItem::Missing { seq, .. } if !playout.prepare_missing(seq, now) => continue,
                 PlayoutItem::Missing { .. } => {
                     // A slot nothing filled: one silent frame, like the
                     // receiver's playout task writes.
                     sink.write(&silent_frame, FORMAT)
                         .expect("the fake sink never fails");
-                    wrote = true;
+                    playout.note_sink_write(now);
                 }
             }
         }
-        // The receiver's underflow rule: the sink was fed and its next frame
-        // is due, and this round had nothing for it.
-        if !wrote && last_write.is_some_and(|at| now >= at.saturating_add(FRAME_NS)) {
+        if idle && playout.needs_silence(now) {
             let (samples, _) = playout.on_underflow(now);
-            sink.write(&vec![0i16; samples], FORMAT)
+            assert_eq!(samples, silent_frame.len());
+            sink.write(&silent_frame, FORMAT)
                 .expect("the fake sink never fails");
-            last_write = Some(now);
-        }
-        if wrote {
-            last_write = Some(now);
+            playout.note_silence_write(now);
         }
     }
 

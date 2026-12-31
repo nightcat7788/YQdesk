@@ -31,6 +31,20 @@ class _YqConnectTransitionOverlayState
     extends State<YqConnectTransitionOverlay> {
   final FocusNode _focusNode = FocusNode(debugLabel: 'ConnectOverlayFocus');
   Timer? _helpTimer;
+  Timer? _cancelTimer;
+  bool _cancelling = false;
+
+  void _cancel() {
+    if (_cancelling) return;
+    setState(() => _cancelling = true);
+    // Button and Escape share one request. Let the user retry if the
+    // native side never acknowledges cancellation.
+    _cancelTimer = Timer(const Duration(seconds: 2), () {
+      setState(() => _cancelling = false);
+    });
+    widget.onCancel();
+  }
+
   bool _showHelp = false;
 
   @override
@@ -58,7 +72,7 @@ class _YqConnectTransitionOverlayState
     if (!mounted) return false;
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.escape) {
-      widget.onCancel();
+      _cancel();
       return true;
     }
     return false;
@@ -69,6 +83,8 @@ class _YqConnectTransitionOverlayState
     super.didUpdateWidget(oldWidget);
     if (oldWidget.session.phase != widget.session.phase ||
         oldWidget.session.peerLabel != widget.session.peerLabel) {
+      _cancelTimer?.cancel();
+      _cancelling = false;
       _scheduleHelp();
     }
   }
@@ -77,6 +93,7 @@ class _YqConnectTransitionOverlayState
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
     _helpTimer?.cancel();
+    _cancelTimer?.cancel();
     _focusNode.dispose();
     super.dispose();
   }
@@ -86,6 +103,7 @@ class _YqConnectTransitionOverlayState
     final session = widget.session;
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final isReconnecting = session.phase == YqSessionPhase.reconnecting;
     final peerLabel = session.peerLabel.isNotEmpty ? session.peerLabel : '伙伴设备';
     final isIntranet =
@@ -120,6 +138,24 @@ class _YqConnectTransitionOverlayState
     final linkModeBorder = isIntranet ? p.okBorder : p.navActiveBorder;
     final linkModeFg = isIntranet ? p.okFg : p.navActiveFg;
 
+    final advice = _showHelp
+        ? Semantics(
+            liveRegion: true,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(
+                '连接时间较长，请确认对方在线。同一局域网请检查设备发现，跨网请检查两端的 GNB 状态。',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12.5,
+                  height: 1.45,
+                ),
+              ),
+            ),
+          )
+        : const SizedBox.shrink();
+
     return Focus(
       focusNode: _focusNode,
       autofocus: true,
@@ -151,7 +187,8 @@ class _YqConnectTransitionOverlayState
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(22),
                     child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                      enabled: !reduceMotion,
+                      filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
                       child: Container(
                         decoration: BoxDecoration(
                           gradient: LinearGradient(
@@ -223,9 +260,11 @@ class _YqConnectTransitionOverlayState
                                           right: -5,
                                           bottom: -5,
                                           child: AnimatedSwitcher(
-                                            duration: const Duration(
-                                              milliseconds: 220,
-                                            ),
+                                            duration: reduceMotion
+                                                ? Duration.zero
+                                                : const Duration(
+                                                    milliseconds: 220,
+                                                  ),
                                             switchInCurve: Curves.easeOutBack,
                                             child: Container(
                                               key: ValueKey<int>(pulseToken),
@@ -290,26 +329,16 @@ class _YqConnectTransitionOverlayState
                                       ),
                                     ),
                                   ),
-                                  AnimatedSize(
-                                    duration: const Duration(milliseconds: 200),
-                                    curve: Curves.easeOutCubic,
-                                    child: _showHelp
-                                        ? Padding(
-                                            padding: const EdgeInsets.only(
-                                              top: 12,
-                                            ),
-                                            child: Text(
-                                              '连接时间较长，请确认对方设备在线，或取消后重试。',
-                                              textAlign: TextAlign.center,
-                                              style: TextStyle(
-                                                color: p.textSecondary,
-                                                fontSize: 12.5,
-                                                height: 1.45,
-                                              ),
-                                            ),
-                                          )
-                                        : const SizedBox.shrink(),
-                                  ),
+                                  if (reduceMotion)
+                                    advice
+                                  else
+                                    AnimatedSize(
+                                      duration: const Duration(
+                                        milliseconds: 200,
+                                      ),
+                                      curve: Curves.easeOutCubic,
+                                      child: advice,
+                                    ),
                                   const SizedBox(height: 16),
                                   SizedBox(
                                     width: double.infinity,
@@ -331,14 +360,14 @@ class _YqConnectTransitionOverlayState
                                             vertical: 12,
                                           ),
                                         ),
-                                        onPressed: widget.onCancel,
+                                        onPressed: _cancelling ? null : _cancel,
                                         icon: const Icon(
                                           Icons.close_rounded,
                                           size: 17,
                                         ),
-                                        label: const Text(
-                                          '取消连接 (Esc)',
-                                          style: TextStyle(
+                                        label: Text(
+                                          _cancelling ? '正在取消…' : '取消连接 (Esc)',
+                                          style: const TextStyle(
                                             fontWeight: FontWeight.w700,
                                           ),
                                         ),

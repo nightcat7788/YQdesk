@@ -1,5 +1,7 @@
 # YQdesk 0.5 项目审查
 
+[+27 修复与验证记录](ga-27.zh-CN.md) · [+26 深度审查及原始复现条件](deep-review-26.zh-CN.md) · [设备首页与预览](ga-26.zh-CN.md)
+
 [第 4 周构建验证](rc1-week4.zh-CN.md)记录了计时压力测试、QUIC 弱网对照、长会话内存与降级保护验收。[第 3 周构建验证](rc1-week3.zh-CN.md)记录了弱网停顿、终端增量刷新和 Windows 构建升级。[第 2 周构建验证](rc1-week2.zh-CN.md)记录了界面、失败修复、弱网传输和断线恢复。最新对照见 [YQdesk RC1 与 OpenRemote 0.5.1](openremote-0.5.1.zh-CN.md)，另见[第 1 周构建验证](rc1-week1.zh-CN.md)和[前期性能实测](performance.zh-CN.md)。当前交付的 Windows 客户端仅允许局域网和 GNB，详细策略见[连接方式](../network-dual-mode-routing.md)。
 
 下文保留首轮审查基线。[第二阶段](phase2.zh-CN.md)记录专网缓存、实际线路和打包改动。[第三阶段](phase3.zh-CN.md)记录断线恢复、中继回退和 Windows 安装生命周期验证。

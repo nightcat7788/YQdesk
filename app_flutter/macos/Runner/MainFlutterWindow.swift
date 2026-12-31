@@ -4,6 +4,7 @@ import FlutterMacOS
 
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var hostPermissions: FlutterMethodChannel?
+  private(set) var videoTexture: MacVideoTextureChannel?
 
   private static func permissionCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     // Only the dedicated direct-distribution host is signed for use outside
@@ -58,6 +59,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
                                        binaryMessenger: flutterViewController.engine.binaryMessenger)
     channel.setMethodCallHandler(MainFlutterWindow.permissionCall)
     hostPermissions = channel
+    videoTexture = MacVideoTextureChannel(engine: flutterViewController.engine)
 
     super.awakeFromNib()
   }

@@ -5,7 +5,10 @@ import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 
+import 'support/desktop_texture.dart';
+
 void main() {
+  setUp(mockDesktopTexture);
   test('YqState.fromJson parses account, security auto-trust, and device cloud fields with backward-compatible defaults', () {
     // Legacy payload without new fields keeps safe defaults.
     final legacy = YqState.fromJson(const {
@@ -697,9 +700,15 @@ void main() {
       // Self device must NOT expose bottom connect buttons, while online peer exposes desktop & terminal.
       expect(find.byKey(const Key('device_desktop_310031137')), findsNothing);
       expect(find.byKey(const Key('device_terminal_310031137')), findsNothing);
-      expect(find.byKey(const Key('device_more_menu_310031137')), findsOneWidget);
+      expect(
+        find.byKey(const Key('device_more_menu_310031137')),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('device_desktop_619204831')), findsOneWidget);
-      expect(find.byKey(const Key('device_terminal_619204831')), findsOneWidget);
+      expect(
+        find.byKey(const Key('device_terminal_619204831')),
+        findsOneWidget,
+      );
 
       // Offline filter chip exists and filters strictly to offline devices.
       expect(find.byKey(const Key('devices_filter_offline')), findsOneWidget);
@@ -719,6 +728,7 @@ void main() {
           deviceId: '310031137',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'YQ-AMD (730 534 867)',
             width: 1920,
             height: 1080,

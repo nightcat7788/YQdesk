@@ -29,6 +29,37 @@ use super::proto::{
 use super::{API_PREFIX, Directory, DirectoryError};
 use crate::gnb::GnbMeshLease;
 
+// Only keep an error category. A reqwest display string can include a URL,
+// and often omits the underlying DNS/TLS error needed by the settings UI.
+fn request_failure(error: reqwest::Error) -> DirectoryError {
+    use std::error::Error;
+    if error.is_timeout() {
+        return DirectoryError::Http("timeout".into());
+    }
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let detail = cause.to_string().to_ascii_lowercase();
+        if detail.contains("certificate") || detail.contains("tls handshake") {
+            return DirectoryError::Http("tls".into());
+        }
+        if detail.contains("dns error")
+            || detail.contains("failed to lookup address")
+            || detail.contains("name resolution")
+        {
+            return DirectoryError::Http("dns".into());
+        }
+        source = cause.source();
+    }
+    DirectoryError::Http(
+        if error.is_connect() {
+            "connect"
+        } else {
+            "request"
+        }
+        .into(),
+    )
+}
+
 /// Every request times out after ten seconds; the heartbeat retries.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Server challenge TTL (`120 s`), used to derive `server_now_ms` from `expires_unix_ms`.
@@ -246,10 +277,7 @@ impl HttpDirectory {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(wire);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| DirectoryError::Http(e.to_string()))?;
+        let response = request.send().await.map_err(request_failure)?;
         let shifted = self.observe_response_date(response.headers());
         Ok((response, shifted))
     }
@@ -286,10 +314,7 @@ impl HttpDirectory {
         for &(name, value) in headers {
             req = req.header(name, value);
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| DirectoryError::Http(e.to_string()))?;
+        let response = req.send().await.map_err(request_failure)?;
         let _ = self.observe_response_date(response.headers());
         let status = response.status();
         if !status.is_success() {
@@ -309,10 +334,7 @@ impl HttpDirectory {
         for &(name, value) in headers {
             req = req.header(name, value);
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| DirectoryError::Http(e.to_string()))?;
+        let response = req.send().await.map_err(request_failure)?;
         let _ = self.observe_response_date(response.headers());
         let status = response.status();
         if !status.is_success() {
@@ -332,10 +354,7 @@ impl HttpDirectory {
         for &(name, value) in headers {
             req = req.header(name, value);
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| DirectoryError::Http(e.to_string()))?;
+        let response = req.send().await.map_err(request_failure)?;
         let _ = self.observe_response_date(response.headers());
         let status = response.status();
         if !status.is_success() {

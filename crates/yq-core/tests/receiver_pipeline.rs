@@ -554,6 +554,62 @@ async fn decoder_give_up_stops_the_pipeline_and_join_names_the_reason() {
 /// R35：接收端从 run_receiver 起就处于等待关键帧状态。起步的 P 帧既不解码
 /// 也不计数，快照的 awaiting_keyframe 为 true，直到第一条关键帧解码成功。
 #[tokio::test]
+async fn a_requested_key_is_acknowledged_as_a_pair_before_the_next_tick() {
+    // In the second case a newer break has already superseded the request
+    // this in-flight key could answer. Still release the sender's old gate.
+    for first_delta in [0, 6] {
+        check_recovery_ack(first_delta).await;
+    }
+}
+
+async fn check_recovery_ack(first_delta: u64) {
+    let (remote, session) = connected_pair().await;
+    let mut messages = remote.subscribe_control();
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig {
+            report_interval: Duration::from_secs(5),
+            ..ReceiverConfig::default()
+        },
+    )
+    .unwrap();
+    // Drain the immediate startup tick before inducing a broken reference.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !matches!(
+            messages.recv().await.unwrap(),
+            ControlMessage::StreamReport(_)
+        ) {}
+    })
+    .await
+    .unwrap();
+    send(&remote, first_delta, false).await;
+    assert_eq!(
+        first_keyframe_request(&mut messages, Duration::from_secs(1)).await,
+        first_delta.saturating_sub(1)
+    );
+    send(&remote, 1, true).await;
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let mut decoded = None;
+        loop {
+            match messages.recv().await.unwrap() {
+                ControlMessage::ReceiverReport(rr) => decoded = Some(rr.last_decoded_seq),
+                ControlMessage::StreamReport(sr) => {
+                    assert_eq!(decoded, Some(1));
+                    assert_eq!(sr.last_keyframe_seq, 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the raw frame gate is waiting for this ACK");
+    receiver.stop();
+}
+
+#[tokio::test]
 async fn starts_awaiting_a_keyframe() {
     let (remote, session) = connected_pair().await;
     // 广播只送达订阅之后发出的消息：先订阅再做任何事
@@ -1963,6 +2019,154 @@ async fn expected_codec_ignores_stale_high_seq_frames_on_live_codec_switch_reset
         [0, 1, 2, 3],
         "delayed stale Yuv444 seq=50 after H264 seq=0 must not break sync_state for H264 P-frames 1..=3"
     );
+}
+
+#[tokio::test]
+async fn discard_queued_video_stops_old_streams_and_preserves_a_fresh_seq_zero_idr() {
+    let (remote, session) = connected_pair().await;
+    let start = || {
+        run_receiver(
+            Arc::clone(&session),
+            decoder(),
+            FakePresenter::default(),
+            ReceiverConfig::default(),
+        )
+        .unwrap()
+    };
+    let old = start();
+    send(&remote, 0, true).await;
+    let bound = Duration::from_secs(3);
+    assert_eq!(wait_for_traces(&old, bound, vec![], &[0]).await, [0]);
+    old.stop();
+    old.join().await.unwrap();
+
+    // Only the headers have arrived. Draining must not wait for payloads,
+    // and both the ordinary frame and FEC stripe must return stream credit.
+    let mut frame = remote.open_raw_uni(StreamKind::Video as u8).await.unwrap();
+    frame
+        .write_all(&header(80, true, 8).encode())
+        .await
+        .unwrap();
+    let mut stripe = remote
+        .open_raw_uni(StreamKind::VideoShard as u8)
+        .await
+        .unwrap();
+    let plan = FramePlan::for_payload(2048, 8, 1).unwrap();
+    stripe
+        .write_all(&header(81, true, 2048).encode())
+        .await
+        .unwrap();
+    stripe
+        .write_all(&plan.header(0, 1, 2048).encode())
+        .await
+        .unwrap();
+    tokio::time::timeout(bound, async {
+        // The dispatcher can route headers in either order.
+        let mut total = 0;
+        while total < 2 {
+            total += session.discard_queued_video();
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(total, 2);
+        assert_eq!(session.discard_queued_video(), 0);
+        assert!(frame.stopped().await.unwrap().is_some());
+        assert!(stripe.stopped().await.unwrap().is_some());
+    })
+    .await
+    .expect("stale streams were not stopped");
+
+    let fresh = start();
+    send(&remote, 0, true).await;
+    assert_eq!(wait_for_traces(&fresh, bound, vec![], &[0]).await, [0]);
+    send(&remote, 1, false).await;
+    assert_eq!(wait_for_traces(&fresh, bound, vec![], &[1]).await, [1]);
+    fresh.stop();
+    fresh.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn discard_queued_video_rejects_late_plain_and_fec_headers_across_seq_zero() {
+    let (remote, session) = connected_pair().await;
+    let bound = Duration::from_secs(3);
+    // Both pairs were captured by the old sender. Their headers are still
+    // in flight when the controller drains its queues.
+    let stale = [
+        (header(164, false, 8), header(165, false, 2048)),
+        (header(166, true, 8), header(167, true, 2048)),
+    ];
+    let plan = FramePlan::for_payload(2048, 8, 1).unwrap();
+    assert_eq!(session.discard_queued_video(), 0);
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+
+    for (seq, (plain, fec)) in stale.into_iter().enumerate() {
+        // The first pair arrives before the new IDR, the next after that IDR
+        // is visible. STOP acknowledgments make the order deterministic.
+        let mut frame = remote.open_raw_uni(StreamKind::Video as u8).await.unwrap();
+        frame.write_all(&plain.encode()).await.unwrap();
+        let mut stripe = remote
+            .open_raw_uni(StreamKind::VideoShard as u8)
+            .await
+            .unwrap();
+        stripe.write_all(&fec.encode()).await.unwrap();
+        stripe
+            .write_all(&plan.header(0, 1, 2048).encode())
+            .await
+            .unwrap();
+        tokio::time::timeout(bound, async {
+            assert!(frame.stopped().await.unwrap().is_some());
+            assert!(stripe.stopped().await.unwrap().is_some());
+        })
+        .await
+        .expect("a retired stream held the new receiver open");
+
+        let seq = seq as u64;
+        send(&remote, seq, seq == 0).await;
+        assert_eq!(
+            wait_for_traces(&receiver, bound, vec![], &[seq]).await,
+            [seq]
+        );
+    }
+
+    let mut snapshots = receiver.snapshot.clone();
+    tokio::time::timeout(bound, async {
+        while snapshots.borrow_and_update().report.decoded < 2 {
+            snapshots.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let snap = snapshots.borrow().clone();
+    assert_eq!(snap.last_seq, 1, "{snap:?}");
+    assert_eq!(snap.report.last_decoded_seq, 1);
+    assert_eq!(snap.report.received, 2);
+    assert!(!snap.awaiting_keyframe);
+    receiver.stop();
+    receiver.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn discard_queued_video_skips_an_active_reader() {
+    let (remote, session) = connected_pair().await;
+    let mut reader = std::pin::pin!(session.next_frame_stream());
+    tokio::select! {
+        biased;
+        _ = &mut reader => panic!("no frames sent yet"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(session.discard_queued_video(), 0);
+    send(&remote, 42, true).await;
+    let frame = tokio::time::timeout(Duration::from_secs(3), reader)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.header.seq, 42);
 }
 
 #[tokio::test]

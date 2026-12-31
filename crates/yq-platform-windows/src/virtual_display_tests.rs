@@ -251,10 +251,14 @@ fn headless_fallback_session_guard_drop_and_crash_recovery_self_heal() {
     }));
 
     let crashed_record = DisplayRecoveryRecord {
+        version: 0,
+        session_output: None,
         vdd_mounted_by_session: true,
         backend: "MttVDD".to_owned(),
         displays: vec![SavedDisplayMode {
             device_name: r"\\.\DISPLAY1".to_owned(),
+            monitor_path: None,
+            orientation: None,
             width: 2560,
             height: 1440,
             bits_per_pel: 32,
@@ -269,7 +273,19 @@ fn headless_fallback_session_guard_drop_and_crash_recovery_self_heal() {
     write_display_recovery_file(dir.path(), &crashed_record).unwrap();
     assert!(rec_path.exists());
 
-    let (fake2, state2) = FakeVddBackend::headless(true, None);
+    // A missing physical screen is not recreated on paper.
+    let (missing, _) = FakeVddBackend::headless(true, None);
+    assert!(!recover_stale_display_with(dir.path(), || Box::new(
+        missing
+    )));
+    assert!(rec_path.exists());
+    let (fake2, state2) = FakeVddBackend::with_single_physical(true, None);
+    {
+        let mut st = state2.lock().unwrap();
+        st.outputs[0].width = 2560;
+        st.outputs[0].height = 1440;
+        st.outputs[0].refresh_hz = 144;
+    }
     assert!(recover_stale_display_with(dir.path(), || Box::new(fake2)));
     assert!(!rec_path.exists());
     let st2 = state2.lock().unwrap();
@@ -277,15 +293,15 @@ fn headless_fallback_session_guard_drop_and_crash_recovery_self_heal() {
     assert_eq!(st2.outputs.len(), 1);
     assert_eq!((st2.outputs[0].width, st2.outputs[0].height), (2560, 1440));
 
-    // Case 3: Corrupted `display_recovery.json` is cleaned up without panicking.
+    // Case 3: Corrupted `display_recovery.json` is retained and never applied.
     std::fs::write(&rec_path, b"{broken json").unwrap();
-    assert!(recover_stale_display_with(dir.path(), || {
+    assert!(!recover_stale_display_with(dir.path(), || {
         panic!("corrupted JSON must not invoke backend")
     }));
-    assert!(!rec_path.exists());
+    assert_eq!(std::fs::read(&rec_path).unwrap(), b"{broken json");
 }
 
-struct FailingRestoreBackend;
+struct FailingRestoreBackend(bool);
 
 impl VirtualDisplayBackend for FailingRestoreBackend {
     fn detect_driver(&self) -> VddDriverInfo {
@@ -319,6 +335,9 @@ impl VirtualDisplayBackend for FailingRestoreBackend {
         &mut self,
         _record: &DisplayRecoveryRecord,
     ) -> Result<(), PlatformError> {
+        if self.0 {
+            return Ok(()); // Driver claims success, but the display stays missing.
+        }
         Err(PlatformError::Other(
             "transient display restore error".into(),
         ))
@@ -326,14 +345,18 @@ impl VirtualDisplayBackend for FailingRestoreBackend {
 }
 
 #[test]
-fn stale_display_recovery_keeps_file_on_transient_err_and_deletes_on_ok_or_retry_cap() {
+fn stale_display_recovery_preserves_evidence_and_stops_at_the_retry_cap() {
     let dir = tempfile::tempdir().unwrap();
     let rec_path = display_recovery_path(dir.path());
     let record = DisplayRecoveryRecord {
+        version: 0,
+        session_output: None,
         vdd_mounted_by_session: true,
         backend: "MttVDD".to_owned(),
         displays: vec![SavedDisplayMode {
             device_name: r"\\.\DISPLAY1".to_owned(),
+            monitor_path: None,
+            orientation: None,
             width: 1920,
             height: 1080,
             bits_per_pel: 32,
@@ -349,7 +372,7 @@ fn stale_display_recovery_keeps_file_on_transient_err_and_deletes_on_ok_or_retry
 
     // 1. Transient failure retains display_recovery.json and bumps failed_attempts.
     assert!(!recover_stale_display_with(dir.path(), || {
-        Box::new(FailingRestoreBackend)
+        Box::new(FailingRestoreBackend(false))
     }));
     assert!(
         rec_path.exists(),
@@ -362,16 +385,21 @@ fn stale_display_recovery_keeps_file_on_transient_err_and_deletes_on_ok_or_retry
         1
     );
 
-    // 2. Subsequent Ok restores and deletes display_recovery.json.
-    let (fake_ok, _) = FakeVddBackend::headless(true, None);
+    assert!(!recover_stale_display_with(dir.path(), || Box::new(
+        FailingRestoreBackend(true)
+    )));
+    assert!(rec_path.exists());
+
+    // 2. Subsequent Ok with matching readback deletes display_recovery.json.
+    let (fake_ok, _) = FakeVddBackend::with_single_physical(true, None);
     assert!(recover_stale_display_with(dir.path(), || Box::new(fake_ok)));
     assert!(!rec_path.exists());
 
-    // 3. Repeated failures up to DISPLAY_RECOVERY_MAX_ATTEMPTS eventually retire the stale file.
+    // 3. Repeated failures pause automatic retries without erasing the file.
     write_display_recovery_file(dir.path(), &record).unwrap();
-    for attempt in 1..DISPLAY_RECOVERY_MAX_ATTEMPTS {
+    for attempt in 1..=DISPLAY_RECOVERY_MAX_ATTEMPTS {
         assert!(!recover_stale_display_with(dir.path(), || {
-            Box::new(FailingRestoreBackend)
+            Box::new(FailingRestoreBackend(false))
         }));
         assert!(rec_path.exists());
         assert_eq!(
@@ -381,11 +409,188 @@ fn stale_display_recovery_keeps_file_on_transient_err_and_deletes_on_ok_or_retry
             attempt
         );
     }
-    assert!(recover_stale_display_with(dir.path(), || {
-        Box::new(FailingRestoreBackend)
+    assert!(!recover_stale_display_with(dir.path(), || panic!(
+        "must stop retrying"
+    )));
+    assert!(rec_path.exists());
+    let (manual, _) = FakeVddBackend::with_single_physical(true, None);
+    assert!(!recover_display_with(dir.path(), Some(&record), || panic!(
+        "stale request"
+    )));
+    let expected = read_display_recovery_file(dir.path()).unwrap();
+    assert!(recover_display_with(dir.path(), Some(&expected), || {
+        Box::new(manual)
     }));
-    assert!(
-        !rec_path.exists(),
-        "must remove stale display_recovery.json once retry cap is exceeded"
+    assert!(!rec_path.exists());
+}
+
+fn fake_controller(dir: &Path) -> (VirtualDisplayController, Arc<Mutex<FakeVddState>>) {
+    let (backend, state) =
+        FakeVddBackend::with_single_physical(true, Some(display_recovery_path(dir)));
+    (
+        VirtualDisplayController::with_backend(dir.to_owned(), Box::new(backend), 0, (1920, 1080)),
+        state,
+    )
+}
+
+fn start_virtual(ctrl: &VirtualDisplayController) -> VirtualDisplayOutcome {
+    ctrl.apply_mode(
+        VirtualDisplayMode::ExtendSecond,
+        1600,
+        900,
+        60,
+        0,
+        (1920, 1080),
+    )
+}
+
+fn stop_virtual(ctrl: &VirtualDisplayController) -> VirtualDisplayOutcome {
+    ctrl.apply_mode(VirtualDisplayMode::Off, 1920, 1080, 60, 1, (1600, 900))
+}
+
+#[test]
+fn active_session_blocks_startup_restore_and_competing_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, _) = fake_controller(dir.path());
+    let (second, state) = fake_controller(dir.path());
+    assert!(start_virtual(&first).should_switch_capture);
+    let original = std::fs::read(display_recovery_path(dir.path())).unwrap();
+    assert!(!recover_stale_display_with(dir.path(), || panic!(
+        "live owner's backend opened"
+    )));
+    assert!(!start_virtual(&second).should_switch_capture);
+    assert!(state.lock().unwrap().ensure_calls.is_empty());
+    assert_eq!(
+        std::fs::read(display_recovery_path(dir.path())).unwrap(),
+        original
+    );
+    assert!(stop_virtual(&first).should_switch_capture);
+    assert!(start_virtual(&second).should_switch_capture);
+}
+
+#[test]
+fn activation_fails_closed_on_write_failure_or_unreadable_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctrl, state) = fake_controller(dir.path());
+    let path = display_recovery_path(dir.path());
+    let temp = dir
+        .path()
+        .join(format!("display_recovery.{}.tmp", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    assert!(!start_virtual(&ctrl).should_switch_capture);
+    assert!(!path.exists());
+    assert!(temp.is_dir());
+    for raw in [
+        r#"{bad"#,
+        r#"{"version":99,"vddMountedBySession":true,"backend":"MttVDD","displays":[]}"#,
+    ] {
+        std::fs::write(&path, raw).unwrap();
+        assert!(!recover_stale_display_with(dir.path(), || panic!(
+            "unexpected restore"
+        )));
+        assert!(!start_virtual(&ctrl).should_switch_capture);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+    assert!(state.lock().unwrap().ensure_calls.is_empty());
+}
+
+#[test]
+fn missing_monitor_or_local_takeover_keeps_the_last_virtual_output_until_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctrl, state) = fake_controller(dir.path());
+    assert!(start_virtual(&ctrl).should_switch_capture);
+    let path = display_recovery_path(dir.path());
+    let physical = state.lock().unwrap().outputs.remove(0);
+    let off = stop_virtual(&ctrl);
+    assert!(!off.should_switch_capture);
+    assert!(off.state.message.contains("尚未恢复"));
+    assert_eq!(off.state.mode, VirtualDisplayMode::ExtendSecond);
+    assert!(path.exists());
+    assert!(state.lock().unwrap().outputs[0].is_virtual);
+    {
+        let mut st = state.lock().unwrap();
+        st.outputs.insert(0, physical);
+        st.outputs[0].is_primary = false;
+        st.outputs[1].is_primary = true;
+    }
+    assert!(!stop_virtual(&ctrl).should_switch_capture);
+    assert!(path.exists());
+    {
+        let mut st = state.lock().unwrap();
+        st.outputs[0].is_primary = true;
+        st.outputs[1].is_primary = false;
+    }
+    assert!(stop_virtual(&ctrl).should_switch_capture);
+    assert!(!path.exists());
+}
+
+#[test]
+fn restore_neither_detaches_an_unrelated_output_nor_trusts_a_reused_display_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctrl, state) = fake_controller(dir.path());
+    assert!(start_virtual(&ctrl).should_switch_capture);
+    let owned = state.lock().unwrap().outputs[1].clone();
+    let mut other = owned.clone();
+    other.friendly_name = "Other vendor".into();
+    state.lock().unwrap().outputs[1] = other.clone();
+    assert!(!stop_virtual(&ctrl).should_switch_capture);
+    assert!(display_recovery_path(dir.path()).exists());
+    other.device_name = r"\\.\DISPLAY3".into();
+    other.display_id = 2;
+    {
+        let mut st = state.lock().unwrap();
+        st.outputs[1] = owned;
+        st.outputs.push(other.clone());
+    }
+    // An update must not silently retarget to whichever virtual screen
+    // happened to be enumerated first.
+    assert!(!start_virtual(&ctrl).should_switch_capture);
+    assert_eq!(state.lock().unwrap().ensure_calls.len(), 1);
+    assert!(stop_virtual(&ctrl).should_switch_capture);
+    let st = state.lock().unwrap();
+    assert_eq!(st.outputs.len(), 2);
+    assert_eq!(st.outputs[1], other);
+}
+
+#[test]
+fn a_preexisting_virtual_display_is_restored_not_detached() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctrl, state) = fake_controller(dir.path());
+    let mut existing = state.lock().unwrap().outputs[0].clone();
+    existing.device_name = r"\\.\DISPLAY2".into();
+    existing.friendly_name = "MttVDD Virtual Display".into();
+    existing.display_id = 1;
+    existing.is_primary = false;
+    existing.is_virtual = true;
+    existing.pos_x = -1920;
+    state.lock().unwrap().outputs.push(existing.clone());
+    assert!(start_virtual(&ctrl).should_switch_capture);
+    let record = read_display_recovery_file(dir.path()).unwrap();
+    assert!(!record.vdd_mounted_by_session);
+    assert_eq!(record.session_output.unwrap().pos_x, 1920);
+    assert!(stop_virtual(&ctrl).should_switch_capture);
+    assert_eq!(state.lock().unwrap().outputs[1], existing);
+}
+
+#[test]
+fn legacy_recovery_never_infers_ownership_from_an_extra_virtual_display() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = display_recovery_path(dir.path());
+    // Old files have neither a schema version, device path nor attempt count.
+    std::fs::write(
+        &path,
+        r#"{"vddMountedBySession":true,"backend":"MttVDD","displays":[]}"#,
+    )
+    .unwrap();
+    let (mut fake, state) = FakeVddBackend::headless(true, None);
+    fake.ensure_virtual_output(1920, 1080, 60, None).unwrap();
+    assert!(!recover_stale_display_with(dir.path(), || Box::new(fake)));
+    assert_eq!(state.lock().unwrap().outputs.len(), 1);
+    assert!(path.exists());
+    assert_eq!(
+        read_display_recovery_file(dir.path())
+            .unwrap()
+            .failed_attempts,
+        1
     );
 }

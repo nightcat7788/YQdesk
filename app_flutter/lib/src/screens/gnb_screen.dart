@@ -29,6 +29,9 @@ class GnbScreen extends StatefulWidget {
 
 class _GnbScreenState extends State<GnbScreen> {
   final _search = TextEditingController();
+  DeviceDirectory? _directory;
+  late List<GnbNode> _nodes;
+  late int _directCount;
 
   @override
   void dispose() {
@@ -64,10 +67,23 @@ class _GnbScreenState extends State<GnbScreen> {
   Widget build(BuildContext context) {
     final state = widget.bridge.state;
     final g = state.gnb;
-    final directory = DeviceDirectory(state);
-    final nodes = directory.overlay.nodes;
-    final visible = nodes.where((n) => n.matches(_search.text)).toList();
-    final count = nodes.where((n) => n.direct).length;
+    // Keep a single sorted snapshot through search edits. Any new native
+    // state invalidates the bindings, including route and identity conflicts.
+    final previous = _directory;
+    final DeviceDirectory directory;
+    if (previous == null || !identical(previous.state, state)) {
+      directory = _directory = DeviceDirectory(state);
+      _nodes = directory.overlay.nodes;
+      _directCount = _nodes.where((n) => n.direct).length;
+    } else {
+      directory = previous;
+    }
+    final nodes = _nodes;
+    final query = _search.text.trim();
+    final visible = query.isEmpty
+        ? nodes
+        : nodes.where((n) => n.matches(query)).toList(growable: false);
+    final count = _directCount;
     final p = YqTheme.paletteOf(context);
     final compact =
         MediaQuery.sizeOf(context).width < YqTheme.desktopBreakpoint;
@@ -224,7 +240,7 @@ class _Overview extends StatelessWidget {
       if (count > 0) {
         return ('已打通 $count 个内网节点', '优先局域网直连，无法直连时尝试 GNB 跨网。连接后会显示实际线路。');
       }
-      return ('内网运行中', '等待对端打通。只有地址的节点暂时无法从这里连接。');
+      return ('内网运行中', '等待对端打通。请确认对方已开启 GNB。同一局域网可直接连接。');
     }
     if (!g.supported) return ('此平台暂不支持 GNB 组网', '可以连接同一局域网内的设备。');
     if (!g.binaryFound || !g.wintunFound) {
@@ -233,6 +249,11 @@ class _Overview extends StatelessWidget {
         if (!g.wintunFound) 'wintun.dll',
       ].join(' 和 ');
       return ('组网组件不完整', '未检测到 $missing。请使用包含 OpenGNB 组件的受信任安装包。');
+    }
+    if (g.enabled &&
+        g.statusKind == 'error' &&
+        g.statusMessage.trim().isNotEmpty) {
+      return ('内网尚未就绪', g.statusMessage.trim());
     }
     if (g.enabled) return ('内网尚未就绪', '请检查组网配置和运行状态，确认两端使用同一网络。');
     return ('将异地设备接入同一内网', '用同一账号组网，或与伙伴加入同一房间。也可以导入已有的 OpenGNB 配置。');
@@ -392,7 +413,7 @@ class _NodeCard extends StatelessWidget {
         ? '请核对设备身份'
         : node.direct
         ? '已打通'
-        : '已分配地址';
+        : '地址已分配，待验证';
     final meta = [
       status,
       if (node.direct && latency > 0) '$latency ms',

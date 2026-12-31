@@ -1,24 +1,44 @@
-name: release
+name: Test release packages
 
+# A tag must not publish a build or trigger a second, untested rebuild.
+# Signed Windows releases have a separate manual gate in tools/test-windows-release.ps1.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag (e.g. v0.3.0)"
+      target:
+        description: "Build one test package (no public release)"
         required: true
-        default: "v0.3.0"
+        type: choice
+        default: windows-x64
+        options:
+          - windows-x64
+          - linux-x64
+          - android-arm64
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  release-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check source isolation and release channel
+        run: |
+          python3 -B tools/check_gnb_source.py --tracked
+          python3 -B -m unittest discover -s tools/tests -p test_release_channel.py
+      - name: Require recorded GNB distribution rights for Windows
+        if: inputs.target == 'windows-x64'
+        env:
+          YQDESK_GNB_REDISTRIBUTION_SHA256: ${{ vars.YQDESK_GNB_REDISTRIBUTION_SHA256 }}
+        run: python3 -B tools/check_gnb_source.py --distribution
+
   build-linux-server:
+    if: inputs.target == 'linux-x64'
+    needs: release-checks
     name: Build Linux Server & CLI (x86_64)
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -29,18 +49,24 @@ jobs:
       - name: Build yq-server & yq-cli
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: cargo build --release -p yq-server -p yq-cli
+        run: cargo build --locked --release -p yq-server -p yq-cli
       - name: Package tarball
         run: |
           mkdir -p dist/linux
           cp target/release/yq-server target/release/yq-cli dist/linux/
-          tar -C dist/linux -czf dist/yq-server-linux-x86_64.tar.gz yq-server yq-cli
+          cp LICENSE dist/linux/
+          tar -C dist/linux -czf dist/yq-server-linux-x86_64.tar.gz yq-server yq-cli LICENSE
+          python3 -B tools/check_gnb_source.py --archive dist/yq-server-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@v4
+        if: github.event.repository.private
         with:
-          name: linux-server
+          name: test-linux-server-${{ github.sha }}
+          if-no-files-found: error
           path: dist/yq-server-linux-x86_64.tar.gz
 
   build-windows-desktop:
+    if: inputs.target == 'windows-x64'
+    needs: release-checks
     name: Build Windows Flutter Client + Installer (x64)
     runs-on: windows-latest
     timeout-minutes: 60
@@ -52,6 +78,9 @@ jobs:
         with:
           channel: stable
           cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Build Rust FFI, Service, and CLI
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
@@ -62,6 +91,9 @@ jobs:
         working-directory: app_flutter
         run: |
           flutter pub get
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter test --no-pub test/product_setup_test.dart --plain-name "build label stays aligned with the package manifest"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           flutter build windows --release
       - name: Check first launch against the built Rust library
         working-directory: app_flutter
@@ -72,9 +104,9 @@ jobs:
       - name: Restore pinned OpenGNB and Wintun components
         shell: pwsh
         env:
-          GNB_BUNDLE_URL: ${{ secrets.YQDESK_GNB_BUNDLE_URL }}
+          GNB_BUNDLE_URL: ${{ secrets.YQDESK_GNB_RUNTIME_URL }}
         run: |
-          if (!$env:GNB_BUNDLE_URL) { throw 'YQDESK_GNB_BUNDLE_URL must point to a filtered Windows component bundle' }
+          if (!$env:GNB_BUNDLE_URL) { throw 'YQDESK_GNB_RUNTIME_URL must point to an eight-file runtime-only component bundle' }
           ./packaging/windows/prepare-gnb.ps1 -BundleUrl $env:GNB_BUNDLE_URL
           ./packaging/windows/prepare-gnb.ps1 -VerifyOnly
       - name: Exercise installer service transitions with an isolated Inno Setup fixture
@@ -83,19 +115,25 @@ jobs:
       - name: Build and check portable and installer packages
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          YQDESK_GNB_REDISTRIBUTION_SHA256: ${{ vars.YQDESK_GNB_REDISTRIBUTION_SHA256 }}
         run: |
-          ./packaging/windows/package.ps1 -OutputDir dist/windows -Version $env:RELEASE_TAG -IncludeGnb
+          $version = @{}
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version.Version = $env:GITHUB_REF_NAME }
+          ./packaging/windows/package.ps1 -OutputDir dist/windows @version -IncludeGnb -ForDistribution
           ./packaging/windows/test-package.ps1 -OutputDir dist/windows -IncludeGnb
       - uses: actions/upload-artifact@v4
+        if: github.event.repository.private
         with:
-          name: windows-desktop
+          name: test-windows-desktop-${{ github.sha }}
           if-no-files-found: error
           path: |
             dist/windows/YQdesk-windows-x64.zip
             dist/windows/YQdesk-Setup-*-x64.exe
+            dist/windows/SHA256SUMS.txt
 
   build-android-apk:
+    if: inputs.target == 'android-arm64'
+    needs: release-checks
     name: Build Android Controller APK (arm64-v8a)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -127,32 +165,15 @@ jobs:
         working-directory: app_flutter
         run: |
           flutter pub get
+          mkdir -p android/app/src/main/assets
+          cp ../LICENSE android/app/src/main/assets/YQdesk-LICENSE.txt
           flutter build apk --release --target-platform android-arm64
           mkdir -p ../dist
           cp build/app/outputs/flutter-apk/app-release.apk ../dist/YQdesk-android-arm64.apk
+          python3 -B ../tools/check_gnb_source.py --archive ../dist/YQdesk-android-arm64.apk
       - uses: actions/upload-artifact@v4
+        if: github.event.repository.private
         with:
-          name: android-apk
+          name: test-android-apk-${{ github.sha }}
+          if-no-files-found: error
           path: dist/YQdesk-android-arm64.apk
-
-  publish-release:
-    name: Publish GitHub Release
-    needs: [build-linux-server, build-windows-desktop, build-android-apk]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Flatten artifacts & generate SHA256SUMS
-        working-directory: artifacts
-        run: |
-          find . -mindepth 2 -type f -exec mv -t . {} +
-          find . -mindepth 1 -type d -empty -delete
-          sha256sum * > SHA256SUMS.txt
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
-          generate_release_notes: true
-          files: artifacts/*

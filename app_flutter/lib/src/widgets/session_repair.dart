@@ -70,8 +70,12 @@ _Fix _fixFor(String? reason, YqState state) {
       nearby,
       '请检查目录服务和网络登录页。仍可选择已发现的局域网设备。',
     ),
-    'no_lan_address' ||
-    'lan_failed' => ('查找附近设备', nearby, '确认双方使用同一物理网络，检查局域网发现和防火墙设置。'),
+    'no_lan_address' => ('查找附近设备', nearby, '确认双方使用同一物理网络，检查局域网发现和防火墙设置。'),
+    'lan_failed' => (
+      '返回设备列表',
+      devices,
+      '局域网直连无需 GNB。请确认对方已开启远程协助，并检查两端防火墙是否允许 YQdesk 在当前网络通信。',
+    ),
     'peer_offline' || 'busy' => ('查看设备状态', devices, '等对方在线且空闲后，再从设备列表发起连接。'),
     'decode_failed' => ('返回设备列表', devices, '请检查主控端的显卡驱动和解码支持。线路可用时，画面仍可能无法显示。'),
     'input_failed' => ('返回设备列表', devices, '请检查被控端输入权限与会话授权。'),
@@ -202,19 +206,25 @@ class _SessionRepairState extends State<SessionRepair> {
         ? last?.reason
         : null;
     final auth = _requestCode(s);
-    final (action, destination, advice) = _fixFor(reason, s);
+    final lanFailure = trace?.lanDialFailureLabel;
+    final (action, destination, advice) = _fixFor(
+      lanFailure == null ? reason : 'lan_failed',
+      s,
+    );
     final lan = trace?.failureOn(YqSessionRoute.lan);
     final gnb = trace?.failureOn(YqSessionRoute.gnb);
-    final title = switch (reason) {
-      'cancelled' => '连接已取消',
-      'gnb_disabled' when lan != null => '局域网暂不可用',
-      'gnb_not_running' ||
-      'gnb_not_ready' ||
-      'gnb_lease_invalid' ||
-      'gnb_failed' when lan != null && gnb != null => '两条线路均不可用',
-      null => '远程连接已中断',
-      _ => last?.reasonLabel ?? '连接失败',
-    };
+    final title =
+        lanFailure ??
+        switch (reason) {
+          'cancelled' => '连接已取消',
+          'gnb_disabled' when lan != null => '局域网暂不可用',
+          'gnb_not_running' ||
+          'gnb_not_ready' ||
+          'gnb_lease_invalid' ||
+          'gnb_failed' when lan != null && gnb != null => '两条线路均不可用',
+          null => '远程连接已中断',
+          _ => last?.reasonLabel ?? '连接失败',
+        };
     final doctor = s.doctor;
     final compact = MediaQuery.sizeOf(context).width < 480;
     return Scaffold(
@@ -282,7 +292,13 @@ class _SessionRepairState extends State<SessionRepair> {
                         child: Column(
                           children: [
                             if (lan != null)
-                              _line('局域网直连', lan.reasonLabel ?? '线路不可用', p),
+                              _line(
+                                '局域网直连',
+                                lan.reason == 'lan_failed'
+                                    ? '已找到地址，未建立连接'
+                                    : lan.reasonLabel ?? '线路不可用',
+                                p,
+                              ),
                             if (gnb != null)
                               _line('GNB 跨网', gnb.reasonLabel ?? '线路不可用', p),
                           ],

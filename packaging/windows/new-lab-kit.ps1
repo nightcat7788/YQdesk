@@ -33,7 +33,7 @@ function Add-LabInput([string]$Entry, [string]$Source) {
 }
 
 function Add-LabBuild([string]$Folder, [string]$Directory) {
-    $package = Read-LocalPackage $Directory
+    $package = Read-LabPackage $Directory -Previous:($Folder -ceq 'previous')
     $installer = [IO.Path]::GetFileName($package.Installer)
     foreach ($name in $package.Files.Keys) {
         if ($name -match '\.(key|pem|pfx|p12|private|env|db|sqlite|bak|log|map)$' -or
@@ -44,6 +44,12 @@ function Add-LabBuild([string]$Folder, [string]$Directory) {
     }
 
     $portable = 'YQdesk-windows-x64.zip'
+    # Only the package object belongs on this function's success stream.
+    $verify = @('--windows', (Join-Path $Directory $portable), '--setup', $package.Installer)
+    $baseline = Get-LabGnbBaseline $package.Build -Previous:($Folder -ceq 'previous')
+    if ($baseline) { $verify += "--upgrade-from-$baseline" }
+    & python -B (Join-Path $repository 'tools/check_gnb_source.py') @verify | Out-Host
+    if ($LASTEXITCODE) { throw "Source isolation check failed for the $Folder lab build" }
     $sums = Join-Path $Directory 'SHA256SUMS.txt'
     Add-LabInput "$Folder/$installer" $package.Installer
     Add-LabInput "$Folder/$portable" (Join-Path $Directory $portable)
@@ -69,10 +75,13 @@ foreach ($name in @(
     'tools/test-gnb-pair-macos.py',
     'tools/compare-gnb-pair.ps1',
     'packaging/windows/gnb-win64.json',
+    'packaging/windows/gnb-win64-0.5.0-17.json',
+    'packaging/windows/gnb-win64-0.5.0-18-23.json',
     'packaging/windows/test-package-common.ps1',
     'packaging/windows/test-lifecycle.ps1',
     'packaging/windows/test-admin-lifecycle.ps1',
     'packaging/windows/test-wintun.ps1',
+    'packaging/windows/test-upgrade-evidence.ps1',
     'docs/review-0.5/gnb-pair.zh-CN.md'
 )) {
     Add-LabInput $name (Join-Path $repository $name)

@@ -4,6 +4,11 @@ import 'gnb_network.dart';
 import 'yq_state.dart';
 
 extension DeviceName on YqDeviceItem {
+  String cardName({required bool isSelf}) {
+    final label = isSelf ? name : connectionName;
+    return label.isEmpty ? id : label;
+  }
+
   String get connectionName =>
       alias.trim().isNotEmpty ? alias.trim() : remoteDisplayName.trim();
 }
@@ -155,6 +160,91 @@ class DeviceDirectory {
   }
 }
 
+/// One screen owns one immutable directory snapshot. Keep only the sorted
+/// rows and optional search text, never a list for every previous query.
+class DeviceListIndex {
+  DeviceListIndex(YqState state) : directory = DeviceDirectory(state) {
+    final tags = <String>{};
+    final names = Map<YqDeviceItem, String>.identity();
+    for (final d in state.devices) {
+      if (d.id.replaceAll(_spaces, '') == 'local') continue;
+      final access = directory.access(d);
+      if (!state.account.loggedIn && access.isSelf) continue;
+      rows.add(d);
+      if (d.online) online++;
+      if (d.mac.isNotEmpty) wol++;
+      if (access.lan) lan++;
+      if (access.canConnect && access.gnbReady) gnb++;
+      names[d] = access.displayName.toLowerCase();
+      for (final tag in d.tags) {
+        if (tag.trim().isNotEmpty) tags.add(tag.trim());
+      }
+    }
+    availableTags = tags.toList()..sort();
+    rows.sort((a, b) {
+      if (a.online != b.online) return a.online ? -1 : 1;
+      final left = directory.access(a);
+      final right = directory.access(b);
+      if (left.isSelf != right.isSelf) return left.isSelf ? -1 : 1;
+      if (a.controlled != b.controlled) return a.controlled ? -1 : 1;
+      if (a.online && left.lan != right.lan) return left.lan ? -1 : 1;
+      final ga = left.canConnect && left.gnbReady;
+      final gb = right.canConnect && right.gnbReady;
+      if (a.online && ga != gb) return ga ? -1 : 1;
+      final byName = names[a]!.compareTo(names[b]!);
+      return byName != 0 ? byName : a.id.compareTo(b.id);
+    });
+  }
+
+  static final _spaces = RegExp(r'[\s\u2009\u00A0]+');
+  final DeviceDirectory directory;
+  final rows = <YqDeviceItem>[];
+  // Keep the complete inventory for search, wake and management. Shortcuts
+  // follow the same eligibility and ordering as the desktop action.
+  late final desktopRows = rows
+      .where((d) => directory.access(d).canDesktop)
+      .toList(growable: false);
+  late final List<String> availableTags;
+  int online = 0, wol = 0, lan = 0, gnb = 0;
+  final _search = Map<YqDeviceItem, String>.identity();
+
+  String searchText(YqDeviceItem d) => _search.putIfAbsent(d, () {
+    final a = directory.access(d);
+    return [
+      d.id.replaceAll(_spaces, ''),
+      a.displayName,
+      d.alias,
+      d.hostname,
+      DeviceAccess.platformLabel(d.platform),
+      a.isSelf ? directory.state.localLanIp : d.lanAddr,
+      a.gnbIp,
+      ...d.tags,
+    ].join(' ').toLowerCase();
+  });
+
+  // Native HUD-only updates reuse the immutable identity and address objects.
+  // Rebuild on any full snapshot, permission change or network transition.
+  bool matches(YqState current) {
+    final old = directory.state;
+    return identical(current, old) ||
+        (identical(current.devices, old.devices) &&
+            identical(current.lanDevices, old.lanDevices) &&
+            identical(current.gnb, old.gnb) &&
+            identical(current.account, old.account) &&
+            current.requiresAccountPassword == old.requiresAccountPassword &&
+            current.deviceId == old.deviceId &&
+            current.localLanIp == old.localLanIp &&
+            current.serverUrl == old.serverUrl &&
+            current.networkRouteMode == old.networkRouteMode);
+  }
+}
+
+/// A file or terminal session can have a wider grant than the local
+/// desktop player. Only the desktop controls inherit its rollout limit.
+extension DesktopAccess on YqSessionState {
+  bool get desktopReadOnly => readOnly || DeviceAccess.macViewOnly;
+}
+
 /// UI capability, not a prediction of the authenticated session route.
 class DeviceAccess {
   const DeviceAccess._(
@@ -179,11 +269,20 @@ class DeviceAccess {
   final bool gnbReady;
   final String? unavailable;
 
+  String get displayName => device.cardName(isSelf: isSelf);
+
   String get target => connectionTargetKey(device.effectiveTarget);
   int get latencyMs => gnbReady ? node?.peer?.latencyMs ?? 0 : 0;
 
   /// A GNB address can outlive its route policy or its verified assignment.
   /// Never label an available candidate as the selected session path.
+  bool get awaitingGnbVerification =>
+      !isSelf &&
+      !gnbConflict &&
+      !gnbReady &&
+      gnbIp.isNotEmpty &&
+      _directory.state.networkRouteMode != 'standard';
+
   String get gnbLabel {
     if (isSelf) return gnbReady ? 'GNB' : 'GNB 未就绪';
     if (_directory.state.networkRouteMode == 'standard') return 'GNB 未选用';
@@ -196,12 +295,21 @@ class DeviceAccess {
   bool get needsPassword =>
       _directory.state.requiresAccountPassword ||
       (device.isLan && !device.accountBound);
+  // Permission to try the authenticated handshake, not a grant of screen access.
   bool get canDesktop => desktopUnavailable == null;
+  bool get needsMacHandshake =>
+      canDesktop && device.platform.trim().toLowerCase() == 'macos';
   String? get desktopUnavailable =>
       unavailable ?? desktopRestriction(device.platform);
 
+  // Keep the first Mac controller rollout view-only until hardware sign-off.
+  static bool get macViewOnly =>
+      defaultTargetPlatform == TargetPlatform.macOS &&
+      !const bool.fromEnvironment('YQ_MAC_CONTROL');
+
   static String? get localDesktopRestriction {
     if (defaultTargetPlatform != TargetPlatform.windows &&
+        defaultTargetPlatform != TargetPlatform.macOS &&
         defaultTargetPlatform != TargetPlatform.android) {
       return '本机暂不支持远程桌面';
     }
@@ -212,12 +320,13 @@ class DeviceAccess {
       isMacPlatform(platform) ? 'macOS' : platform;
 
   static String? desktopRestriction(String platform) {
-    // Older peers can omit their platform, in which case the native handshake
-    // remains authoritative. Legacy Macs only serve files and PTY.
+    // Old directories keep the first 'macos' label even after a host upgrade.
+    // The native controller requires FEATURE_MAC_HOST and FEATURE_MAC_SCREEN
+    // from the authenticated peer, including for view-only connections.
     return localDesktopRestriction ??
         switch (platform.trim().toLowerCase()) {
-          'macos-desktop' => null,
-          'macos' || 'linux' || 'ios' || 'android' => '对方暂不支持桌面',
+          'macos' || 'macos-desktop' => null,
+          'linux' || 'ios' || 'android' => '对方暂不支持桌面',
           _ => null,
         };
   }

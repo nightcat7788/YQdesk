@@ -34,13 +34,31 @@ class _AssistScreenState extends State<AssistScreen> {
   bool _showAllRecent = false;
   bool _showLocalCode = false;
   bool _showPartnerCode = false;
-  String _permission = 'control';
+  String _permission = DeviceAccess.macViewOnly ? 'view' : 'control';
   String _parseBanner = '';
   String _activeCopiedSlot = '';
   Timer? _copiedResetTimer;
   final _targetFocus = FocusNode();
   final _codeFocus = FocusNode();
-  final _localAnchor = GlobalKey();
+  final _localFocus = FocusNode(
+    debugLabel: 'assist_local',
+    skipTraversal: true,
+  );
+  final _jumpFocus = FocusNode(debugLabel: 'assist_jump');
+
+  void _focusSection(FocusNode node) {
+    final anchor = node.context;
+    if (anchor == null) return;
+    node.requestFocus();
+    Scrollable.ensureVisible(
+      anchor,
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 250),
+      curve: Curves.easeOut,
+    );
+  }
+
   String _lastTarget = '';
   int _inputRevision = 0;
   String? _inputError;
@@ -51,6 +69,8 @@ class _AssistScreenState extends State<AssistScreen> {
     _copiedResetTimer?.cancel();
     _targetFocus.dispose();
     _codeFocus.dispose();
+    _jumpFocus.dispose();
+    _localFocus.dispose();
     _partnerIdController.dispose();
     _partnerCodeController.dispose();
     super.dispose();
@@ -178,7 +198,11 @@ class _AssistScreenState extends State<AssistScreen> {
         state.session.pinAlert != null) {
       return;
     }
-    if ((files || terminal) && _permission != 'control') return;
+    if ((files || terminal) &&
+        !DeviceAccess.macViewOnly &&
+        _permission != 'control') {
+      return;
+    }
     final known = DeviceDirectory(state).lookup(target);
     final error = target.isEmpty
         ? '请输入对方的设备 ID 或粘贴直连票据'
@@ -252,9 +276,45 @@ class _AssistScreenState extends State<AssistScreen> {
     final wide =
         width >= 940 && MediaQuery.textScalerOf(context).scale(14) <= 18;
     final local = YqWaterfallItem(
-      key: _localAnchor,
       index: 2,
-      child: _buildLocalDeviceCard(context, state, expandCard: wide),
+      child: wide
+          ? _buildLocalDeviceCard(context, state, expandCard: true)
+          : Focus(
+              focusNode: _localFocus,
+              skipTraversal: true,
+              onKeyEvent: (_, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.escape &&
+                    _localFocus.hasPrimaryFocus) {
+                  _focusSection(_jumpFocus);
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+              child: Builder(
+                builder: (context) {
+                  final focused = Focus.of(context).hasPrimaryFocus;
+                  return Semantics(
+                    label: '本机信息',
+                    hint: focused ? '按 Esc 返回查看本机信息按钮' : null,
+                    child: DecoratedBox(
+                      position: DecorationPosition.foreground,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(16),
+                        border: focused
+                            ? Border.all(color: p.navActiveFg, width: 2)
+                            : null,
+                      ),
+                      child: _buildLocalDeviceCard(
+                        context,
+                        state,
+                        expandCard: false,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
     );
     final partner = YqWaterfallItem(
       index: wide ? 1 : 0,
@@ -306,21 +366,10 @@ class _AssistScreenState extends State<AssistScreen> {
                     ),
                     TextButton.icon(
                       key: const Key('jump_to_local'),
-                      onPressed: () {
-                        FocusScope.of(context).unfocus();
-                        final anchor = _localAnchor.currentContext;
-                        if (anchor != null) {
-                          Scrollable.ensureVisible(
-                            anchor,
-                            duration: MediaQuery.disableAnimationsOf(context)
-                                ? Duration.zero
-                                : const Duration(milliseconds: 250),
-                            curve: Curves.easeOut,
-                          );
-                        }
-                      },
-                      icon: const Icon(Icons.ios_share_rounded, size: 17),
-                      label: const Text('分享本机'),
+                      focusNode: _jumpFocus,
+                      onPressed: () => _focusSection(_localFocus),
+                      icon: const Icon(Icons.info_outline_rounded, size: 17),
+                      label: const Text('查看本机信息'),
                     ),
                   ],
                 ),
@@ -541,7 +590,7 @@ class _AssistScreenState extends State<AssistScreen> {
                 const SizedBox(height: 10),
                 const YqStatusBanner(
                   kind: YqNetworkStatusKind.info,
-                  message: '已暂停接收远程连接。你仍可以连接其他设备。',
+                  message: '本机未开启被控。你仍可以连接其他设备。',
                 ),
               ],
             ],
@@ -750,6 +799,8 @@ class _AssistScreenState extends State<AssistScreen> {
     final allow = state.allowRemote;
     final canUseTicket = allow && !state.service.running;
     final share = state.share;
+    final previewOnly = RegExp(r'^http://127\.0\.0\.1(?::[0-9]{1,5})?/?$')
+        .hasMatch(state.serverUrl.trim());
     final isShareActive = share.active && share.shareUrl.isNotEmpty;
 
     final ticketRow = Wrap(
@@ -838,6 +889,14 @@ class _AssistScreenState extends State<AssistScreen> {
     );
 
     if (isShareActive) {
+      final link = Uri.tryParse(share.shareUrl);
+      final canCopyPreview =
+          previewOnly &&
+          link != null &&
+          link.scheme == 'http' &&
+          link.host == '127.0.0.1' &&
+          link.userInfo.isEmpty &&
+          link.origin == Uri.parse(state.serverUrl.trim()).origin;
       final remainingMins = share.remainingMinutes();
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -930,12 +989,14 @@ class _AssistScreenState extends State<AssistScreen> {
                               fontWeight: FontWeight.w700,
                             ),
                           ),
-                          onPressed: () => _copyText(
-                            share.shareUrl,
-                            '网页分享链接',
-                            slot: 'share_url',
-                            showSnackBar: false,
-                          ),
+                          onPressed: !canCopyPreview
+                              ? null
+                              : () => _copyText(
+                                  share.shareUrl,
+                                  '网页分享链接',
+                                  slot: 'share_url',
+                                  showSnackBar: false,
+                                ),
                           child: YqInlineCopiedLabel(
                             copied: _activeCopiedSlot == 'share_url',
                             idleIcon: Icons.copy_rounded,
@@ -1016,7 +1077,9 @@ class _AssistScreenState extends State<AssistScreen> {
       );
     }
 
-    const shareHint = '生成 15 分钟只读网页观看链接，对方用浏览器打开即看';
+    final shareHint = previewOnly
+        ? '只读预览仅限本机浏览器，15 分钟后失效。'
+        : '对方扫码获取设备号后，请在 YQdesk 中连接。验证码需单独提供。';
     final shareStyle = OutlinedButton.styleFrom(
       minimumSize: const Size(0, 36),
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
@@ -1043,7 +1106,7 @@ class _AssistScreenState extends State<AssistScreen> {
               ),
             ),
       icon: const Icon(Icons.qr_code_2_rounded, size: 14),
-      label: const Text('扫码快连'),
+      label: const Text('设备号二维码'),
     );
 
     final createBtn = OutlinedButton.icon(
@@ -1056,7 +1119,7 @@ class _AssistScreenState extends State<AssistScreen> {
         share.busy ? Icons.hourglass_top_rounded : Icons.ios_share_rounded,
         size: 14,
       ),
-      label: const Text('分享观看链接'),
+      label: const Text('本机只读预览'),
     );
 
     return Column(
@@ -1071,14 +1134,18 @@ class _AssistScreenState extends State<AssistScreen> {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             Text(
-              '分享本机屏幕',
+              '分享设备号',
               style: TextStyle(
                 color: p.textPrimary,
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
               ),
             ),
-            Wrap(spacing: 8, runSpacing: 4, children: [qrBtn, createBtn]),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [qrBtn, if (previewOnly) createBtn],
+            ),
           ],
         ),
         Text(
@@ -1334,7 +1401,9 @@ class _AssistScreenState extends State<AssistScreen> {
                 ),
               ],
               const SizedBox(height: 18),
-              if (desktopRestriction == null) ...[
+              if (DeviceAccess.macViewOnly)
+                const Text('Mac 主控当前仅支持观看。')
+              else if (desktopRestriction == null) ...[
                 YqSegmentedPills<String>(
                   expand: true,
                   value: _permission,
@@ -1388,7 +1457,7 @@ class _AssistScreenState extends State<AssistScreen> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                if (control)
+                if (control || DeviceAccess.macViewOnly)
                   Row(
                     children: [
                       Expanded(
@@ -1905,7 +1974,7 @@ class _AssistScreenState extends State<AssistScreen> {
   String _connectionStatus(DeviceAccess access) {
     final blocked = access.desktopUnavailable;
     if (blocked != null) return blocked;
-    if (access.lan) return '局域网可用';
+    if (access.lan) return '局域网已发现';
     if (access.gnbReady) return access.gnbLabel;
     return '在线';
   }

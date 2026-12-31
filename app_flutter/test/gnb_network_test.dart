@@ -367,6 +367,18 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('内网尚未就绪'), findsOneWidget);
+      const hint = '请用同一安装包升级系统服务，仍可使用局域网直连';
+      bridge.setMockState(
+        _state.copyWith(
+          gnb: _state.gnb.copyWith(
+            running: false,
+            statusKind: 'error',
+            statusMessage: hint,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(hint), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }

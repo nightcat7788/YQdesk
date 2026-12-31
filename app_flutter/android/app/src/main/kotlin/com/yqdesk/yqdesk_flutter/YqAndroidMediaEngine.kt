@@ -4,14 +4,19 @@ import android.app.Activity
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
-import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
 import android.view.Surface
 import android.view.View
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.view.TextureRegistry
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android hardware video decoder (MediaCodec -> SurfaceTexture -> Flutter Texture)
@@ -21,15 +26,16 @@ import io.flutter.view.TextureRegistry
 class YqAndroidMediaEngine(
     private val activity: Activity,
     private val textureRegistry: TextureRegistry,
+    private val channel: MethodChannel,
 ) : MethodChannel.MethodCallHandler {
 
     private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
     private var outputSurface: Surface? = null
-    private var decoder: MediaCodec? = null
-    private var configuredMime: String? = null
-    private var configuredWidth: Int = 0
-    private var configuredHeight: Int = 0
-    private val bufferInfo = MediaCodec.BufferInfo()
+    private val main = Handler(Looper.getMainLooper())
+    private val videoThread = HandlerThread("YQdesk-video").apply { start() }
+    private val worker = Handler(videoThread.looper)
+    private var decoder: YqVideoDecoder? = null
+    private var generation = 0L
 
     private var audioTrack: AudioTrack? = null
     private var audioSampleRate: Int = 0
@@ -40,6 +46,15 @@ class YqAndroidMediaEngine(
             "ensureTexture" -> result.success(ensureTexture())
             "disposeTexture" -> {
                 disposeMedia()
+                result.success(null)
+            }
+            "resetAndroidVideo" -> {
+                val args = call.arguments as? Map<*, *>
+                val next = (args?.get("generation") as? Number ?: call.arguments as? Number)?.toLong()
+                if (next == null || next >= generation) {
+                    generation = next ?: generation + 1
+                    releaseDecoder()
+                }
                 result.success(null)
             }
             "pushVideoFrame" -> {
@@ -54,11 +69,24 @@ class YqAndroidMediaEngine(
                 val height = (args["height"] as? Number)?.toInt() ?: 720
                 val ptsUs = (args["ptsUs"] as? Number)?.toLong() ?: 0L
                 val data = args["data"] as? ByteArray
-                if (data == null || data.isEmpty()) {
+                val epoch = (args["generation"] as? Number)?.toLong()
+                if (data == null || data.isEmpty() || width <= 0 || height <= 0 ||
+                    (epoch != null && epoch < generation)
+                ) {
                     result.success(false)
                     return
                 }
-                result.success(decodeVideoFrame(codecId, keyframe, width, height, ptsUs, data))
+                if (epoch != null) generation = epoch
+                val mime = when (codecId) {
+                    1 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+                    2 -> "video/av01"
+                    else -> MediaFormat.MIMETYPE_VIDEO_AVC
+                }
+                val format = YqVideoDecoder.Format(mime, width, height, generation)
+                val target = ensureDecoder(format)
+                target.push(YqVideoQueue.Packet(keyframe, ptsUs, data, epoch == null) { rendered ->
+                    main.post { result.success(rendered && isCurrent(target)) }
+                })
             }
             "pushAudioPcm" -> {
                 val args = call.arguments as? Map<*, *>
@@ -87,76 +115,48 @@ class YqAndroidMediaEngine(
             return existing.id()
         }
         val entry = textureRegistry.createSurfaceTexture()
+        try {
+            outputSurface = Surface(entry.surfaceTexture())
+        } catch (error: RuntimeException) {
+            entry.release()
+            throw error
+        }
         textureEntry = entry
-        outputSurface = Surface(entry.surfaceTexture())
         return entry.id()
     }
 
-    private fun ensureDecoder(mime: String, width: Int, height: Int): MediaCodec? {
-        val surface = outputSurface ?: return null
-        if (decoder != null &&
-            configuredMime == mime &&
-            configuredWidth == width &&
-            configuredHeight == height
-        ) {
-            return decoder
+    private fun isCurrent(target: YqVideoDecoder): Boolean =
+        decoder === target && !target.cancelled && target.format.generation == generation
+
+    private fun ensureDecoder(format: YqVideoDecoder.Format): YqVideoDecoder {
+        val old = decoder
+        if (old != null && !old.cancelled && old.format == format && outputSurface?.isValid == true) {
+            return old
         }
         releaseDecoder()
-        return try {
-            textureEntry?.surfaceTexture()?.setDefaultBufferSize(width.coerceAtLeast(16), height.coerceAtLeast(16))
-            val format = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            val mc = MediaCodec.createDecoderByType(mime)
-            mc.configure(format, surface, null, 0)
-            mc.start()
-            decoder = mc
-            configuredMime = mime
-            configuredWidth = width
-            configuredHeight = height
-            mc
-        } catch (_: Throwable) {
-            releaseDecoder()
-            null
+        // A single IDR may arrive before the widget asks for its texture ID.
+        ensureTexture()
+        val texture = checkNotNull(textureEntry).surfaceTexture()
+        val surface = checkNotNull(outputSurface)
+        if (!surface.isValid) {
+            worker.post { surface.release() }
+            outputSurface = Surface(texture)
         }
-    }
-
-    private fun decodeVideoFrame(
-        codecId: Int,
-        keyframe: Boolean,
-        width: Int,
-        height: Int,
-        ptsUs: Long,
-        data: ByteArray,
-    ): Boolean {
-        val mime = when (codecId) {
-            1 -> MediaFormat.MIMETYPE_VIDEO_HEVC
-            2 -> "video/av01"
-            else -> MediaFormat.MIMETYPE_VIDEO_AVC
-        }
-        val mc = ensureDecoder(mime, width, height) ?: return false
-        return try {
-            val inIdx = mc.dequeueInputBuffer(8_000L)
-            if (inIdx >= 0) {
-                val buf = mc.getInputBuffer(inIdx)
-                if (buf != null && buf.capacity() >= data.size) {
-                    buf.clear()
-                    buf.put(data)
-                    val flags = if (keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    mc.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
+        lateinit var next: YqVideoDecoder
+        next = YqVideoDecoder(
+            worker,
+            texture,
+            checkNotNull(outputSurface),
+            format,
+        ) {
+            main.post {
+                if (isCurrent(next)) {
+                    channel.invokeMethod("onAndroidFrameReady", mapOf("generation" to format.generation))
                 }
             }
-            var outIdx = mc.dequeueOutputBuffer(bufferInfo, 0L)
-            while (outIdx >= 0) {
-                mc.releaseOutputBuffer(outIdx, true)
-                outIdx = mc.dequeueOutputBuffer(bufferInfo, 0L)
-            }
-            true
-        } catch (_: Throwable) {
-            releaseDecoder()
-            false
         }
+        decoder = next
+        return next
     }
 
     private fun playAudioPcm(sampleRate: Int, channels: Int, pcm: ByteArray) {
@@ -214,14 +214,8 @@ class YqAndroidMediaEngine(
     }
 
     private fun releaseDecoder() {
-        decoder?.let {
-            try { it.stop() } catch (_: Throwable) {}
-            try { it.release() } catch (_: Throwable) {}
-        }
+        decoder?.cancel()
         decoder = null
-        configuredMime = null
-        configuredWidth = 0
-        configuredHeight = 0
     }
 
     private fun releaseAudioTrack() {
@@ -234,12 +228,57 @@ class YqAndroidMediaEngine(
         audioChannels = 0
     }
 
-    fun disposeMedia() {
+    private inner class MediaDisposal(
+        val surfaceReleased: CountDownLatch,
+        private val entry: TextureRegistry.SurfaceTextureEntry?,
+    ) {
+        private val textureReleased = AtomicBoolean(false)
+
+        fun releaseTexture() {
+            if (textureReleased.compareAndSet(false, true)) entry?.release()
+        }
+    }
+
+    private fun disposeMedia(): MediaDisposal {
         releaseDecoder()
         releaseAudioTrack()
-        outputSurface?.release()
+        val surface = outputSurface
+        val entry = textureEntry
         outputSurface = null
-        textureEntry?.release()
         textureEntry = null
+        val done = CountDownLatch(1)
+        val disposal = MediaDisposal(done, entry)
+        // cancel() queues codec retirement first. The worker releases only
+        // MediaCodec and Surface; Flutter texture unregister stays on main.
+        val posted = worker.post {
+            try {
+                surface?.release()
+            } finally {
+                done.countDown()
+                main.post { disposal.releaseTexture() }
+            }
+        }
+        if (!posted) {
+            try {
+                surface?.release()
+            } finally {
+                done.countDown()
+                main.post { disposal.releaseTexture() }
+            }
+        }
+        return disposal
+    }
+
+    fun close() {
+        val disposal = disposeMedia()
+        try {
+            // Wait only for the worker. Waiting for the main-posted texture
+            // release itself would deadlock Activity teardown on the main thread.
+            disposal.surfaceReleased.await(3, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        disposal.releaseTexture()
+        videoThread.quitSafely()
     }
 }

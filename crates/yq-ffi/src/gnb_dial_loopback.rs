@@ -628,6 +628,116 @@ async fn app_does_not_use_a_live_relay_when_the_mesh_times_out() {
 }
 
 #[tokio::test]
+async fn signed_lan_restart_recovers_inside_the_original_dial_with_gnb_stopped() {
+    let host = node(SecretKey::generate(), true, None).await;
+    let client = node(SecretKey::generate(), false, None).await;
+    let state = AppState::default();
+    let cache = LanDiscoveryCache::new();
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let device = |addr| LanDevice {
+        id_b64: txt_id(&host.addr.id),
+        addr,
+        addrs: vec![addr],
+        name: "Host".into(),
+        platform: "windows".into(),
+        short_id: "123456789".into(),
+    };
+    let old = device(silent.local_addr().unwrap());
+    cache.upsert_batch(vec![old.clone()], None, Instant::now(), 0);
+    let target = ResolvedTarget::Lan {
+        device: old,
+        code: None,
+    };
+    let prompts = std::sync::atomic::AtomicUsize::new(0);
+    let (dial, accepted, ()) = tokio::time::timeout(GNB_DIRECT_DIAL_TIMEOUT, async {
+        tokio::join!(
+            dial_resolved_target(
+                &state,
+                &cache,
+                &client,
+                None,
+                &target,
+                Some(EndpointAddr::new(host.addr.id)),
+                None,
+                None,
+                None,
+                caps(),
+                permission::VIEW,
+                None,
+                None,
+                our_features(),
+                || {
+                    prompts.fetch_add(1, Ordering::SeqCst);
+                },
+            ),
+            accept_controller(&host, ZERO_TOKEN, offer(), false),
+            async {
+                let mut buf = [0; 2048];
+                silent.recv_from(&mut buf).await.unwrap();
+                let fresh = device(*host.addr.ip_addrs().next().unwrap());
+                cache.upsert_batch(vec![fresh], None, Instant::now(), 1);
+            },
+        )
+    })
+    .await
+    .expect("stale port consumed the entire LAN deadline");
+    assert!(matches!(accepted.unwrap(), AcceptOutcome::Session(_)));
+    let session = dial.unwrap();
+    assert_eq!(session.remote_id(), host.addr.id);
+    assert_eq!(prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(session.connection_snapshot(None).0.path, PathKind::Direct);
+    tokio::join!(client.endpoint.close(), host.endpoint.close());
+}
+
+#[tokio::test]
+async fn silent_lan_is_the_primary_failure_when_gnb_is_stopped() {
+    let client = node(SecretKey::generate(), false, None).await;
+    let state = AppState::default();
+    state.update(|s| s.connection_trace = Some(crate::connection_trace::ConnectionTrace::start()));
+    let peer = SecretKey::generate().public();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = ResolvedTarget::Directory {
+        peer,
+        short_id: "123456789".into(),
+        code: None,
+    };
+    let result = dial_resolved_target(
+        &state,
+        &LanDiscoveryCache::new(),
+        &client,
+        None,
+        &target,
+        Some(EndpointAddr::from_parts(
+            peer,
+            [TransportAddr::Ip(silent.local_addr().unwrap())],
+        )),
+        None,
+        None,
+        None,
+        caps(),
+        permission::VIEW,
+        None,
+        None,
+        our_features(),
+        || panic!("a silent LAN cannot request authorization"),
+    )
+    .await
+    .unwrap_err();
+    assert!(result.to_string().contains("局域网 UDP"));
+    let s = state.lock();
+    assert_eq!(
+        s.failure_reason(FailureReason::connection(&result)),
+        FailureReason::LanFailed
+    );
+    let trace = serde_json::to_value(&s.connection_trace).unwrap();
+    assert_eq!(trace["events"][2]["route"], "lan");
+    assert_eq!(trace["events"][2]["reason"], "timeout");
+    assert_eq!(trace["events"][3]["reason"], "gnb_not_running");
+    drop(s);
+    client.endpoint.close().await;
+}
+
+#[tokio::test]
 async fn silent_lan_yields_to_a_current_gnb_socket_before_a_second_full_timeout() {
     let host = node(SecretKey::generate(), true, None).await;
     let key = SecretKey::generate();

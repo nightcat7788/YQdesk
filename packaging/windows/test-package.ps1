@@ -22,6 +22,7 @@ foreach ($file in $setup, (Get-Item -LiteralPath (Join-Path $FlutterReleaseDir '
         $info.ProductVersionRaw.ToString() -cne $build.Replace('+','.')) {
         throw "Expected YQdesk $build in $($file.Name)"
     }
+    & (Join-Path $PSScriptRoot 'test-brand-icon.ps1') -ExePath $file.FullName
 }
 $sums = @(Get-Content -LiteralPath (Join-Path $OutputDir 'SHA256SUMS.txt'))
 if ($sums.Count -ne 2) { throw 'Expected checksums for the installer and portable package' }
@@ -30,14 +31,16 @@ foreach ($file in $zip, $setup) {
     if ("$digest  $($file.Name)" -notin $sums) { throw "Checksum mismatch: $($file.Name)" }
 }
 
+& python -B (Join-Path $PSScriptRoot '../../tools/check_gnb_source.py') --windows $zip.FullName --setup $setup.FullName
+if ($LASTEXITCODE) { throw 'Package failed source isolation checks' }
 $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
 try {
     $mustShip = @(
         'yqdesk_flutter.exe', 'flutter_windows.dll', 'native_assets.json',
         'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
         'data/app.so', 'data/icudtl.dat', 'data/flutter_assets/AssetManifest.bin',
-        'data/flutter_assets/NOTICES.Z', 'data/flutter_assets/assets/brand/yqdesk_icon.png',
-        'QUICK_START.zh-CN.md', 'THIRD_PARTY_NOTICES.md', 'RUST_DEPENDENCIES.tsv', 'RUST_LICENSES.txt'
+        'data/flutter_assets/NOTICES.Z',
+        'LICENSE', 'QUICK_START.zh-CN.md', 'THIRD_PARTY_NOTICES.md', 'RUST_DEPENDENCIES.tsv', 'RUST_LICENSES.txt'
     )
     $lock = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'gnb-win64.json') | ConvertFrom-Json -AsHashtable
     $gnbFiles = @{}
@@ -67,11 +70,19 @@ try {
         } finally { $stream.Dispose() }
     }
     $native = 'yq_ffi.dll', 'yq-service.exe', 'yq-cli.exe'
-    foreach ($name in ($native + @('data/app.so', 'yqdesk_flutter.exe', 'flutter_windows.dll'))) {
-        $from = if ($name -in $native) { $RustReleaseDir } else { $FlutterReleaseDir }
-        $expected = (Get-FileHash -LiteralPath (Join-Path $from $name) -Algorithm SHA256).Hash
+    $brand = 'yqdesk_icon.png', 'yqdesk_icon_dark.png', 'yqdesk_logo.png', 'yqdesk_logo_dark.png' |
+        ForEach-Object { "data/flutter_assets/assets/brand/$_" }
+    foreach ($name in ($native + $brand + @('data/app.so', 'yqdesk_flutter.exe', 'flutter_windows.dll'))) {
+        $source = if ($name -in $brand) {
+            Join-Path $PSScriptRoot "../../app_flutter/assets/brand/$(Split-Path $name -Leaf)"
+        } elseif ($name -in $native) {
+            Join-Path $RustReleaseDir $name
+        } else {
+            Join-Path $FlutterReleaseDir $name
+        }
+        $expected = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
         $entry = $archive.GetEntry($name)
-        if (!$entry) { throw "Required component absent: $name" }
+        if (!$entry -or !$entry.Length) { throw "Required component absent or empty: $name" }
         $data = $entry.Open()
         $hasher = [Security.Cryptography.SHA256]::Create()
         try {

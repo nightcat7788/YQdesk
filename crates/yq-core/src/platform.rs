@@ -193,6 +193,12 @@ pub trait Encoder: Send {
 
 /// Turns [`CodedFrame`]s back into textures; `Ok(None)` while buffering.
 pub trait Decoder: Send {
+    /// A display-bound decoder must never let stale frames from another
+    /// display advance the new receiver's sequence or loss tracking.
+    fn expected_display_id(&self) -> Option<u8> {
+        None
+    }
+
     fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError>;
 }
 

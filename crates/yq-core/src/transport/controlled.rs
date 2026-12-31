@@ -53,7 +53,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream, StoppedError, VarInt, WriteError};
 use iroh::{Endpoint, EndpointId};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
@@ -777,14 +777,14 @@ async fn accept_inner(
     // reaches `read_task`, so the session's view starts from it. On every
     // other rung nothing was consumed, the seed stays 0 and `read_task`
     // records the in-flight announcement as before.
-    let peer_features = Arc::new(AtomicU64::new(ladder_features.unwrap_or(0)));
+    let peer_features = watch::Sender::new(PeerFeatures::from_bits(ladder_features.unwrap_or(0)));
     tokio::spawn(read_task(
         recv,
         control_tx.clone(),
         broadcast_tx.clone(),
         granted,
         Arc::clone(&refused),
-        Arc::clone(&peer_features),
+        peer_features.clone(),
     ));
     tokio::spawn(write_task(control_rx, send));
 
@@ -1154,7 +1154,7 @@ async fn read_task(
     broadcast_tx: broadcast::Sender<ControlMessage>,
     granted: u8,
     refused: Arc<AtomicU64>,
-    peer_features: Arc<AtomicU64>,
+    peer_features: watch::Sender<PeerFeatures>,
 ) {
     loop {
         match read_control(&mut recv).await {
@@ -1174,7 +1174,7 @@ async fn read_task(
             // business, so record it instead of fanning it out — consumers
             // read it through `peer_features`.
             Ok(ControlMessage::Features { flags }) => {
-                peer_features.store(flags, Ordering::Relaxed);
+                peer_features.send_replace(PeerFeatures::from_bits(flags));
             }
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
@@ -1241,9 +1241,8 @@ pub struct ControlledSession {
     /// behind an `Arc`.
     refused: Arc<AtomicU64>,
     /// The bits the controller announced in its `Features` message; zero
-    /// until one arrives (an older build announces none). Shared with the
-    /// read task behind an `Arc`.
-    peer_features: Arc<AtomicU64>,
+    /// until one arrives (an older build announces none).
+    peer_features: watch::Sender<PeerFeatures>,
 }
 
 impl ControlledSession {
@@ -1310,7 +1309,13 @@ impl ControlledSession {
     /// ([`ControlMessage::Features`]). A peer that never announced one — an
     /// older build — reads as empty, and every optional feature stays off.
     pub fn peer_features(&self) -> PeerFeatures {
-        PeerFeatures::from_bits(self.peer_features.load(Ordering::Relaxed))
+        *self.peer_features.borrow()
+    }
+
+    /// Subscribe before checking the initial capabilities. The read task
+    /// consumes later announcements without forwarding them to control subscribers.
+    pub fn subscribe_peer_features(&self) -> watch::Receiver<PeerFeatures> {
+        self.peer_features.subscribe()
     }
 
     /// Queues a control message for the controller.
@@ -1482,7 +1487,31 @@ impl ControlledSession {
     /// opened just before or after it, so picture recovery starts with a
     /// frame that decodes on its own.
     pub async fn open_video(&self, header: &FrameHeader) -> Result<VideoWriter, SessionError> {
-        let mut send = self
+        let mut writer = self.reserve_video(header).await?;
+        writer
+            .send
+            .write_all(&video_prefix(StreamKind::Video, header))
+            .await
+            .map_err(write_error)?;
+        Ok(writer)
+    }
+
+    /// A stream slot alone does not guarantee any connection send credit.
+    /// Buffer the header under the opening deadline, returning only the
+    /// remainder of the encoder allocation for the payload deadline.
+    pub(crate) async fn open_owned_video(
+        &self,
+        header: &FrameHeader,
+        data: Vec<u8>,
+    ) -> Result<(VideoWriter, Bytes), SessionError> {
+        let mut writer = self.reserve_video(header).await?;
+        let prefix = video_prefix(StreamKind::Video, header);
+        let rest = enqueue_prefix(&mut writer.send, &prefix, Bytes::from(data)).await?;
+        Ok((writer, rest))
+    }
+
+    async fn reserve_video(&self, header: &FrameHeader) -> Result<VideoWriter, SessionError> {
+        let send = self
             .conn
             .open_uni()
             .await
@@ -1497,39 +1526,32 @@ impl ControlledSession {
             send.set_incremental(false)
                 .map_err(|e| SessionError::Open(e.to_string()))?;
         }
-        send.write_all(&video_prefix(StreamKind::Video, header))
-            .await
-            .map_err(write_error)?;
         Ok(VideoWriter { send })
     }
 
-    /// Opens one stripe stream for a FEC-protected video frame (plan 3B),
-    /// writes `[VideoShard][FrameHeader]`, and returns the raw stream so the
-    /// caller can write the `ShardHeader` once the opened stripe count is
-    /// finalized.
-    pub(crate) async fn open_shard_prefix(
+    /// Keep the stream empty until we know the number of available stripes.
+    /// A separate prefix packet can otherwise start a frame's read deadline
+    /// before even the first data shard has had a chance to leave the sender.
+    pub(crate) async fn reserve_stripe(
         &self,
         frame: &FrameHeader,
     ) -> Result<SendStream, SessionError> {
-        let mut send = self
+        let send = self
             .conn
             .open_uni()
             .await
             .map_err(|e| SessionError::Open(e.to_string()))?;
         priority::apply(&send, priority::for_frame(frame.is_keyframe()));
-        send.write_all(&video_prefix(StreamKind::VideoShard, frame))
-            .await
-            .map_err(write_error)?;
         Ok(send)
     }
 
-    /// Writes the finalized 12-byte shard header onto a stripe stream opened
-    /// by [`open_shard_prefix`](Self::open_shard_prefix).
-    pub(crate) async fn write_shard_header(
+    pub(crate) async fn write_first_shard(
         send: &mut SendStream,
+        frame: &FrameHeader,
         shard: &crate::protocol::ShardHeader,
-    ) -> Result<(), SessionError> {
-        send.write_all(&shard.encode()).await.map_err(write_error)
+        data: Bytes,
+    ) -> Result<Bytes, SessionError> {
+        enqueue_prefix(send, &stripe_prefix(frame, shard), data).await
     }
 
     /// Closes the connection with the controller gracefully.
@@ -1578,8 +1600,37 @@ fn video_prefix(kind: StreamKind, header: &FrameHeader) -> [u8; 1 + FRAME_HEADER
     prefix
 }
 
-/// A per-frame video stream: the kind tag and frame header are already on the
-/// wire (see [`ControlledSession::open_video`]); payload follows here.
+fn stripe_prefix(
+    frame: &FrameHeader,
+    shard: &crate::protocol::ShardHeader,
+) -> [u8; 1 + FRAME_HEADER_LEN + crate::protocol::SHARD_HEADER_LEN] {
+    let mut bytes = [0; 1 + FRAME_HEADER_LEN + crate::protocol::SHARD_HEADER_LEN];
+    let (first, last) = bytes.split_at_mut(1 + FRAME_HEADER_LEN);
+    first.copy_from_slice(&video_prefix(StreamKind::VideoShard, frame));
+    last.copy_from_slice(&shard.encode());
+    bytes
+}
+
+// Keep the wire prefix and payload together in the common one-write case.
+// Under byte-level flow control, noq advances the slice past complete
+// chunks and trims a partial one. Never replay the accepted payload bytes.
+async fn enqueue_prefix(
+    send: &mut SendStream,
+    prefix: &[u8],
+    data: Bytes,
+) -> Result<Bytes, SessionError> {
+    let mut chunks = [Bytes::copy_from_slice(prefix), data];
+    let mut pending = chunks.as_mut_slice();
+    while pending.len() == 2 {
+        send.write_many_chunks(&mut pending)
+            .await
+            .map_err(VideoWriter::payload_error)?;
+    }
+    Ok(pending.first_mut().map(std::mem::take).unwrap_or_default())
+}
+
+/// A per-frame stream. The public [`ControlledSession::open_video`] method
+/// submits the prefix before returning to incremental payload writers.
 #[derive(Debug)]
 pub struct VideoWriter {
     send: SendStream,
@@ -1592,14 +1643,17 @@ impl VideoWriter {
     }
 
     /// Transfer the encoder's allocation to QUIC without copying the payload.
-    pub(crate) async fn write_owned_payload(&mut self, data: Vec<u8>) -> Result<(), SessionError> {
+    pub(crate) async fn write_remainder(&mut self, data: Bytes) -> Result<(), SessionError> {
+        if data.is_empty() {
+            return Ok(());
+        }
         self.send
-            .write_chunk(Bytes::from(data))
+            .write_chunk(data)
             .await
             .map_err(Self::payload_error)
     }
 
-    fn payload_error(err: WriteError) -> SessionError {
+    pub(crate) fn payload_error(err: WriteError) -> SessionError {
         // Receiver STOP is a deliberate discard, not a transport failure.
         match err {
             WriteError::Stopped(code) => SessionError::Stopped(code),
@@ -1679,10 +1733,34 @@ mod tests {
         assert_eq!(delta.send.priority().unwrap(), priority::VIDEO);
         assert!(!delta.send.incremental().unwrap());
         header.seq = 2;
-        let stripe = remote.open_shard_prefix(&header).await.unwrap();
+        let stripe = remote.reserve_stripe(&header).await.unwrap();
         assert_eq!(stripe.priority().unwrap(), priority::VIDEO);
         assert!(stripe.incremental().unwrap());
         remote.close().await;
+    }
+
+    #[test]
+    fn batched_stripe_prefix_preserves_the_wire_layout_even_with_partial_credit() {
+        let frame = FrameHeader {
+            seq: 71,
+            capture_ns: 42,
+            codec: Codec::H264.as_u8(),
+            flags: crate::protocol::FLAG_KEYFRAME,
+            display_id: 1,
+            width: 1920,
+            height: 1080,
+            payload_len: 4093,
+        };
+        let plan = crate::protocol::FramePlan::for_payload(frame.payload_len, 8, 8).unwrap();
+        for count in 1..=plan.stripe_count() {
+            for stripe in 0..count {
+                let shard = plan.header(stripe, count, frame.payload_len);
+                let bytes = stripe_prefix(&frame, &shard);
+                assert_eq!(bytes[0], StreamKind::VideoShard as u8);
+                assert_eq!(&bytes[1..1 + FRAME_HEADER_LEN], frame.encode().as_slice());
+                assert_eq!(&bytes[1 + FRAME_HEADER_LEN..], shard.encode().as_slice());
+            }
+        }
     }
 
     /// 一条授予 CONTROL 的最小会话：字段都在本模块可见，直接构造，省去整
@@ -1723,7 +1801,7 @@ mod tests {
             control_tx,
             broadcast_tx,
             refused: Arc::new(AtomicU64::new(0)),
-            peer_features: Arc::new(AtomicU64::new(0)),
+            peer_features: watch::Sender::new(PeerFeatures::from_bits(0)),
         }
     }
 

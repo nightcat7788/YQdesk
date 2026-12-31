@@ -193,6 +193,189 @@ async fn sending_directory_to_modern_peer_packs_transfers_and_unpacks_on_control
     t2.abort();
 }
 
+/// A/backlog.csv fails while B/backlog.csv waits. Do not depend on the
+/// lossy UI event channel, or let an old completed row steal a later pull.
+#[tokio::test]
+async fn failed_pull_then_same_name_keeps_exact_source_and_avoids_completed_replay() {
+    use yq_core::file::engine::PullResponse;
+    use yq_core::testutil::connected_pair_with_permission;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let recv = tmp.path().join("recv");
+    let first = tmp
+        .path()
+        .join("A/backlog.csv")
+        .to_string_lossy()
+        .into_owned();
+    let second_path = tmp.path().join("B/backlog.csv");
+    let second = second_path.to_string_lossy().into_owned();
+    std::fs::create_dir_all(&recv).unwrap();
+    std::fs::create_dir_all(second_path.parent().unwrap()).unwrap();
+    std::fs::write(&second_path, b"expected B").unwrap();
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !controller.peer_features().has(FEATURE_FILE_TRANSFER)
+            || !controlled.peer_features().has(FEATURE_FILE_TRANSFER)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let engine = |transport: Arc<dyn FileTransport>, peer, dir: PathBuf| {
+        FileEngine::new(
+            transport,
+            peer,
+            FileEngineConfig {
+                receive_dir: dir.clone(),
+                browse_root: dir,
+                granted_control: true,
+            },
+            mpsc::channel(1).0,
+        )
+        .unwrap()
+    };
+    let local = engine(
+        Arc::new(Arc::clone(&controller)),
+        controller.peer_features(),
+        recv.clone(),
+    );
+    let remote = engine(
+        Arc::new(Arc::clone(&controlled)),
+        controlled.peer_features(),
+        tmp.path().to_path_buf(),
+    );
+    let mut requests = controlled.subscribe_control();
+    let mut responses = controller.subscribe_control();
+    let mut registry = TransferResumeRegistry::default();
+    let a = local.prepare_pull(first);
+    let b = local.prepare_pull(second.clone());
+    registry.record_pending_pull(Arc::clone(&a));
+    registry.record_pending_pull(Arc::clone(&b));
+    local.send_pull(Arc::clone(&a)).await.unwrap();
+    let send_b = local.send_pull(Arc::clone(&b));
+    tokio::pin!(send_b);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut send_b)
+            .await
+            .is_err()
+    );
+    let id = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut b_sent = false;
+        loop {
+            tokio::select! {
+                Ok(msg) = requests.recv() => remote.on_control(&msg),
+                Ok(msg) = responses.recv() => local.on_control(&msg),
+                Some(stream) = controller.next_file_stream() => local.on_stream(stream),
+                sent = &mut send_b, if !b_sent => {
+                    sent.unwrap();
+                    b_sent = true;
+                }
+            }
+            let views = local.snapshot();
+            registry.bind_views(&views);
+            if let Some(v) = views.iter().find(|v| v.state == TransferState::Done) {
+                break v.id;
+            }
+        }
+    })
+    .await
+    .expect("same-name pull timed out");
+    assert_eq!(a.response(), PullResponse::Failed);
+    assert_eq!(b.response(), PullResponse::Offered(id));
+    assert_eq!(
+        std::fs::read(recv.join("backlog.csv")).unwrap(),
+        b"expected B"
+    );
+    assert_eq!(
+        registry.take_retry_source(id),
+        Some(TransferSource::RemotePull {
+            remote_path: second
+        })
+    );
+    let plan = registry.collect_incomplete_for_reconnect(&local.snapshot());
+    assert!(plan.automatic.is_empty());
+    assert!(plan.paused.is_empty());
+}
+
+#[tokio::test]
+async fn directory_preparation_can_be_cancelled_or_recovered_before_engine_admission() {
+    use yq_core::testutil::connected_pair_announcing;
+
+    for ultra in [0, FEATURE_ULTRA_FILE_TRANSFER] {
+        let features = FEATURE_FILE_TRANSFER | FEATURE_FOLDER_TRANSFER | ultra;
+        let (_peer, session) =
+            connected_pair_announcing(permission::CONTROL, features, features).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !session.peer_features().has(features) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("pending");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("data"), b"waiting for disk").unwrap();
+        let state = Arc::new(AppState::default());
+        let mut host = ControllerFileHost::new(Arc::clone(&state));
+        host.attach_if_ready(&session);
+        let old = Arc::clone(host.engine.as_ref().unwrap());
+
+        // Block exactly the first filesystem operation of scan or bundle.
+        let (unblock, blocked) = std::sync::mpsc::channel();
+        let blocked = Mutex::new(Some(blocked));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ready = Arc::clone(&started);
+        old.set_io_guard(Arc::new(move || {
+            if let Some(rx) = blocked.lock().unwrap().take() {
+                ready.notify_one();
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Box::new(()))
+        }));
+        host.handle_send_paths(&[source.to_string_lossy().into_owned()], false);
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        assert!(old.snapshot().is_empty());
+        let plan = host.take_incomplete_sources_for_reconnect();
+        assert_eq!(
+            plan.automatic,
+            vec![TransferSource::LocalSend {
+                path: source.clone(),
+                is_dir: true,
+                mount_clipboard: false
+            }]
+        );
+        host.teardown();
+        unblock.send(()).unwrap();
+
+        let mut restarted = ControllerFileHost::new(Arc::clone(&state));
+        restarted.queue_reconnect_resume(plan);
+        restarted.attach_if_ready(&session);
+        // No yield: the replay is registered before the spawned scan runs.
+        let rows = state.snapshot().session.file_transfer.transfers;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state_label, "准备中");
+        assert!(rows[0].is_folder && rows[0].can_cancel);
+        restarted
+            .handle_cmd(FileHostCmd::Cancel {
+                id: rows[0].id.clone(),
+            })
+            .await;
+        assert!(
+            restarted
+                .take_incomplete_sources_for_reconnect()
+                .automatic
+                .is_empty()
+        );
+        assert!(old.snapshot().is_empty());
+        assert!(restarted.engine.as_ref().unwrap().snapshot().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn local_browse_and_back_history_update_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
@@ -843,4 +1026,33 @@ async fn file_pause_resume_retry_and_reconnect_auto_resume_end_to_end() {
     host2.teardown();
     t3.abort();
     t4.abort();
+}
+
+#[test]
+fn long_browse_sessions_bound_both_histories_and_keep_latest_first() {
+    let mut state = FileHostShared::default();
+    for i in 0..10000 {
+        state.local_history.push(format!("local/{i}"));
+        state.remote_history.push(format!("remote/{i}"));
+    }
+    for pane in ["local", "remote"] {
+        let history = if pane == "local" {
+            &mut state.local_history
+        } else {
+            &mut state.remote_history
+        };
+        assert_eq!(history.paths.len(), HISTORY_PATHS);
+        for i in (10000 - HISTORY_PATHS..10000).rev() {
+            assert_eq!(history.pop(), Some(format!("{pane}/{i}")));
+        }
+        assert_eq!(history.bytes, 0);
+        assert!(history.is_empty());
+        let path = "路".repeat(HISTORY_BYTES / 6 + 1);
+        history.push(path.clone());
+        history.push(path.clone());
+        history.push("x".repeat(HISTORY_BYTES + 1));
+        assert_eq!(history.bytes, path.len());
+        assert_eq!(history.pop(), Some(path));
+        assert_eq!(history.pop(), None);
+    }
 }

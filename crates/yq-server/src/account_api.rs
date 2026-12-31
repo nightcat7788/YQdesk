@@ -79,9 +79,7 @@ pub(crate) async fn account_register(
     let expires_unix_ms = now.saturating_add(ACCOUNT_SESSION_TTL.as_millis() as u64);
     let db = Arc::clone(&state.db);
     let created = tokio::task::spawn_blocking(move || {
-        let acct = db.create_account(&username, &password_hash, now)?;
-        db.create_account_session(acct.id, &token_hash, now, expires_unix_ms)?;
-        Ok::<_, DbError>(acct)
+        db.create_account_with_session(&username, &password_hash, &token_hash, now, expires_unix_ms)
     })
     .await;
 

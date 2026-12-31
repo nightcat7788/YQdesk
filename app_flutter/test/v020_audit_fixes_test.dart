@@ -7,12 +7,16 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
+import 'package:yqdesk_flutter/src/models/support_summary.dart' show clientVersion;
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 import 'package:yqdesk_flutter/src/screens/stream_screen.dart';
 import 'package:yqdesk_flutter/src/widgets/dialogs.dart';
 import 'package:yqdesk_flutter/src/widgets/touch_trackpad_layer.dart';
 
+import 'support/desktop_texture.dart';
+
 void main() {
+  setUp(mockDesktopTexture);
   testWidgets(
     'v0.2.0 Slice C #1: Security prompt/pinAlert unlocks cursor, releases input, isolates focus/semantics, and pops orphaned DialogRoute on session flip',
     (WidgetTester tester) async {
@@ -22,11 +26,13 @@ void main() {
           .setMockMethodCallHandler(channel, (call) async {
             if (call.method == 'setCursorLocked') {
               final args = call.arguments;
-              final locked = args is Map ? args['locked'] == true : args == true;
+              final locked = args is Map
+                  ? args['locked'] == true
+                  : args == true;
               cursorLockCalls.add(locked);
               return locked;
             }
-            if (call.method == 'ensureTexture') return null;
+            if (call.method == 'ensureTexture') return 77;
             return true;
           });
       addTearDown(() {
@@ -39,6 +45,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'Office-PC',
             signal: YqSignalLevel.good,
             width: 1920,
@@ -144,6 +151,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'Game-Rig',
             signal: YqSignalLevel.good,
             width: 1920,
@@ -212,6 +220,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'Win11-Host',
             width: 1920,
             height: 1080,
@@ -302,6 +311,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'CJK-Host',
             width: 1920,
             height: 1080,
@@ -323,14 +333,8 @@ void main() {
       await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA, character: 'A');
       await tester.pump();
 
-      expect(
-        bridge.mockKeys.any((k) => k.scancode == 0x2A && k.down),
-        isTrue,
-      );
-      expect(
-        bridge.mockKeys.any((k) => k.scancode == 0x1E && k.down),
-        isTrue,
-      );
+      expect(bridge.mockKeys.any((k) => k.scancode == 0x2A && k.down), isTrue);
+      expect(bridge.mockKeys.any((k) => k.scancode == 0x1E && k.down), isTrue);
 
       // IME transitions false -> true: non-modifier keyA must auto-release,
       // while modifier ShiftLeft remains held until user releases it.
@@ -384,7 +388,9 @@ void main() {
             }
             if (call.method == 'setCursorLocked') {
               final args = call.arguments;
-              final locked = args is Map ? args['locked'] == true : args == true;
+              final locked = args is Map
+                  ? args['locked'] == true
+                  : args == true;
               if (locked) {
                 lockCalls++;
                 return allowLock;
@@ -404,11 +410,15 @@ void main() {
           session: YqSessionState(
             phase: YqSessionPhase.connected,
             peerLabel: 'Peer-A',
+            width: 1920,
+            height: 1080,
+            frameSeq: 1,
             fileSupported: true,
           ),
         ),
       );
 
+      bridge.setControlSurfaceMounted(true);
       // 1) Failed native setCursorLocked(true) resets _cursorLockedSynced so a
       // subsequent state refresh retries locking once native permits it.
       bridge.setRelativeMouse(true);
@@ -452,7 +462,7 @@ void main() {
   );
 
   testWidgets(
-    'v0.2.0 Slice C #5: Reconnect preserves macro dialog, trackpad releases buttons on disconnect, AuthDialog resets _submitted, low-height views do not overflow, and About shows v0.2.0-flutter',
+    'v0.2.0 Slice C #5: Reconnect preserves macro dialog, trackpad releases buttons on disconnect, AuthDialog resets _submitted, low-height views do not overflow, and About shows the client version',
     (WidgetTester tester) async {
       // 1) YqTouchTrackpadLayer calls onReleaseAll when disconnected mid-click.
       var releaseAllCalls = 0;
@@ -508,9 +518,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: Scaffold(
-            body: YqAccountAuthDialog(bridge: authBridge),
-          ),
+          home: Scaffold(body: YqAccountAuthDialog(bridge: authBridge)),
         ),
       );
       await tester.pumpAndSettle();
@@ -544,6 +552,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'Dev-Box',
             width: 1920,
             height: 1080,
@@ -576,7 +585,7 @@ void main() {
       expect(find.byKey(const Key('macro_recorder_dialog')), findsOneWidget);
 
       // 4) Low-height desktop viewport (960x420): sidebar + Settings left nav +
-      // About v0.2.0-flutter render with zero overflow.
+      // The About page should show the current client version without overflow.
       final homeBridge = YqFfiBridge.mock();
       addTearDown(homeBridge.dispose);
 
@@ -597,7 +606,7 @@ void main() {
       await tester.tap(find.text('关于'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('v0.5.0-flutter'), findsOneWidget);
+      expect(find.text('v$clientVersion-flutter'), findsOneWidget);
       expect(find.textContaining('(Phase 1)'), findsNothing);
     },
   );
@@ -606,9 +615,7 @@ void main() {
     'v0.2.0 Post-Release Fix: StreamScreen error overlay supports Esc, Back button, and inline verification code retry',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock(
-        initialState: const YqState(
-          deviceId: '310031137',
-        ),
+        initialState: const YqState(deviceId: '310031137'),
       );
       addTearDown(bridge.dispose);
 
@@ -621,11 +628,7 @@ void main() {
 
       // Initiate connection to target 730534867 without code, then simulate
       // native PasswordRequired error overlay.
-      bridge.connect(
-        target: '730534867',
-        code: '',
-        permission: 'control',
-      );
+      bridge.connect(target: '730534867', code: '', permission: 'control');
       bridge.setMockState(
         bridge.state.copyWith(
           session: const YqSessionState(
@@ -744,6 +747,7 @@ void main() {
         bridge.state.copyWith(
           session: const YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'YQ-AMD',
             width: 1920,
             height: 1080,

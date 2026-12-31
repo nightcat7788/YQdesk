@@ -30,7 +30,7 @@ use crate::auth::{
     self, ChallengeGuard, Signed, SourceRateLimiter, WrongCodeLimiter, client_ip,
     parse_signed_headers, resolve_optional_account,
 };
-use crate::db::Db;
+use crate::db::{Db, DbError, DeviceRecord, LookupRow};
 use crate::gnb_api;
 use crate::relay::{RelayAdmission, RelayHandle, RelayOpts, spawn_relay_with_context};
 use crate::share_api::{self, ShareRegistry};
@@ -90,7 +90,7 @@ pub struct ApiState {
     pub(crate) gnb_new_room_limiter: Arc<SourceRateLimiter>,
     pub(crate) shares: Arc<ShareRegistry>,
     pub(crate) web_portal: Arc<WebPortalRegistry>,
-    pub(crate) relay_admission: RelayAdmission,
+    pub(crate) preview_listener: bool,
     /// The registration code's Argon2id PHC hash, cached at startup so
     /// `RegistrationGuard` never contends on the SQLite mutex to read it.
     pub(crate) registration_hash: Arc<str>,
@@ -235,7 +235,7 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         )),
         shares: Arc::new(ShareRegistry::new()),
         web_portal: Arc::new(WebPortalRegistry::new()),
-        relay_admission,
+        preview_listener: opts.http_bind.ip().to_canonical().is_loopback() && !opts.trust_proxy,
         registration_hash: Arc::from(registration_hash),
         dummy_password_hash: Arc::from(dummy_password_hash),
         argon2_permits: Arc::new(tokio::sync::Semaphore::new(auth::MAX_CONCURRENT_ARGON2)),
@@ -246,15 +246,9 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
     };
     let web_portal_handle = Arc::clone(&state.web_portal);
     let devices_path = format!("{API_PREFIX}/devices");
-    let app = axum::Router::new()
-        .route("/", get(web_portal::index_html))
-        .route("/s/{share_token}", get(web_portal::share_html))
-        .route(&format!("{API_PREFIX}/devices/challenge"), post(challenge))
-        .route(&devices_path, post(register).get(devices))
-        .route(&format!("{API_PREFIX}/devices/{{short_id}}"), get(lookup))
-        .route(&format!("{API_PREFIX}/addresses"), post(publish))
-        .route(&format!("{API_PREFIX}/lookup/{{short_id}}"), get(lookup))
-        .route(&format!("{API_PREFIX}/relay"), get(relay))
+    // A public directory can list devices but cannot proxy a desktop, even
+    // when an old client posts directly to the API or follows a share URL.
+    let preview = axum::Router::new()
         .route(
             &format!("{API_PREFIX}/share"),
             post(share_api::create_share),
@@ -291,6 +285,20 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
             &format!("{API_PREFIX}/web/sessions/{{sid}}/close"),
             post(web_portal::close_web_session),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            web_portal::require_local_preview,
+        ));
+    let app = axum::Router::new()
+        .merge(preview)
+        .route("/", get(web_portal::index_html))
+        .route("/s/{share_token}", get(web_portal::share_html))
+        .route(&format!("{API_PREFIX}/devices/challenge"), post(challenge))
+        .route(&devices_path, post(register).get(devices))
+        .route(&format!("{API_PREFIX}/devices/{{short_id}}"), get(lookup))
+        .route(&format!("{API_PREFIX}/addresses"), post(publish))
+        .route(&format!("{API_PREFIX}/lookup/{{short_id}}"), get(lookup))
+        .route(&format!("{API_PREFIX}/relay"), get(relay))
         .route(
             &format!("{API_PREFIX}/account/register"),
             post(account_api::account_register),
@@ -526,7 +534,7 @@ async fn lookup(
     Path(short_id): Path<String>,
     req: Request,
 ) -> Response {
-    let source = {
+    let caller = {
         let (parts, body) = req.into_parts();
         let src = client_ip(&parts, peer.ip(), state.trust_proxy);
         if !state.lookup_limiter.check_and_record(src, Instant::now()) {
@@ -534,21 +542,23 @@ async fn lookup(
         }
         let rebuilt = Request::from_parts(parts, body);
         match Signed::from_request(rebuilt, &state).await {
-            Ok(_signed) => src,
+            Ok(signed) => signed.device,
             Err(resp) => return resp,
         }
     };
-    let _ = source;
     let db = Arc::clone(&state.db);
     let lookup_id = short_id.clone();
     let now = unix_ms();
-    let row =
-        match tokio::task::spawn_blocking(move || db.lookup(&lookup_id, now, HEARTBEAT_WINDOW))
-            .await
-        {
-            Ok(Ok(row)) => row,
-            Ok(Err(_)) | Err(_) => return internal(),
-        };
+    let row = match tokio::task::spawn_blocking(move || {
+        let has_accounts = db.has_any_account()?;
+        let row = db.lookup(&lookup_id, now, HEARTBEAT_WINDOW)?;
+        Ok::<_, DbError>(row.filter(|row| lookup_allowed(&caller, row, has_accounts)))
+    })
+    .await
+    {
+        Ok(Ok(row)) => row,
+        Ok(Err(_)) | Err(_) => return internal(),
+    };
     let Some(row) = row else {
         return not_found();
     };
@@ -567,6 +577,16 @@ async fn lookup(
         last_seen_unix_ms: row.last_seen_unix_ms,
     })
     .into_response()
+}
+
+/// Mirrors `/devices` tenant isolation without turning an ID's existence into
+/// an oracle: cross-tenant and unavailable lookups all use the same 404.
+fn lookup_allowed(caller: &DeviceRecord, row: &LookupRow, has_accounts: bool) -> bool {
+    match row.account_id {
+        Some(account_id) => caller.account_id == Some(account_id),
+        None if !has_accounts => true,
+        None => caller.id == row.device_id,
+    }
 }
 
 /// GET /api/v1/devices — lists visible devices with strict tenant isolation

@@ -8,11 +8,19 @@ use windows_sys::Win32::System::Threading::{
 // The pseudo-handle denotes the calling thread, so a guard must never
 // migrate. In particular, Tokio reuses its blocking threads after capture.
 #[must_use]
-pub(crate) struct PriorityGuard(i32, PhantomData<*mut ()>);
+pub struct PriorityGuard(i32, PhantomData<*mut ()>);
 
 impl PriorityGuard {
-    pub(crate) fn audio() -> Option<Self> {
+    /// Scope to a single blocking video operation. An already elevated
+    /// caller keeps its priority and nested waits leave the outer guard in charge.
+    pub fn video() -> Option<Self> {
         Self::raise(THREAD_PRIORITY_ABOVE_NORMAL)
+    }
+
+    pub(crate) fn audio() -> Option<Self> {
+        // Short capture polls and playout deadlines must outrank CPU-heavy
+        // video work. This is a scoped, non-realtime thread priority.
+        Self::raise(windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST)
     }
 
     #[cfg(feature = "testutil")]
@@ -54,6 +62,24 @@ impl Drop for PriorityGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_encode_restores_worker_priority_after_a_nested_gpu_wait() {
+        let current = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let before = current();
+        assert_ne!(before, i32::MAX);
+        let encode = || -> Result<(), &'static str> {
+            let _encode = PriorityGuard::video();
+            let during = current();
+            assert_eq!(during, before.max(THREAD_PRIORITY_ABOVE_NORMAL));
+            assert!(PriorityGuard::video().is_none());
+            assert_eq!(current(), during);
+            Err("display lost")
+        };
+        assert_eq!(encode(), Err("display lost"));
+        assert_eq!(current(), before);
+    }
+
     #[test]
     fn capture_restores_the_priority_of_a_reusable_worker() {
         // SAFETY: both calls operate on the current thread only.
@@ -63,7 +89,11 @@ mod tests {
         {
             let _guard = PriorityGuard::audio();
             let raised = current();
-            assert_eq!(raised, before.max(THREAD_PRIORITY_ABOVE_NORMAL));
+            assert_eq!(
+                raised,
+                before.max(windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST)
+            );
+            assert!(PriorityGuard::video().is_none());
             assert!(PriorityGuard::audio().is_none());
             assert_eq!(current(), raised);
         }

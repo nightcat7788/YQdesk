@@ -29,7 +29,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D11::{
@@ -77,6 +76,8 @@ struct TextureSlot {
 }
 
 struct PoolState {
+    generation: u64,
+    frame_seq: u64,
     next_slot_id: u32,
     width: u32,
     height: u32,
@@ -91,6 +92,8 @@ struct PoolState {
 impl Default for PoolState {
     fn default() -> Self {
         Self {
+            generation: 0,
+            frame_seq: 0,
             next_slot_id: 1,
             width: 0,
             height: 0,
@@ -102,6 +105,13 @@ impl Default for PoolState {
 }
 
 impl PoolState {
+    fn check_generation(&self, generation: u64) -> Result<(), PlatformError> {
+        if self.generation != generation {
+            return Err(PlatformError::Other("retired video presenter".into()));
+        }
+        Ok(())
+    }
+
     fn alloc_slot_id(&mut self) -> u32 {
         let id = self.next_slot_id;
         self.next_slot_id = self.next_slot_id.wrapping_add(1).max(1);
@@ -195,7 +205,6 @@ pub struct FlutterSurfacePool {
     state: Mutex<PoolState>,
     callback: Mutex<CallbackState>,
     rendered: Mutex<VecDeque<(u64, u64)>>,
-    frame_seq: AtomicU64,
 }
 
 impl Default for FlutterSurfacePool {
@@ -213,7 +222,6 @@ impl FlutterSurfacePool {
                 user_data: 0,
             }),
             rendered: Mutex::new(VecDeque::new()),
-            frame_seq: AtomicU64::new(0),
         }
     }
 
@@ -284,6 +292,7 @@ impl FlutterSurfacePool {
     pub fn clear_active(&self) {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.generation = state.generation.wrapping_add(1);
             state.slots = std::array::from_fn(|_| None);
             state.latest_ready = None;
             state.width = 0;
@@ -295,14 +304,14 @@ impl FlutterSurfacePool {
             .clear();
     }
 
-    /// Current `(frame_seq, width, height)` for UI telemetry snapshots.
+    /// Preallocated slots and failed conversions are not published frames.
+    /// Read the counter and dimensions in the same critical section as publish.
     pub fn frame_metrics(&self) -> (u64, u32, u32) {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        (
-            self.frame_seq.load(Ordering::Acquire),
-            state.width,
-            state.height,
-        )
+        if state.latest_ready.is_none() {
+            return (0, 0, 0);
+        }
+        (state.frame_seq, state.width, state.height)
     }
 
     /// Pops one `(submitted_ns, render_done_ns)` pair, oldest first.
@@ -315,6 +324,7 @@ impl FlutterSurfacePool {
 
     fn ensure_slots_and_pick_writable(
         &self,
+        generation: u64,
         device: &ID3D11Device,
         width: u32,
         height: u32,
@@ -323,6 +333,7 @@ impl FlutterSurfacePool {
         // an older frame and the next write needs a separate texture.
         let pending = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.check_generation(generation)?;
             if state.width == width && state.height == height && state.slots[0].is_some() {
                 // Zero is reserved by alloc_slot_id and never checked out.
                 let ids = state
@@ -362,6 +373,7 @@ impl FlutterSurfacePool {
         };
         if let Some(idx) = pending {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.check_generation(generation)?;
             if state.width == width && state.height == height && state.slots[0].is_some() {
                 slot.slot_id = state.alloc_slot_id();
                 let result = (idx, slot.slot_id, slot.texture.clone());
@@ -376,6 +388,7 @@ impl FlutterSurfacePool {
         // First frame or resize. Don't drop the old pool if allocation fails.
         let (texture, shared_handle) = allocate_shared_bgra(device, width, height)?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.check_generation(generation)?;
         slot.slot_id = state.alloc_slot_id();
         let result = (0, slot.slot_id, slot.texture.clone());
         state.slots = std::array::from_fn(|_| None);
@@ -394,24 +407,26 @@ impl FlutterSurfacePool {
         Ok(result)
     }
 
-    fn publish_slot(&self, idx: usize, slot_id: u32, submitted_ns: u64) {
-        let published = {
+    fn publish_slot(
+        &self,
+        generation: u64,
+        idx: usize,
+        slot_id: u32,
+        submitted_ns: u64,
+    ) -> Result<(), PlatformError> {
+        {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.check_generation(generation)?;
             if let Some(slot) = state.slots[idx].as_mut()
                 && slot.slot_id == slot_id
             {
                 slot.submitted_ns = submitted_ns;
                 state.latest_ready = Some(idx);
-                true
+                state.frame_seq = state.frame_seq.wrapping_add(1).max(1);
             } else {
-                false
+                return Err(PlatformError::Other("retired video slot".into()));
             }
-        };
-
-        if !published {
-            return;
         }
-        self.frame_seq.fetch_add(1, Ordering::Release);
 
         // Copy callback out before invoking so a re-entrant acquire cannot deadlock.
         let (cb, user_data) = {
@@ -425,12 +440,14 @@ impl FlutterSurfacePool {
                 func(user_data as *mut c_void);
             }
         }
+        Ok(())
     }
 }
 
 /// [`Presenter`] implementation that converts decoded NV12 frames into the
 /// shared [`FlutterSurfacePool`]'s quad-buffered BGRA8 DXGI shared textures.
 pub struct FlutterDxgiPresenter {
+    generation: u64,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     gpu_sync: GpuSync,
@@ -448,13 +465,23 @@ impl FlutterDxgiPresenter {
         initial_width: u32,
         initial_height: u32,
     ) -> Result<Self, PlatformError> {
+        let generation = pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation;
         let converter = ColorConverter::new(gpu)?;
         let gpu_sync = GpuSync::new(&gpu.device)?;
         if initial_width > 0 && initial_height > 0 {
-            let _ =
-                pool.ensure_slots_and_pick_writable(&gpu.device, initial_width, initial_height)?;
+            let _ = pool.ensure_slots_and_pick_writable(
+                generation,
+                &gpu.device,
+                initial_width,
+                initial_height,
+            )?;
         }
         Ok(Self {
+            generation,
             device: gpu.device.clone(),
             context: gpu.context.clone(),
             gpu_sync,
@@ -478,9 +505,12 @@ impl Presenter for FlutterDxgiPresenter {
             ));
         }
 
-        let (idx, slot_id, dst_tex) =
-            self.pool
-                .ensure_slots_and_pick_writable(&self.device, width, height)?;
+        let (idx, slot_id, dst_tex) = self.pool.ensure_slots_and_pick_writable(
+            self.generation,
+            &self.device,
+            width,
+            height,
+        )?;
 
         match desc.Format {
             DXGI_FORMAT_NV12 => {
@@ -502,7 +532,8 @@ impl Presenter for FlutterDxgiPresenter {
         self.gpu_sync.flush_and_wait(&self.context)?;
 
         let submitted_ns = monotonic_ns();
-        self.pool.publish_slot(idx, slot_id, submitted_ns);
+        self.pool
+            .publish_slot(self.generation, idx, slot_id, submitted_ns)?;
         Ok(submitted_ns)
     }
 
@@ -549,6 +580,29 @@ mod tests {
     }
 
     #[test]
+    fn fresh_allocation_never_inherits_a_published_frame_after_reset() {
+        let pool = FlutterSurfacePool::new();
+        {
+            let mut state = pool.state.lock().unwrap();
+            state.frame_seq = 19;
+            state.width = 800;
+            state.height = 600;
+            state.latest_ready = Some(0);
+        }
+        assert_eq!(pool.frame_metrics(), (19, 800, 600));
+        pool.clear_active();
+        {
+            let mut state = pool.state.lock().unwrap();
+            state.width = 1920;
+            state.height = 1080;
+        }
+        assert_eq!(pool.frame_metrics(), (0, 0, 0));
+        assert!(pool.publish_slot(0, 0, 1, 42).is_err());
+        assert!(pool.publish_slot(1, 0, 1, 42).is_err());
+        assert_eq!(pool.frame_metrics(), (0, 0, 0));
+    }
+
+    #[test]
     fn dxgi_pool_grows_only_for_in_flight_frames_and_resets_on_resize() {
         let Ok(gpu) = crate::gpu::pick_render_gpu() else {
             eprintln!("DXGI hardware unavailable");
@@ -558,9 +612,9 @@ mod tests {
         let count = || pool.state.lock().unwrap().slots.iter().flatten().count();
         let produce = |width| {
             let (idx, id, _) = pool
-                .ensure_slots_and_pick_writable(&gpu.device, width, 128)
+                .ensure_slots_and_pick_writable(0, &gpu.device, width, 128)
                 .unwrap();
-            pool.publish_slot(idx, id, 42);
+            pool.publish_slot(0, idx, id, 42).unwrap();
             id
         };
         let first = produce(128);
@@ -580,6 +634,20 @@ mod tests {
             pool.release_surface(id, 42);
         }
         assert!(pool.state.lock().unwrap().acquired_keeps.is_empty());
+        let previous = pool.frame_metrics().0;
+        pool.clear_active();
+        assert!(
+            pool.ensure_slots_and_pick_writable(0, &gpu.device, 256, 128)
+                .is_err()
+        );
+        let (idx, id, _) = pool
+            .ensure_slots_and_pick_writable(1, &gpu.device, 256, 128)
+            .unwrap();
+        assert_eq!(pool.frame_metrics(), (0, 0, 0));
+        assert!(pool.publish_slot(0, idx, id, 55).is_err());
+        assert_eq!(pool.frame_metrics(), (0, 0, 0));
+        pool.publish_slot(1, idx, id, 56).unwrap();
+        assert_eq!(pool.frame_metrics(), (previous + 1, 256, 128));
     }
 
     #[test]

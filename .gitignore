@@ -2,6 +2,15 @@
 /dist/
 /.agents/
 /vendor/gnb-win64/
+/vendor/gnb-win64-1.7.0/
+/vendor/gnb-win64-1.7.0-winthreads/
+/vendor/opengnb/
+/vendor/gnb/
+/private/gnb/
+**/[Oo]pen[Gg][Nn][Bb]*.zip
+**/*GNB*Windows*.zip
+**/gnb/src/
+**/gnb/libs/
 *.pdb
 /app_flutter/.dart_tool/
 /app_flutter/build/

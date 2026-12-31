@@ -379,7 +379,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.byKey(const Key('device_lan_badge_619204831')), findsOneWidget);
-      expect(find.text('局域网可用'), findsNWidgets(2));
+      expect(find.text('局域网已发现'), findsNWidgets(2));
       expect(find.text('在线'), findsNWidgets(2));
       expect(find.text('QUIC · 低延迟就绪'), findsNothing);
       expect(find.text('192.168.31.108'), findsOneWidget);

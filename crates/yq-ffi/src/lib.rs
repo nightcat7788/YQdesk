@@ -22,7 +22,7 @@ pub use doctor_host::run_headless_doctor;
 pub use state::friendly_connect_error;
 mod controlled_host;
 mod controller_host;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod controller_media;
 mod diag_bundle;
 mod doctor_host;
@@ -30,10 +30,13 @@ mod file_host;
 mod file_resume;
 mod folder_stage;
 mod gamepad_host;
+mod gnb_budget;
 mod gnb_dial;
 pub mod gnb_host;
 mod input_sink;
 mod intranet;
+#[cfg(any(target_os = "macos", test))]
+mod mac_controller;
 mod mac_desktop;
 #[cfg(target_os = "macos")]
 mod mac_host;
@@ -1803,6 +1806,31 @@ pub(crate) mod tests {
                 "set_video_paused(false) never cleared headlessFiles"
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // A background pause is reversible without relabeling an existing
+        // desktop as a file-only session or changing its permission.
+        for (paused, seen) in [(true, &saw_pause_true), (false, &saw_pause_false)] {
+            seen.store(false, Ordering::Release);
+            assert_eq!(
+                dispatch_val(&serde_json::json!({ "op": "set_video_paused", "paused": paused }))["ok"],
+                true
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !seen.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "remote missed pause={paused}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let st: serde_json::Value =
+                serde_json::from_str(&take_c_string(unsafe { yq_ffi_get_state_json() })).unwrap();
+            assert_eq!(st["session"]["phase"], "connected");
+            assert_eq!(st["session"]["headlessFiles"], false);
+            assert_eq!(st["session"]["headlessTerminal"], false);
+            assert_eq!(st["session"]["fileSupported"], true);
+            assert_eq!(st["session"]["readOnly"], false);
+            if paused {
+                assert_eq!(st["session"]["frameSeq"], 0);
+            }
         }
 
         assert_eq!(

@@ -109,6 +109,7 @@ pub struct RatioController {
     ratio: FecRatio,
     quiet_since_ns: Option<u64>,
     last_climb_ns: Option<u64>,
+    recent_holes: u64,
 }
 
 /// One rung of quiet time costs this many nanoseconds.
@@ -128,6 +129,7 @@ impl RatioController {
             ratio: FecRatio::ZERO,
             quiet_since_ns: None,
             last_climb_ns: None,
+            recent_holes: 0,
         }
     }
 
@@ -137,6 +139,19 @@ impl RatioController {
             // and the quiet clock exactly where they are.
             return self.ratio;
         }
+        // Several isolated holes in successive 100 ms reports cost as
+        // many reference pictures as a single burst. Count them only on
+        // the lowest rung and while there is room to send parity.
+        if self.ratio != FecRatio(1)
+            || r.backlog_frames > LOW_BACKLOG_FRAMES
+            || self
+                .last_climb_ns
+                .is_none_or(|last| r.now_ns.saturating_sub(last) > 1_000_000_000)
+        {
+            self.recent_holes = 0;
+        } else {
+            self.recent_holes = self.recent_holes.saturating_add(r.late_holed_delta);
+        }
         if r.late_holed_delta > 0 {
             self.quiet_since_ns = Some(r.now_ns);
             // Climbing out of `ZERO` never waits for cooldown; from the first
@@ -145,7 +160,9 @@ impl RatioController {
             // rungs keep the 2 s anti-oscillation guard.
             let required_cooldown = if self.ratio == FecRatio::ZERO {
                 0
-            } else if self.ratio == FecRatio(1) && r.late_holed_delta >= BURST_HOLE_FRAMES {
+            } else if self.ratio == FecRatio(1)
+                && r.late_holed_delta.max(self.recent_holes) >= BURST_HOLE_FRAMES
+            {
                 FIRST_BURST_COOLDOWN_NS
             } else {
                 CLIMB_COOLDOWN_NS
@@ -345,10 +362,77 @@ impl FecCodec {
         shards: &mut [Option<Vec<u8>>],
     ) -> Result<(), FecError> {
         let codec = self.instance(k, m)?;
+        if k <= MAX_DATA_SHARDS
+            && m <= MAX_DATA_SHARDS
+            && shards.len() == k + m
+            && repair_single_data_shard(&codec, k, shards)
+        {
+            return Ok(());
+        }
         codec
             .reconstruct_data(shards)
             .map_err(|e| FecError::Codec(e.to_string()))
     }
+}
+
+/// One missing data shard needs only a single available parity row. Avoid
+/// inverting and caching a full k-by-k decode matrix for each lost index.
+/// Ask the same codec to encode unit vectors so this stays independent of
+/// its choice of generator matrix. Malformed and multi-loss inputs retain
+/// the library's normal validation and reconstruction.
+fn repair_single_data_shard(codec: &ReedSolomon, k: usize, shards: &mut [Option<Vec<u8>>]) -> bool {
+    use reed_solomon_erasure::galois_8::{div, mul, mul_slice, mul_slice_xor};
+    let (data, parity) = shards.split_at_mut(k);
+    let mut holes = data.iter().enumerate().filter(|(_, s)| s.is_none());
+    let Some((lost, _)) = holes.next() else {
+        return false;
+    };
+    if holes.next().is_some() {
+        return false;
+    }
+    let Some((row, check)) = parity
+        .iter()
+        .enumerate()
+        .find_map(|(i, v)| Some((i, v.as_ref()?)))
+    else {
+        return false;
+    };
+    let size = check.len();
+    if size == 0
+        || data
+            .iter()
+            .chain(parity.iter())
+            .flatten()
+            .any(|s| s.len() != size)
+    {
+        return false;
+    }
+
+    let mut basis = [[0_u8; MAX_DATA_SHARDS]; MAX_DATA_SHARDS];
+    for (i, unit) in basis[..k].iter_mut().enumerate() {
+        unit[i] = 1;
+    }
+    let mut rows = [[0_u8; MAX_DATA_SHARDS]; MAX_DATA_SHARDS];
+    if codec
+        .encode_sep(&basis[..k], &mut rows[..parity.len()])
+        .is_err()
+    {
+        return false;
+    }
+    let weights = &rows[row];
+    if weights[lost] == 0 {
+        return false;
+    }
+    let inverse = div(1, weights[lost]);
+    let mut repaired = vec![0; size];
+    mul_slice(inverse, check, &mut repaired);
+    for (&weight, shard) in weights.iter().zip(data.iter()) {
+        if let Some(bytes) = shard {
+            mul_slice_xor(mul(weight, inverse), bytes, &mut repaired);
+        }
+    }
+    data[lost] = Some(repaired);
+    true
 }
 
 /// Sample the existing LRU counter on the session's maintenance tick.
@@ -406,6 +490,39 @@ impl Default for FecCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_missing_data_shard_uses_any_surviving_parity_row() {
+        for (k, m) in [(1, 1), (4, 2), (13, 4), (64, 16)] {
+            let codec = ReedSolomon::new(k, m).unwrap();
+            let mut shards: Vec<Vec<u8>> = (0..k + m)
+                .map(|i| (0..259).map(|j| (i * 79 + j * 31) as u8).collect())
+                .collect();
+            codec.encode(&mut shards).unwrap();
+            for (lost, row) in [(0, m - 1), (k / 2, 0), (k - 1, m / 2)] {
+                let mut input: Vec<_> = shards
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| ((i < k && i != lost) || i == k + row).then(|| s.clone()))
+                    .collect();
+                assert!(repair_single_data_shard(&codec, k, &mut input));
+                for (i, shard) in input.iter().enumerate() {
+                    assert_eq!(
+                        shard.as_ref(),
+                        (i < k || i == k + row).then_some(&shards[i])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_loss_does_not_bypass_inconsistent_parity_validation() {
+        let codec = FecCodec::new();
+        let mut input = vec![None, Some(vec![1; 3]), Some(vec![2; 3]), Some(vec![3; 2])];
+        assert!(codec.reconstruct_data(2, 2, &mut input).is_err());
+        assert!(input[0].is_none());
+    }
 
     #[test]
     fn borrowed_data_produces_the_original_parity_across_size_changes() {
@@ -553,6 +670,27 @@ mod tests {
             FecRatio(0)
         );
         assert_eq!(c2.step(&report(500, 1, 0, 0, true)), FecRatio(1));
+    }
+
+    #[test]
+    fn spread_out_holes_only_accelerate_the_first_rung_without_pressure() {
+        for (middle_backlog, expected) in [(0, 2), (3, 1)] {
+            let mut c = RatioController::new();
+            for (ms, backlog) in [(0, 0), (100, 0), (200, middle_backlog)] {
+                assert_eq!(
+                    c.step(&report(ms * 1_000_000, 1, 0, backlog, true)),
+                    FecRatio(1)
+                );
+            }
+            assert_eq!(
+                c.step(&report(300_000_000, 1, 0, 0, true)),
+                FecRatio(expected)
+            );
+        }
+        let mut c = RatioController::new();
+        for ms in [0, 500, 900, 1200] {
+            assert_eq!(c.step(&report(ms * 1_000_000, 1, 0, 0, true)), FecRatio(1));
+        }
     }
 
     #[test]

@@ -249,6 +249,13 @@ async fn audio_flows_end_to_end_over_a_clean_pair() {
     )
     .await;
 
+    eprintln!(
+        "clean delivery: sent={:?} received={:?} offset_ns={:?} writes={}",
+        run.sent,
+        run.stats,
+        run.offset,
+        run.writes.len()
+    );
     assert_eq!(
         run.sent.frames_sent,
         u64::from(FRAMES),
@@ -283,6 +290,20 @@ async fn audio_flows_end_to_end_over_a_clean_pair() {
     }
     latencies.sort_unstable();
     let p50 = latencies[latencies.len() / 2];
+    eprintln!(
+        "audio clean: p50_us={} underflows={} late={} played={} writes={} behind_p50_ms={:?} max_write_gap_us={}",
+        p50 / 1_000,
+        run.stats.underflows,
+        run.stats.dropped_late,
+        run.stats.played,
+        run.writes.len(),
+        run.stats.behind_ms_p50,
+        run.writes
+            .windows(2)
+            .map(|w| w[1].0.saturating_sub(w[0].0) / 1_000)
+            .max()
+            .unwrap_or(0),
+    );
     #[cfg(not(debug_assertions))]
     assert!(
         p50 <= 60_000_000,
@@ -354,6 +375,23 @@ async fn under_two_percent_loss_the_audio_stays_within_the_m10_bounds() {
     let audio_losses = run.sent.frames_sent - run.stats.played
         + run.stats.concealed_dup
         + run.stats.concealed_wire_plc;
+    eprintln!("audio loss breakdown: {:?}", run.stats);
+    let max_write_gap_us = run
+        .writes
+        .windows(2)
+        .map(|w| w[1].0.saturating_sub(w[0].0) / 1_000)
+        .max()
+        .unwrap_or(0);
+    eprintln!(
+        "audio 2%: behind_p50_ms={:?} underflows={} late={} played={} losses={} covered={} max_write_gap_us={}",
+        run.stats.behind_ms_p50,
+        run.stats.underflows,
+        run.stats.dropped_late,
+        run.stats.played,
+        audio_losses,
+        run.stats.concealed_dup + run.stats.concealed_wire_plc + run.stats.concealed_plc,
+        max_write_gap_us
+    );
     assert!(
         audio_losses >= 4,
         "the window lost only {audio_losses} audio frames; the 2% profile did not exercise loss \

@@ -210,7 +210,13 @@ impl UiHandoff {
 /// 主控端的中继模式跟着票据走：票据带中继地址就从默认（公共中继）端点拨号；
 /// 不带就从禁用中继的端点拨号——被控端 `--relay disabled` 时主控端不触网。
 pub fn relay_mode_for(ticket: &Ticket) -> RelayOpt {
-    if ticket.addr.relay_urls().next().is_some() {
+    relay_mode_for_addr(&ticket.addr)
+}
+
+// Directory replies with only direct addresses must not wait for a public
+// relay to come online before trying a reachable local endpoint.
+fn relay_mode_for_addr(addr: &iroh::EndpointAddr) -> RelayOpt {
+    if addr.relay_urls().next().is_some() {
         RelayOpt::Default
     } else {
         RelayOpt::Disabled
@@ -810,7 +816,7 @@ pub(crate) async fn controller_flow_with_connected(
                 return Err(AppError::Startup("对方没有可连接的地址".into()));
             };
             let password = code.clone().filter(|code| !code.trim().is_empty());
-            (RelayOpt::Default, Dial::Addr(addr, password))
+            (relay_mode_for_addr(&addr), Dial::Addr(addr, password))
         }
         ConnectTarget::Lan { device, code } => lan_dial(device, code.as_deref())?,
     };
@@ -1626,6 +1632,17 @@ mod tests {
     use center::display_row;
     use slint::Model as _;
     use yq_core::protocol::{DisplayEntry, DisplayInfo};
+
+    #[test]
+    fn direct_directory_addresses_do_not_require_public_relay_startup() {
+        for socket in ["127.0.0.1:48120", "192.168.1.20:48120", "10.199.0.2:48120"] {
+            let addr = iroh::EndpointAddr::from_parts(
+                iroh::SecretKey::generate().public(),
+                [iroh::TransportAddr::Ip(socket.parse().unwrap())],
+            );
+            assert_eq!(relay_mode_for_addr(&addr), RelayOpt::Disabled);
+        }
+    }
 
     /// 两台合成显示器：display 0（3072×1920 @150 %，原点）与 display 1
     /// （1920×1080 @100 %，位于 (3072,0)）。

@@ -33,9 +33,7 @@ use crate::auth_store::{
 use crate::controlled_host::{
     ControlledBridge, ControlledHostOptions, spawn_controlled_host_with_options,
 };
-use crate::state::{
-    AppState, SecuritySnapshot, format_auth_summary, local_host_name, refresh_to_mode, unix_ms_now,
-};
+use crate::state::{AppState, SecuritySnapshot, format_auth_summary, refresh_to_mode, unix_ms_now};
 
 pub const SERVICE_NAME: &str = "YQdeskService";
 pub const SERVICE_DISPLAY_NAME: &str = "YQdesk 无人值守远程服务";
@@ -81,6 +79,9 @@ pub struct ServiceGnbStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStatusFile {
+    /// Older agents do not advertise bounded GNB discovery. Never infer it from uptime.
+    #[serde(default)]
+    pub bounded_gnb_probes: bool,
     pub running: bool,
     pub pid: u32,
     pub console_session_id: u32,
@@ -104,6 +105,7 @@ pub struct ServiceStatusFile {
 impl Default for ServiceStatusFile {
     fn default() -> Self {
         Self {
+            bounded_gnb_probes: false,
             running: false,
             pid: 0,
             console_session_id: 0,
@@ -417,7 +419,7 @@ pub fn build_service_action_args(action: ServiceAction, data_dir: &Path) -> Stri
 }
 
 /// Builds the argument string passed to `yq-service.exe` via `ShellExecuteExW`,
-/// forwarding `--owner-sid <SID>` on `install` and `sync` so the unelevated
+/// forwarding `--owner-sid <SID>` on `install` and `sync-config` so the unelevated
 /// desktop user retains explicit DACL access to `owner_code.json` and
 /// `owner_control.json` even when UAC elevates under a different admin account.
 pub fn build_service_action_args_with_owner(
@@ -434,7 +436,9 @@ pub fn build_service_action_args_with_owner(
         .unwrap_or_default();
     match action {
         ServiceAction::Install => format!("install --seed-from {quoted_dir}{sid_suffix}"),
-        ServiceAction::Sync => format!("sync --seed-from {quoted_dir}{sid_suffix}"),
+        // A pre-split helper rejects this verb instead of copying portable
+        // binaries over a newer installation during a settings change.
+        ServiceAction::Sync => format!("sync-config --seed-from {quoted_dir}{sid_suffix}"),
         ServiceAction::Start => "start".to_owned(),
         ServiceAction::Stop => "stop".to_owned(),
         ServiceAction::Uninstall => "uninstall".to_owned(),
@@ -597,6 +601,43 @@ struct GuiAccess {
     pending_service_change: Option<(bool, std::time::Instant)>,
 }
 
+/// One SCM/heartbeat observation drives both endpoint ownership and the
+/// first UI snapshot. Owner credentials are read only when publishing it.
+pub(crate) struct ServiceProbe {
+    scm: ScmQueryResult,
+    status: Option<ServiceStatusFile>,
+    binary_found: bool,
+}
+
+impl ServiceProbe {
+    pub(crate) fn read(root: &Path) -> Self {
+        Self::read_with_binary(root, find_service_binary().is_some())
+    }
+
+    pub(crate) fn read_with_binary(root: &Path, binary_found: bool) -> Self {
+        let scm = query_scm_service_status();
+        let status = if scm.supported && scm.running {
+            read_service_status(root).filter(|st| is_status_fresh(st, unix_ms_now()))
+        } else {
+            None
+        };
+        Self {
+            scm,
+            status,
+            binary_found,
+        }
+    }
+
+    pub(crate) fn delegated(&self, now: u64) -> bool {
+        self.scm.supported
+            && self.scm.running
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|st| is_status_fresh(st, now))
+    }
+}
+
 /// Coordinates GUI controlled-host delegation, 1-second SCM/status watching,
 /// and UAC-elevated service lifecycle actions.
 pub struct ServiceCoordinator {
@@ -624,6 +665,32 @@ impl ServiceCoordinator {
         delegated_tx: watch::Sender<bool>,
         initial_delegated: bool,
     ) -> Arc<Self> {
+        let probe = ServiceProbe::read(&status_root);
+        Self::spawn_with_probe(
+            rt_handle,
+            data_dir,
+            status_root,
+            state,
+            controlled,
+            auth_state,
+            delegated_tx,
+            initial_delegated,
+            probe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_probe(
+        rt_handle: &tokio::runtime::Handle,
+        data_dir: PathBuf,
+        status_root: PathBuf,
+        state: Arc<AppState>,
+        controlled: Arc<ControlledBridge>,
+        auth_state: Arc<FfiAuthState>,
+        delegated_tx: watch::Sender<bool>,
+        initial_delegated: bool,
+        probe: ServiceProbe,
+    ) -> Arc<Self> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let choice = {
             let s = state.lock();
@@ -645,30 +712,23 @@ impl ServiceCoordinator {
             shutdown_tx,
         });
 
-        if initial_delegated {
-            // Show the owner's actual access status from the first FFI snapshot.
-            coord.refresh_once();
-        }
+        coord.publish_probe(probe);
         let watcher_coord = Arc::clone(&coord);
         rt_handle.spawn(async move {
-            // Delegation already received a synchronous first poll. Keep
-            // the immediate probe for every other startup.
+            // Startup already provided the first observation, even when
+            // the service is absent. Avoid waking a blocking worker twice.
             let mut ticker = tokio::time::interval_at(
                 tokio::time::Instant::now() + WATCHER_POLL_INTERVAL,
                 WATCHER_POLL_INTERVAL,
             );
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut already_polled = initial_delegated;
             loop {
-                if already_polled {
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = ticker.tick() => {}
-                    }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = ticker.tick() => {}
                 }
                 let c = Arc::clone(&watcher_coord);
                 let _ = tokio::task::spawn_blocking(move || c.refresh_once()).await;
-                already_polled = true;
             }
         });
 
@@ -777,19 +837,23 @@ impl ServiceCoordinator {
     /// Performs one synchronous poll of SCM, sibling binary existence,
     /// `service_status.json`, and `owner_code.json`.
     pub fn refresh_once(&self) {
-        let scm = query_scm_service_status();
-        let binary_found = find_service_binary().is_some();
-        // Only an active service can supply an owner code. Never touch
-        // credentials for a stopped service or a missing/stale heartbeat.
-        let status_file = if scm.supported && scm.running {
-            read_service_status(&self.status_root).filter(|st| is_status_fresh(st, unix_ms_now()))
+        self.publish_probe(ServiceProbe::read(&self.status_root));
+    }
+
+    fn publish_probe(&self, probe: ServiceProbe) {
+        // The heartbeat can expire between reading it and applying it.
+        let owner_code = if probe.delegated(unix_ms_now()) {
+            read_owner_code(&self.status_root)
         } else {
             None
         };
-        let owner_code = status_file
-            .as_ref()
-            .and_then(|_| read_owner_code(&self.status_root));
-        self.apply_snapshot(scm, binary_found, status_file, owner_code, unix_ms_now());
+        self.apply_snapshot(
+            probe.scm,
+            probe.binary_found,
+            probe.status,
+            owner_code,
+            unix_ms_now(),
+        );
     }
 
     /// Applies an observed SCM + status snapshot onto GUI state and pauses or
@@ -1183,11 +1247,6 @@ pub async fn run_headless_service_agent_async(
         unix_ms_now(),
     ));
 
-    let device_name = if settings.device_alias.trim().is_empty() {
-        local_host_name()
-    } else {
-        settings.device_alias.trim().to_owned()
-    };
     let device_id = settings
         .short_id
         .as_deref()
@@ -1198,10 +1257,13 @@ pub async fn run_headless_service_agent_async(
 
     let state = Arc::new(AppState::default());
     state.update(|s| {
-        s.device_name = device_name;
+        // Retain the live host and health already sampled by AppState.
+        let alias = settings.device_alias.trim();
+        if !alias.is_empty() {
+            alias.clone_into(&mut s.device_name);
+        }
         s.device_id = device_id;
         s.device_code = auth_state.current_code();
-        s.device_health = crate::service_ipc::collect_local_health();
         s.allow_remote = initial_allow;
         s.being_controlled = false;
         s.auth_summary = format_auth_summary(
@@ -1269,10 +1331,12 @@ pub async fn run_headless_service_agent_async(
         initial_overlay,
     );
     drop(initial_ctrl);
-    let mut ticker = tokio::time::interval(AGENT_STATUS_INTERVAL);
+    // Every pass processes owner commands and publishes a heartbeat. One
+    // clock at the faster cadence covers both without a duplicate file write
+    // every second. The first pass runs immediately, before waiting.
+    let period = AGENT_STATUS_INTERVAL.min(crate::service_ipc::OWNER_CONTROL_POLL_INTERVAL);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut ctrl_ticker = tokio::time::interval(crate::service_ipc::OWNER_CONTROL_POLL_INTERVAL);
-    ctrl_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let owner = crate::service_ipc::read_owner_control(&root_dir);
@@ -1290,12 +1354,13 @@ pub async fn run_headless_service_agent_async(
 
         // A fresh agent heartbeat must not renew a stale or replaced GNB sample.
         let now_ms = unix_ms_now();
-        let svc_gnb = read_service_gnb_status(&root_dir).filter(|sample| {
-            owner
-                .as_ref()
-                .and_then(|c| c.gnb.as_ref())
-                .is_some_and(|spec| crate::gnb_host::service_sample_matches(spec, sample, now_ms))
-        });
+        let svc_gnb = owner
+            .as_ref()
+            .and_then(|c| c.gnb.as_ref())
+            .and_then(|spec| {
+                read_service_gnb_status(&root_dir)
+                    .filter(|sample| crate::gnb_host::service_sample_matches(spec, sample, now_ms))
+            });
         if update_agent_network(&state, owner.as_ref(), svc_gnb.as_ref(), now_ms) {
             controlled.reload_presence();
         }
@@ -1305,6 +1370,7 @@ pub async fn run_headless_service_agent_async(
         let has_fixed_password = has_fixed_password(&private_dir);
         let snap = state.lock();
         let status = ServiceStatusFile {
+            bounded_gnb_probes: true,
             running: true,
             pid,
             console_session_id,
@@ -1348,7 +1414,6 @@ pub async fn run_headless_service_agent_async(
                     break;
                 }
             }
-            _ = ctrl_ticker.tick() => {}
             _ = ticker.tick() => {}
         }
     }
@@ -1361,6 +1426,7 @@ pub async fn run_headless_service_agent_async(
 
     let snap = state.snapshot();
     let stopped = ServiceStatusFile {
+        bounded_gnb_probes: false,
         running: false,
         pid,
         console_session_id,
@@ -1492,9 +1558,35 @@ mod tests {
     }
 
     #[test]
+    fn startup_probe_must_still_be_fresh_when_published() {
+        let mut probe = ServiceProbe {
+            binary_found: true,
+            scm: ScmQueryResult {
+                supported: true,
+                installed: true,
+                running: true,
+                state: "running",
+                pid: 101,
+            },
+            status: Some(ServiceStatusFile {
+                running: true,
+                updated_unix_ms: 10_000,
+                ..Default::default()
+            }),
+        };
+        assert!(!probe.delegated(9_999));
+        assert!(probe.delegated(10_000));
+        assert!(probe.delegated(10_000 + STATUS_FRESHNESS_MS));
+        assert!(!probe.delegated(10_001 + STATUS_FRESHNESS_MS));
+        probe.scm.running = false;
+        assert!(!probe.delegated(10_000));
+    }
+
+    #[test]
     fn status_and_owner_code_roundtrip_and_freshness_window() {
         let dir = tempfile::tempdir().unwrap();
         let status = ServiceStatusFile {
+            bounded_gnb_probes: false,
             running: true,
             pid: 4321,
             console_session_id: 2,
@@ -1564,6 +1656,23 @@ mod tests {
         assert_eq!(
             build_service_action_args(ServiceAction::Stop, Path::new(r"C:\a")),
             "stop"
+        );
+    }
+
+    #[test]
+    fn settings_sync_requires_a_config_only_helper() {
+        let path = Path::new(r"C:\Users\Alice Smith\YQdesk");
+        assert_eq!(
+            build_service_action_args_with_owner(
+                ServiceAction::Sync,
+                path,
+                Some("S-1-5-21-100-200-300-1001"),
+            ),
+            r#"sync-config --seed-from "C:\Users\Alice Smith\YQdesk" --owner-sid S-1-5-21-100-200-300-1001"#
+        );
+        assert_eq!(
+            build_service_action_args(ServiceAction::Sync, path),
+            r#"sync-config --seed-from "C:\Users\Alice Smith\YQdesk""#
         );
     }
 
@@ -1649,6 +1758,7 @@ mod tests {
             pid: 9001,
         };
         let fresh_status = ServiceStatusFile {
+            bounded_gnb_probes: false,
             running: true,
             pid: 9001,
             console_session_id: 1,

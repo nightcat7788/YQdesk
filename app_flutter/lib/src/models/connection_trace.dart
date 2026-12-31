@@ -157,8 +157,29 @@ class YqConnectionTrace {
     return null;
   }
 
+  // Older agents end a failed LAN dial with the unavailable GNB fallback.
+  // Only prefer a recorded dial failure, never a missing LAN address or an
+  // earlier attempt. Identity and authorization errors always take priority.
+  String? get lanDialFailureLabel {
+    final last = events.last;
+    if (last.stage != 'failed' ||
+        (last.reason != 'lan_failed' &&
+            last.reason?.startsWith('gnb_') != true)) {
+      return null;
+    }
+    return switch (failureOn(YqSessionRoute.lan)?.reason) {
+      'timeout' => '局域网直连超时',
+      'lan_failed' => '局域网直连失败',
+      _ => null,
+    };
+  }
+
   String get summary {
     final latest = events.last;
+    final lan = lanDialFailureLabel;
+    if (lan != null) {
+      return [lan, ?failureOn(YqSessionRoute.gnb)?.reasonLabel].join(' · ');
+    }
     if (latest.stage == 'failed' || latest.stage == 'cancelled') {
       return latest.description;
     }

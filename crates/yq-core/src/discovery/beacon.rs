@@ -442,6 +442,18 @@ pub async fn probe_unicast_addrs_filtered(
     timeout: Duration,
     local_id: Option<&EndpointId>,
 ) -> Vec<LanDevice> {
+    probe_unicast_addrs_guarded(addrs, port, timeout, local_id, || true).await
+}
+
+/// Stop a reserved batch if its route, lease or shutdown state changes while
+/// binding the socket or waiting for write readiness. No retry on another port.
+pub async fn probe_unicast_addrs_guarded(
+    addrs: &[Ipv4Addr],
+    port: u16,
+    timeout: Duration,
+    local_id: Option<&EndpointId>,
+    current: impl Fn() -> bool,
+) -> Vec<LanDevice> {
     if port == 0 || addrs.is_empty() {
         return Vec::new();
     }
@@ -484,7 +496,17 @@ pub async fn probe_unicast_addrs_filtered(
     };
 
     for &target in &targets {
-        let _ = socket.send_to(&wire, target).await;
+        loop {
+            if socket.writable().await.is_err() || !current() {
+                return Vec::new();
+            }
+            // No await between the route check and the actual send. A false
+            // readiness event must go through the guard again.
+            match socket.try_send_to(&wire, target) {
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                _ => break,
+            }
+        }
     }
 
     let deadline = Instant::now() + timeout;
@@ -516,6 +538,9 @@ pub async fn probe_unicast_addrs_filtered(
         }
     }
 
+    if !devices.is_empty() && !current() {
+        return Vec::new();
+    }
     devices
 }
 

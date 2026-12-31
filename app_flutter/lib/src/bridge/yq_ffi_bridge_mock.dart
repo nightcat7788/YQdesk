@@ -719,7 +719,9 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             readOnly: isReadOnly,
             signal: YqSignalLevel.good,
             sessionTime: '00:01',
-            hudTelemetry: '60 fps · $rttMs ms · H.265 DXGI',
+            hudTelemetry: defaultTargetPlatform == TargetPlatform.macOS
+                ? '60 fps · $rttMs ms · H.264 VideoToolbox'
+                : '60 fps · $rttMs ms · H.265 DXGI',
             hudRelay: false,
             width: 1920,
             height: 1080,
@@ -808,7 +810,6 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         return const YqCommandResult(ok: true);
 
       case 'disconnect_session':
-        _appliedDefaultsForSession = false;
         final resetRules = _state.portForwards
             .map((r) => r.copyWith(boundPort: 0, activeConns: 0))
             .toList(growable: false);
@@ -838,7 +839,14 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             .map((d) => d.copyWith(active: d.idLabel == targetId))
             .toList(growable: false);
         _state = _state.copyWith(
-          session: _state.session.copyWith(displays: updatedDisplays),
+          session: _state.session.copyWith(
+            displays: updatedDisplays,
+            frameSeq:
+                (defaultTargetPlatform == TargetPlatform.macOS ||
+                    defaultTargetPlatform == TargetPlatform.windows)
+                ? 0
+                : _state.session.frameSeq,
+          ),
         );
         return const YqCommandResult(ok: true);
 
@@ -909,6 +917,14 @@ extension _YqFfiBridgeMock on YqFfiBridge {
 
       case 'set_video_paused':
         final paused = cmd['paused'] == true;
+        if (desktopVisibility.waitingForFrame) {
+          // A window suspension keeps the current workbench. The simulated
+          // receiver must explicitly publish the next frame after resume.
+          if (paused) {
+            _state = _state.copyWith(session: _state.session.copyWith(frameSeq: 0));
+          }
+          return const YqCommandResult(ok: true);
+        }
         final keepHeadlessFiles = paused && _state.session.headlessFiles;
         final nextHeadlessTerminal = paused && !keepHeadlessFiles;
         _state = _state.copyWith(
@@ -1653,6 +1669,10 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       case 'service_sync':
         return _handleMockServiceOp(op);
 
+      case 'display_recovery_status':
+      case 'retry_display_recovery':
+        return mockDisplayRecovery?.call(op) ??
+            const YqCommandResult(ok: true, raw: {'supported': false});
       case 'vdd_refresh':
         final vdd = _state.vdd;
         if (vdd.busy) {

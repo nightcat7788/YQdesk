@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::debug;
 
+use super::archive::is_symlink_or_reparse;
 use super::fast_hash::{
     ULTRA_SEGMENT_BYTES, all_segments_verified, is_segment_verified, merge_segment_range,
     normalize_segment_ranges, segment_count, segment_range, verified_prefix_segments,
@@ -120,6 +121,33 @@ pub struct Sink {
     last_sidecar_flush: Instant,
 }
 
+/// Opens a transfer artifact without following a final-component symlink or
+/// Windows reparse point. The OS-level flag is required: a metadata precheck
+/// alone would leave a path-swap race between inspection and `open`.
+fn open_artifact(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x2_0000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x100;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
 impl Sink {
     /// Opens (or resumes) the part file for one standard `FileOffer`. A part
     /// file whose sidecar matches this offer's `(sha256, size)` is reused;
@@ -198,12 +226,7 @@ impl Sink {
             debug!(name = %meta.name, resume_offset, ultra_fast, "resuming part file");
             // No truncate: an existing part file keeps its bytes; the fresh
             // start below truncates explicitly with `set_len(0)`.
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&resumed.part_path)?;
+            let file = open_artifact(&resumed.part_path)?;
             if file.metadata()?.len() > meta.size {
                 file.set_len(meta.size)?;
             }
@@ -231,12 +254,7 @@ impl Sink {
         let part_path = receive_dir.join(format!("{}{PART_SUFFIX}", meta.name));
         let sidecar_path = receive_dir.join(format!("{}{SIDECAR_SUFFIX}", meta.name));
         debug!(name = %meta.name, size = meta.size, ultra_fast, "new part file");
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&part_path)?;
+        let file = open_artifact(&part_path)?;
         file.set_len(0)?;
         let mut sidecar_file = open_sidecar_file(&sidecar_path)?;
         write_sidecar_into(&mut sidecar_file, meta, &[], ultra_fast, &[])?;
@@ -525,6 +543,13 @@ pub(crate) fn remove_artifact_paths(part_path: &Path, sidecar_path: &Path) {
 /// ` (n)` name is tried, bounded; when the bound runs out the error is an
 /// honest `Io` and the part file stays for a later resume.
 pub fn publish_noclobber(part_path: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let source = fs::symlink_metadata(part_path)?;
+    if is_symlink_or_reparse(&source) || !source.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to publish a linked or non-file transfer artifact",
+        ));
+    }
     for n in 1..=PUBLISH_NAME_TRIES {
         let candidate = if n == 1 {
             name.to_string()
@@ -566,6 +591,12 @@ fn find_resumable(
         if !sidecar_path.to_string_lossy().ends_with(SIDECAR_SUFFIX) {
             continue;
         }
+        let Ok(sidecar_md) = fs::symlink_metadata(&sidecar_path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&sidecar_md) || !sidecar_md.is_file() {
+            continue;
+        }
         let Ok(bytes) = fs::read(&sidecar_path) else {
             continue;
         };
@@ -585,10 +616,10 @@ fn find_resumable(
         if part_path == sidecar_path {
             continue; // a planted `.part.yq.json` with nothing to strip
         }
-        let Ok(part_meta) = fs::metadata(&part_path) else {
+        let Ok(part_meta) = fs::symlink_metadata(&part_path) else {
             continue;
         };
-        if !part_meta.is_file() {
+        if is_symlink_or_reparse(&part_meta) || !part_meta.is_file() {
             continue;
         }
         let ceiling = part_meta.len().min(meta.size);
@@ -625,12 +656,7 @@ fn find_resumable(
 fn open_sidecar_file(path: &Path) -> std::io::Result<File> {
     // No truncate: `write_sidecar_into` seeks to zero, writes, and sets the
     // length itself, so a failed write cannot silently empty the sidecar.
-    File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    open_artifact(path)
 }
 
 /// Rewrites the sidecar in place via a persistent handle: seek to zero,
@@ -727,5 +753,37 @@ mod tests {
         sink.write_chunk(1, &[0xCC])
             .expect("coalescing chunk succeeds");
         assert_eq!(sink.ranges.len(), MAX_DISCRETE_RANGES - 1);
+    }
+
+    #[test]
+    fn linked_artifacts_never_redirect_fresh_writes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let receive = tmp.path().join("receive");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&receive).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for suffix in [PART_SUFFIX, SIDECAR_SUFFIX] {
+            let target = outside.join(format!("victim{suffix}"));
+            fs::write(&target, b"do-not-change").unwrap();
+            let link = receive.join(format!("report.bin{suffix}"));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            #[cfg(windows)]
+            if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+                // Symlink creation can require a privilege or Developer Mode.
+                return;
+            }
+            let meta = OfferMeta {
+                id: [9; 16],
+                name: "report.bin".into(),
+                size: 4,
+                sha256: [0; 32],
+                chunk_len: FILE_CHUNK_LEN,
+                streams: 1,
+            };
+            assert!(Sink::open(&receive, &meta).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"do-not-change");
+            fs::remove_file(link).unwrap();
+        }
     }
 }

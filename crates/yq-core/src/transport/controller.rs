@@ -70,9 +70,9 @@ use crate::protocol::{
     ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayEntry,
     DisplayInfo, FEATURE_FILE_TRANSFER, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind,
     MAX_VIDEO_FRAME_BYTES, MOVE_DATAGRAM_LEN, PROTOCOL_VERSION, PeerFeatures, RejectReason,
-    SHARD_HEADER_LEN, ShardHeader, StreamKind, VIDEO_PAYLOAD_STREAM_INIT_CAP, encode_move_datagram,
-    our_features, permission, read_clipboard, read_control, write_clipboard, write_control,
-    write_input,
+    SHARD_HEADER_LEN, ShardHeader, StreamKind, VIDEO_PAYLOAD_STREAM_INIT_CAP, VirtualDisplayMode,
+    encode_move_datagram, our_features, permission, read_clipboard, read_control, write_clipboard,
+    write_control, write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::controlled::{SessionError, ZERO_TOKEN};
@@ -298,6 +298,17 @@ pub enum PathKind {
     Relay,
     /// No path is selected, or it is neither direct nor relay.
     Unknown,
+}
+
+/// Persist the full display observation for late subscribers. The transient
+/// notice is only delivered live, never replayed during initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteDisplayState {
+    pub mode: VirtualDisplayMode,
+    pub driver_ready: bool,
+    pub active_display_id: u8,
+    pub width: u16,
+    pub height: u16,
 }
 
 /// The connection's own numbers for the statistics panel: which kind of path
@@ -701,6 +712,7 @@ pub async fn connect_controller_observed_within(
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let peer_features = Arc::new(AtomicU64::new(0));
     let last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>> = Arc::new(Mutex::new(None));
+    let (virtual_display_tx, last_virtual_display) = watch::channel(None);
     let agent_pending = Arc::new(AgentPendingMap::new());
     tokio::spawn(read_task(
         recv,
@@ -708,6 +720,7 @@ pub async fn connect_controller_observed_within(
         broadcast_tx.clone(),
         Arc::clone(&peer_features),
         Arc::clone(&last_display_list),
+        virtual_display_tx,
         Arc::clone(&agent_pending),
     ));
     tokio::spawn(write_task(control_rx, send));
@@ -739,7 +752,9 @@ pub async fn connect_controller_observed_within(
         clock,
         peer_features,
         last_display_list,
+        last_virtual_display,
         agent_pending,
+        video_restarting: AtomicBool::new(false),
         frame_rx: tokio::sync::Mutex::new(frame_rx),
         shard_rx: tokio::sync::Mutex::new(shard_rx),
         clipboard_rx: tokio::sync::Mutex::new(clipboard_rx),
@@ -824,6 +839,7 @@ async fn read_task(
     broadcast_tx: broadcast::Sender<ControlMessage>,
     peer_features: Arc<AtomicU64>,
     last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>>,
+    virtual_display_tx: watch::Sender<Option<RemoteDisplayState>>,
     agent_pending: Arc<AgentPendingMap>,
 ) {
     loop {
@@ -850,6 +866,27 @@ async fn read_task(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(displays.clone());
                 let _ = broadcast_tx.send(ControlMessage::DisplayList { displays });
+            }
+            Ok(
+                msg @ ControlMessage::VirtualDisplayState {
+                    mode,
+                    driver_ready,
+                    active_display_id,
+                    width,
+                    height,
+                    ..
+                },
+            ) => {
+                // Initial driver readiness may arrive before any subscribers.
+                // Keep persistent state only, never replay a transient notice.
+                virtual_display_tx.send_replace(Some(RemoteDisplayState {
+                    mode,
+                    driver_ready,
+                    active_display_id,
+                    width,
+                    height,
+                }));
+                let _ = broadcast_tx.send(msg);
             }
             Ok(ControlMessage::AgentResponseChunk {
                 request_id,
@@ -1223,11 +1260,14 @@ pub struct ControllerSession {
     /// delivered. `None` until one arrives; shared with the reader task
     /// behind an `Arc`.
     last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>>,
+    last_virtual_display: watch::Receiver<Option<RemoteDisplayState>>,
     /// Pending `AgentRequest` reassemblers (`agent_client::agent_call`).
     agent_pending: Arc<AgentPendingMap>,
     /// Video streams queued by the uni dispatcher, taken one at a time by
     /// [`next_frame_stream`](Self::next_frame_stream).
     frame_rx: tokio::sync::Mutex<mpsc::Receiver<FrameStream>>,
+    // Consumed by the next receiver only, never a normal display switch.
+    video_restarting: AtomicBool,
     /// FEC shard streams queued by the uni dispatcher, taken by
     /// [`next_shard_stream`](Self::next_shard_stream).
     shard_rx: tokio::sync::Mutex<mpsc::Receiver<ShardStream>>,
@@ -1277,6 +1317,16 @@ impl ControllerSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Latest virtual display mode and driver readiness. Read after subscribing
+    /// to control messages to cover announcements sent during connection setup.
+    pub fn last_virtual_display(&self) -> Option<(VirtualDisplayMode, bool)> {
+        self.last_display_state().map(|s| (s.mode, s.driver_ready))
+    }
+
+    pub fn last_display_state(&self) -> Option<RemoteDisplayState> {
+        *self.last_virtual_display.borrow()
     }
 
     /// Registry of in-flight `AgentRequest` chunk reassemblers for this session.
@@ -1477,6 +1527,35 @@ impl ControllerSession {
         Ok(self.shard_rx.lock().await.recv().await)
     }
 
+    /// Drop video queued for a retired receiver before requesting a fresh IDR.
+    /// Call after joining the receiver and before resuming the sender. Never
+    /// wait on an active reader or chase packets arriving during the drain.
+    /// Returns the number of frame and FEC stripe streams removed.
+    pub fn discard_queued_video(&self) -> usize {
+        fn drain<T>(
+            queue: &tokio::sync::Mutex<mpsc::Receiver<T>>,
+            stream: impl Fn(T) -> RecvStream,
+        ) -> usize {
+            let Ok(mut rx) = queue.try_lock() else {
+                return 0;
+            };
+            let mut discarded = 0;
+            for _ in 0..rx.len() {
+                let Ok(item) = rx.try_recv() else { break };
+                let _ = stream(item).stop(0u32.into());
+                discarded += 1;
+            }
+            discarded
+        }
+
+        self.video_restarting.store(true, Ordering::Release);
+        drain(&self.frame_rx, |f| f.recv) + drain(&self.shard_rx, |s| s.recv)
+    }
+
+    pub(crate) fn take_video_restart(&self) -> bool {
+        self.video_restarting.swap(false, Ordering::AcqRel)
+    }
+
     /// The current clock view: latest filtered offset and best round trip.
     pub fn clock(&self) -> ClockView {
         let sync = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1516,6 +1595,16 @@ impl ControllerSession {
         &self,
         custom_relay_host: Option<&str>,
     ) -> (ConnectionInfo, SelectedRoute) {
+        let (info, route, _) = self.connection_sample(custom_relay_host);
+        (info, route)
+    }
+
+    /// Received ACK progress is independent of the UI ticker. A repeated
+    /// RTT value can be fresh, but merely polling a quiet link cannot be.
+    pub fn connection_sample(
+        &self,
+        custom_relay_host: Option<&str>,
+    ) -> (ConnectionInfo, SelectedRoute, u64) {
         let (route, rtt_ms) = self.selected_route_and_rtt(custom_relay_host);
         let path = match route.kind {
             RouteKind::Lan | RouteKind::P2p | RouteKind::Gnb => PathKind::Direct,
@@ -1533,7 +1622,8 @@ impl ControllerSession {
             rtt_ms,
             lost_fraction,
         };
-        (info, route)
+        let ack_count = stats.frame_rx.acks.saturating_add(stats.frame_rx.path_acks);
+        (info, route, ack_count)
     }
 
     /// Transport classification only, without overlay peer evidence.

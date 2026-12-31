@@ -14,8 +14,8 @@ use tokio::sync::{Notify, watch};
 use yq_core::directory::{DeviceRow, DirectoryError};
 use yq_core::discovery::{
     self, BEACON_PORT, BeaconIdentity, LanDevice, LanMetadata, SERVICE_PORT_FALLBACK,
-    bind_beacon_responder, id_from_txt, id_hex_prefix, merge_lan_device_in_place,
-    pick_preferred_addr, probe_lan, probe_unicast_addrs_filtered,
+    beacon::probe_unicast_addrs_guarded, bind_beacon_responder, id_from_txt, id_hex_prefix,
+    merge_lan_device_in_place, pick_preferred_addr, probe_lan,
 };
 use yq_core::settings::{AccountPeersStore, SettingsStore};
 
@@ -30,12 +30,52 @@ use crate::state::{
 
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const ANNOUNCE_POLL: Duration = Duration::from_secs(2);
-const LAN_SCAN_INTERVAL: Duration = Duration::from_secs(8);
+fn registration_hint(err: &DirectoryError) -> &'static str {
+    match err {
+        DirectoryError::Status(401) => REGISTRATION_REFUSED_HINT,
+        DirectoryError::Status(403) => "目录服务器拒绝注册，请确认该账号或设备有注册权限。",
+        DirectoryError::Status(404) => "找不到注册接口，请核对目录地址和反向代理路径。",
+        DirectoryError::Status(429) => "注册请求过于频繁，请等待自动重试。",
+        DirectoryError::Status(500..=599) => "目录服务暂时不可用，请稍后重试或联系管理员。",
+        DirectoryError::Config(_) => "目录配置无效，请核对服务器地址。",
+        DirectoryError::Decode(_) => "无法识别目录响应，请检查服务版本与代理设置。",
+        DirectoryError::Http(reason) if reason == "timeout" => {
+            "注册请求超时，请检查网络和代理后重试。"
+        }
+        DirectoryError::Http(reason) if reason == "dns" => {
+            "无法解析目录域名，请核对域名和 DNS 设置。"
+        }
+        DirectoryError::Http(reason) if reason == "tls" => {
+            "无法建立安全连接，请检查服务器证书和本机时间。"
+        }
+        DirectoryError::Http(reason) if reason == "connect" => {
+            "无法建立连接，请核对目录服务是否运行及端口是否正确。"
+        }
+        _ => "注册失败，原因待确认。请运行网络诊断后重试。",
+    }
+}
+
+const LAN_SCAN_INTERVAL: Duration = crate::gnb_budget::INTERVAL;
 const LAN_DEVICE_TTL: Duration = Duration::from_secs(25);
 const LAN_UDP_PROBE_WINDOW: Duration = Duration::from_millis(600);
 const LAN_MDNS_BROWSE_WINDOW: Duration = Duration::from_millis(600);
 
 const STATUS_LAN_ACTIVE: &str = "局域网发现已开启：同网段设备可自动发现并凭验证码直连";
+
+// For loops that already do the initial work before waiting. An ordinary
+// interval starts with a ready tick and repeats the startup scan immediately.
+fn discovery_interval(period: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker
+}
+
+fn publish_discovery_status(state: &AppState, status: &str) {
+    let mut s = state.lock();
+    if s.discovery_status != status {
+        status.clone_into(&mut s.discovery_status);
+    }
+}
 
 fn is_overlay_peer(ip: IpAddr, peers: &[Ipv4Addr]) -> bool {
     matches!(ip.to_canonical(), IpAddr::V4(v4) if peers.contains(&v4))
@@ -92,8 +132,105 @@ impl CachedLanEntry {
     }
 }
 
+// This policy only limits background discovery on the fixed beacon port.
+// A user can still dial the authenticated peer, even when auto-refresh paused.
+const GNB_BATCH_LIMIT: usize = crate::gnb_budget::BATCH;
+const GNB_SILENT_LIMIT: u8 = 5;
+const GNB_PENDING_LIMIT: usize = crate::gnb_budget::OUTSTANDING;
+
+struct PendingProbe {
+    misses: u8,
+    next: Instant,
+    reserved: Option<crate::gnb_budget::Outstanding>,
+}
+
+#[derive(Default)]
+struct OverlayRefresh {
+    // Only current-room IPs are kept. A successful signed reply clears
+    // outstanding misses even when received by an explicit dial.
+    pending: HashMap<Ipv4Addr, PendingProbe>,
+    next_batch: Option<Instant>,
+    cursor: usize,
+}
+
+impl OverlayRefresh {
+    fn paused(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| pending.misses >= GNB_SILENT_LIMIT)
+            || self
+                .pending
+                .values()
+                .map(|pending| pending.misses as usize)
+                .sum::<usize>()
+                >= GNB_PENDING_LIMIT
+    }
+
+    #[cfg(test)]
+    fn take(&mut self, ips: &[Ipv4Addr], now: Instant) -> Vec<Ipv4Addr> {
+        self.take_if(ips, now, |_, _| true)
+    }
+
+    fn take_if(
+        &mut self,
+        ips: &[Ipv4Addr],
+        now: Instant,
+        reserve: impl Fn(Ipv4Addr, &mut Option<crate::gnb_budget::Outstanding>) -> bool,
+    ) -> Vec<Ipv4Addr> {
+        if ips.is_empty() || self.next_batch.is_some_and(|next| next > now) {
+            return Vec::new();
+        }
+        // active_gnb_peer_ips is sorted and deduplicated.
+        self.pending.retain(|ip, _| ips.binary_search(ip).is_ok());
+        let remaining = GNB_PENDING_LIMIT.saturating_sub(
+            self.pending
+                .values()
+                .map(|pending| pending.misses as usize)
+                .sum::<usize>(),
+        );
+        let limit = GNB_BATCH_LIMIT.min(remaining);
+        let mut due = Vec::with_capacity(limit);
+        for _ in 0..ips.len() {
+            if due.len() == limit {
+                break;
+            }
+            self.cursor %= ips.len();
+            let ip = ips[self.cursor];
+            self.cursor += 1;
+            let entry = self.pending.entry(ip).or_insert(PendingProbe {
+                misses: 0,
+                next: now,
+                reserved: None,
+            });
+            if entry.misses >= GNB_SILENT_LIMIT || now < entry.next {
+                continue;
+            }
+            if !reserve(ip, &mut entry.reserved) {
+                if entry.misses == 0 {
+                    self.pending.remove(&ip);
+                }
+                // Do not scan the whole directory against a full machine budget.
+                if due.is_empty() && !self.cursor.is_multiple_of(GNB_BATCH_LIMIT) {
+                    continue;
+                }
+                break;
+            }
+            // Reserve before awaiting IO. Cancellation must not refund a
+            // request which may already have gone out.
+            entry.next = now + LAN_SCAN_INTERVAL * (1 << entry.misses);
+            entry.misses += 1;
+            due.push(ip);
+        }
+        if !due.is_empty() {
+            self.next_batch = Some(now + LAN_SCAN_INTERVAL);
+        }
+        due
+    }
+}
+
 #[derive(Default)]
 struct LanEntries {
+    background: OverlayRefresh,
     gnb_epoch: u64,
     overlay_ips: Vec<Ipv4Addr>,
     peers: HashMap<String, CachedLanEntry>,
@@ -114,6 +251,11 @@ impl LanEntries {
             };
             if Some(&peer_id) == local_id {
                 continue;
+            }
+            if source == DiscoverySource::Gnb
+                && let IpAddr::V4(ip) = device.addr.ip().to_canonical()
+            {
+                self.background.pending.remove(&ip);
             }
             let primary = device.addr;
             let addrs = std::mem::take(&mut device.addrs);
@@ -141,6 +283,25 @@ impl LanEntries {
                         continue;
                     }
                     entry.paths.retain(|p| p.source != source || p.seen == seen);
+                } else if source == DiscoverySource::Lan {
+                    // A verified beacon supersedes old LAN and mDNS ports on
+                    // this interface only. Preserve other NICs and GNB proof.
+                    let same_ip = |p: &LanObservation| {
+                        p.device.addr.ip().to_canonical() == addr.ip().to_canonical()
+                    };
+                    if entry
+                        .paths
+                        .iter()
+                        .any(|p| p.source == DiscoverySource::Lan && same_ip(p) && p.seen > seen)
+                    {
+                        continue;
+                    }
+                    entry.paths.retain(|p| {
+                        !same_ip(p)
+                            || p.source == DiscoverySource::Gnb
+                            || p.seen > seen
+                            || (p.source == DiscoverySource::Lan && p.seen == seen)
+                    });
                 }
                 if let Some(index) = entry
                     .paths
@@ -243,6 +404,7 @@ pub(crate) struct LanDiscoveryCache {
     entries: Mutex<LanEntries>,
     directory_base: Mutex<DirectoryCache>,
     refresh_notify: Notify,
+    lan_observed: Notify,
     gnb_observed: Notify,
     pending_network_change: AtomicBool,
 }
@@ -259,6 +421,7 @@ impl LanDiscoveryCache {
             entries: Mutex::new(LanEntries::default()),
             directory_base: Mutex::default(),
             refresh_notify: Notify::new(),
+            lan_observed: Notify::new(),
             gnb_observed: Notify::new(),
             pending_network_change: AtomicBool::new(false),
         }
@@ -288,6 +451,25 @@ impl LanDiscoveryCache {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn reserve_gnb_refresh(&self, epoch: u64, ips: &[Ipv4Addr], now: Instant) -> Vec<Ipv4Addr> {
+        let mut entries = self.entries();
+        if entries.gnb_epoch != epoch {
+            return Vec::new();
+        }
+        entries.background.take_if(ips, now, |ip, held| {
+            crate::gnb_budget::Outstanding::reserve("refresh", ip, held)
+        })
+    }
+
+    pub(crate) fn gnb_refresh_paused(&self) -> bool {
+        self.entries().background.paused()
+    }
+
+    pub(crate) fn gnb_probe_current(&self, state: &AppState, epoch: u64) -> bool {
+        let s = state.lock();
+        should_attempt_gnb_direct(&s.network_route_mode, s.gnb.running) && self.gnb_epoch() == epoch
+    }
+
     pub fn gnb_epoch(&self) -> u64 {
         self.entries().gnb_epoch
     }
@@ -296,6 +478,7 @@ impl LanDiscoveryCache {
     pub fn invalidate_gnb(&self) {
         let mut entries = self.entries();
         entries.gnb_epoch = entries.gnb_epoch.wrapping_add(1);
+        entries.background = OverlayRefresh::default();
         // mDNS can advertise an old virtual address alongside the physical NIC.
         let previous = std::mem::take(&mut entries.overlay_ips);
         entries.retain_paths(|p| {
@@ -317,6 +500,32 @@ impl LanDiscoveryCache {
             now_instant,
             now_unix_ms,
         );
+        self.lan_observed.notify_waiters();
+    }
+
+    /// Wait only for a signed response from an existing background LAN
+    /// scan. Neither mDNS nor a different NIC can interrupt an ongoing dial.
+    pub async fn changed_lan_socket(
+        &self,
+        since: Instant,
+        original: &iroh::EndpointAddr,
+    ) -> SocketAddr {
+        let id = discovery::txt_id(&original.id);
+        loop {
+            let updated = self.lan_observed.notified();
+            if let Some(entry) = self.entries().peers.get(&id)
+                && let Some(path) = entry.paths.iter().find(|p| {
+                    let socket = p.device.addr;
+                    p.source == DiscoverySource::Lan
+                        && p.seen >= since
+                        && !original.ip_addrs().any(|old| *old == socket)
+                        && original.ip_addrs().any(|old| old.ip() == socket.ip())
+                })
+            {
+                return path.device.addr;
+            }
+            updated.await;
+        }
     }
 
     /// Only call with replies verified by the targeted GNB unicast probe.
@@ -408,6 +617,7 @@ impl LanDiscoveryCache {
     pub fn clear_lan_devices(&self) {
         let mut entries = self.entries();
         entries.gnb_epoch = entries.gnb_epoch.wrapping_add(1);
+        entries.background = OverlayRefresh::default();
         entries.overlay_ips.clear();
         entries.peers.clear();
     }
@@ -475,6 +685,19 @@ impl LanDiscoveryCache {
         state: &AppState,
         epoch: u64,
     ) -> Vec<LanDeviceSnapshot> {
+        // An empty scan needs no account files, but must still remember
+        // overlay addresses for an mDNS reply arriving before a room change.
+        let overlay_ips = crate::gnb_host::configured_gnb_peer_ips(state);
+        {
+            let mut guard = self.entries();
+            if guard.gnb_epoch != epoch {
+                return Vec::new();
+            }
+            if guard.peers.is_empty() {
+                guard.overlay_ips = overlay_ips;
+                return Vec::new();
+            }
+        }
         let settings = SettingsStore::open(data_dir)
             .and_then(|s| s.load())
             .unwrap_or_default();
@@ -490,9 +713,7 @@ impl LanDiscoveryCache {
             let s = state.lock();
             (allows_gnb(&s.network_route_mode), s.lan_discovery)
         };
-        // Resolve the current overlay before locking the cache. The service may
-        // invalidate the previous generation while publishing a fresh snapshot.
-        let overlay_ips = crate::gnb_host::configured_gnb_peer_ips(state);
+        // A room change may have invalidated the generation during file I/O.
         let mut guard = self.entries();
         if guard.gnb_epoch != epoch {
             return Vec::new();
@@ -527,11 +748,10 @@ impl LanDiscoveryCache {
                             && yq_core::transport::is_lan_ip(a.ip())
                     })
                     .unwrap_or(device.addr);
-                let fallback_name = id_from_txt(&device.id_b64)
-                    .map(|id| format!("YQdesk-{}", id_hex_prefix(&id)))
-                    .unwrap_or_else(|| "YQdesk".to_owned());
                 let name = if device.name.trim().is_empty() {
-                    fallback_name
+                    id_from_txt(&device.id_b64)
+                        .map(|id| format!("YQdesk-{}", id_hex_prefix(&id)))
+                        .unwrap_or_else(|| "YQdesk".to_owned())
                 } else {
                     device.name.trim().to_owned()
                 };
@@ -596,21 +816,33 @@ impl LanDiscoveryCache {
             .map(|ip| ip.to_string())
             .unwrap_or_default();
         let local_health = crate::service_ipc::collect_local_health();
-        crate::service_ipc::enrich_devices_tags_and_health(
-            Some(data_dir),
-            &local_health,
-            &mut merged,
-        );
-        state.update(|s| {
-            if self.gnb_epoch() != epoch {
-                return;
-            }
-            s.local_lan_ip = local_lan_ip;
-            s.device_health = local_health;
+        if !merged.is_empty() {
+            crate::service_ipc::enrich_devices_tags_and_health(
+                Some(data_dir),
+                &local_health,
+                &mut merged,
+            );
+        }
+        let mut s = state.lock();
+        if self.gnb_epoch() != epoch {
+            return;
+        }
+        if !merged.is_empty() {
             apply_wol_bindings_to_devices(&mut merged, &s.wol_targets);
+        }
+        // Avoid a full snapshot copy and a Flutter rebuild on idle polls.
+        if s.local_lan_ip != local_lan_ip {
+            s.local_lan_ip = local_lan_ip;
+        }
+        if s.device_health != local_health {
+            s.device_health = local_health;
+        }
+        if s.lan_devices != lan_snaps {
             s.lan_devices = lan_snaps;
+        }
+        if s.devices != merged {
             s.devices = merged;
-        });
+        }
     }
 }
 
@@ -618,21 +850,19 @@ fn apply_wol_bindings_to_devices(
     devices: &mut [DeviceSnapshot],
     wol_targets: &[crate::state::WolTargetSnapshot],
 ) {
-    let bindings: HashMap<String, (String, String)> = wol_targets
+    if wol_targets.is_empty() || devices.is_empty() {
+        return;
+    }
+    let bindings: HashMap<_, _> = wol_targets
         .iter()
-        .map(|t| {
-            (
-                normalize_short_id(&t.id),
-                (t.mac.clone(), t.broadcast.clone()),
-            )
-        })
+        .map(|t| (normalize_short_id(&t.id), t))
         .collect();
     for dev in devices {
         if dev.mac.is_empty() {
             let key = normalize_short_id(&dev.id);
-            if let Some((mac, broadcast)) = bindings.get(&key) {
-                dev.mac = mac.clone();
-                dev.broadcast = broadcast.clone();
+            if let Some(target) = bindings.get(&key) {
+                dev.mac.clone_from(&target.mac);
+                dev.broadcast.clone_from(&target.broadcast);
             }
         }
     }
@@ -693,9 +923,11 @@ pub(crate) fn merge_directory_and_lan_devices(
     lan_devices: &[LanDeviceSnapshot],
     active_target: Option<&str>,
 ) -> Vec<DeviceSnapshot> {
-    let mut rows: Vec<(DeviceSnapshot, String)> = directory_base
+    // The directory prefix stays in order until both passes finish. Match
+    // against its original keys instead of allocating a second copy per row.
+    let mut list: Vec<DeviceSnapshot> = directory_base
         .iter()
-        .map(|(snap, pk)| {
+        .map(|(snap, _)| {
             let mut s = snap.clone();
             s.is_lan = false;
             s.lan_addr.clear();
@@ -703,14 +935,14 @@ pub(crate) fn merge_directory_and_lan_devices(
             if active_target.is_some_and(|t| !t.is_empty() && t == s.id) {
                 s.controlled = true;
             }
-            (s, pk.clone())
+            s
         })
         .collect();
 
     let mut unmatched_lan: Vec<&LanDeviceSnapshot> = Vec::new();
     for lan in lan_devices {
         let lan_sid_norm = normalize_short_id(&lan.short_id);
-        let matched = rows.iter_mut().find(|(dev, pk)| {
+        let matched = directory_base.iter().position(|(dev, pk)| {
             let pk_trimmed = pk.trim();
             if !pk_trimmed.is_empty() {
                 pk_trimmed.eq_ignore_ascii_case(&lan.endpoint_id)
@@ -718,7 +950,9 @@ pub(crate) fn merge_directory_and_lan_devices(
                 !lan_sid_norm.is_empty() && normalize_short_id(&dev.id) == lan_sid_norm
             }
         });
-        if let Some((dev, pk)) = matched {
+        if let Some(index) = matched {
+            let dev = &mut list[index];
+            let pk = &directory_base[index].1;
             dev.is_lan = true;
             dev.online = true;
             dev.lan_addr = lan.lan_addr.clone();
@@ -745,7 +979,7 @@ pub(crate) fn merge_directory_and_lan_devices(
         let lan_ip = extract_socket_ip(&lan.lan_addr).or_else(|| extract_socket_ip(&lan.ip));
         let is_shadow_dup = !lan.account_bound
             && lan_ip.is_some_and(|ip| {
-                rows.iter().any(|(dev, _)| {
+                list.iter().any(|dev| {
                     dev.is_lan
                         && dev.account_bound
                         && extract_socket_ip(&dev.lan_addr) == Some(ip)
@@ -756,33 +990,29 @@ pub(crate) fn merge_directory_and_lan_devices(
             continue;
         }
         let controlled = active_target == Some(lan.id.as_str());
-        rows.push((
-            DeviceSnapshot {
-                id: lan.id.clone(),
-                name: lan.name.clone(),
-                alias: String::new(),
-                hostname: lan.name.clone(),
-                platform: lan.platform.clone(),
-                online: true,
-                controlled,
-                is_self: false,
-                account_bound: lan.account_bound,
-                last_seen_unix_ms: lan.last_seen_unix_ms,
-                mac: String::new(),
-                broadcast: String::new(),
-                is_lan: true,
-                lan_addr: lan.lan_addr.clone(),
-                lan_target: lan.id.clone(),
-                tags: Vec::new(),
-                health_summary: String::new(),
-                gnb_ip: lan.gnb_ip.clone(),
-                gnb_direct: lan.gnb_direct,
-            },
-            lan.endpoint_id.clone(),
-        ));
+        list.push(DeviceSnapshot {
+            id: lan.id.clone(),
+            name: lan.name.clone(),
+            alias: String::new(),
+            hostname: lan.name.clone(),
+            platform: lan.platform.clone(),
+            online: true,
+            controlled,
+            is_self: false,
+            account_bound: lan.account_bound,
+            last_seen_unix_ms: lan.last_seen_unix_ms,
+            mac: String::new(),
+            broadcast: String::new(),
+            is_lan: true,
+            lan_addr: lan.lan_addr.clone(),
+            lan_target: lan.id.clone(),
+            tags: Vec::new(),
+            health_summary: String::new(),
+            gnb_ip: lan.gnb_ip.clone(),
+            gnb_direct: lan.gnb_direct,
+        });
     }
 
-    let mut list: Vec<DeviceSnapshot> = rows.into_iter().map(|(snap, _)| snap).collect();
     list.sort_by(|a, b| {
         b.online
             .cmp(&a.online)
@@ -791,6 +1021,35 @@ pub(crate) fn merge_directory_and_lan_devices(
             .then_with(|| a.id.cmp(&b.id))
     });
     list
+}
+
+/// The response guard must use the original server and registration code,
+/// but a heartbeat loop need not retain the user's entire settings file.
+struct PresenceSettings {
+    server_url: String,
+    registration_code: String,
+    short_id: Option<String>,
+}
+
+impl From<yq_core::settings::SettingsFile> for PresenceSettings {
+    fn from(settings: yq_core::settings::SettingsFile) -> Self {
+        Self {
+            server_url: settings.server_url,
+            registration_code: settings.registration_code,
+            short_id: settings.short_id,
+        }
+    }
+}
+
+fn open_presence(
+    data_dir: &Path,
+    secret: SecretKey,
+) -> Option<(DirectoryHandle, PresenceSettings)> {
+    let settings = SettingsStore::open(data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let handle = DirectoryHandle::from_data_dir(data_dir, &settings, secret)?;
+    Some((handle, settings.into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -809,12 +1068,7 @@ pub(crate) async fn run_presence_supervisor(
         if *shutdown.borrow_and_update() {
             break;
         }
-        let settings = SettingsStore::open(&data_dir)
-            .and_then(|s| s.load())
-            .unwrap_or_default();
-
-        let Some(handle) = DirectoryHandle::from_data_dir(&data_dir, &settings, secret.clone())
-        else {
+        let Some((handle, settings)) = open_presence(&data_dir, secret.clone()) else {
             if !*service_delegated.borrow() {
                 state.update(|s| {
                     s.footer_status = "未配置目录服务器".to_owned();
@@ -898,22 +1152,20 @@ pub(crate) async fn run_presence_supervisor(
             }
 
             if registered.is_none() {
-                let snap = SettingsStore::open(&data_dir)
-                    .and_then(|s| s.load())
-                    .unwrap_or_default();
-                let name = if snap.device_alias.trim().is_empty() {
-                    local_host_name()
-                } else {
-                    snap.device_alias.trim().to_owned()
+                let (name, code) = {
+                    let snap = SettingsStore::open(&data_dir)
+                        .and_then(|s| s.load())
+                        .unwrap_or_default();
+                    let name = if snap.device_alias.trim().is_empty() {
+                        local_host_name()
+                    } else {
+                        snap.device_alias.trim().to_owned()
+                    };
+                    (name, snap.registration_code)
                 };
                 match handle
                     .dir
-                    .register(
-                        &handle.secret,
-                        &name,
-                        current_platform(),
-                        &snap.registration_code,
-                    )
+                    .register(&handle.secret, &name, current_platform(), &code)
                     .await
                 {
                     Ok(short_id) => {
@@ -942,11 +1194,11 @@ pub(crate) async fn run_presence_supervisor(
                         });
                     }
                     Err(err) => {
-                        tracing::debug!(error = %err, "目录注册失败，稍后重试");
+                        tracing::debug!(reason = registration_hint(&err), "目录注册失败，稍后重试");
                         state.update(|s| {
                             s.footer_status = "目录服务器连接失败".to_owned();
                             s.footer_online = false;
-                            s.network_status = "无法连接服务器，请检查地址与网络后重试".to_owned();
+                            s.network_status = registration_hint(&err).to_owned();
                             s.network_status_kind = "error".to_owned();
                         });
                     }
@@ -988,7 +1240,7 @@ pub(crate) async fn run_presence_supervisor(
 
 async fn sync_devices_from_server(
     data_dir: &Path,
-    settings: &yq_core::settings::SettingsFile,
+    settings: &PresenceSettings,
     handle: &DirectoryHandle,
     local_short_id: Option<&str>,
     state: &Arc<AppState>,
@@ -1094,13 +1346,24 @@ pub(crate) async fn run_agent_overlay_scanner(
                 .into_iter()
                 .filter(Ipv4Addr::is_private)
                 .collect::<Vec<_>>();
-            if !ips.is_empty() {
+            let ips = cache.reserve_gnb_refresh(epoch, &ips, Instant::now());
+            if !ips.is_empty()
+                && !reload.has_changed().unwrap_or(true)
+                && !shutdown.has_changed().unwrap_or(true)
+                && cache.gnb_epoch() == epoch
+                && state.lock().gnb.running
+            {
                 let started = Instant::now();
-                let replies = probe_unicast_addrs_filtered(
+                let replies = probe_unicast_addrs_guarded(
                     &ips,
                     BEACON_PORT,
                     LAN_UDP_PROBE_WINDOW,
                     Some(&local_id),
+                    || {
+                        !reload.has_changed().unwrap_or(true)
+                            && !shutdown.has_changed().unwrap_or(true)
+                            && cache.gnb_probe_current(&state, epoch)
+                    },
                 )
                 .await;
                 if !reload.has_changed().unwrap_or(true) {
@@ -1227,29 +1490,45 @@ pub(crate) fn apply_directory_devices_with_lan(
         .map(|ip| ip.to_string())
         .unwrap_or_default();
     let local_health = crate::service_ipc::collect_local_health();
-    crate::service_ipc::enrich_devices_tags_and_health(data_dir, &local_health, &mut merged);
-
-    state.update(|s| {
+    if !merged.is_empty() {
+        crate::service_ipc::enrich_devices_tags_and_health(data_dir, &local_health, &mut merged);
+    }
+    {
+        let mut s = state.lock();
         if generation.is_some_and(|(cache, epoch)| cache.gnb_epoch() != epoch) {
             return;
         }
-        s.local_lan_ip = local_lan_ip;
-        s.device_health = local_health;
-        s.lan_devices = lan_list;
+        if s.local_lan_ip != local_lan_ip {
+            s.local_lan_ip = local_lan_ip;
+        }
+        if s.device_health != local_health {
+            s.device_health = local_health;
+        }
+        if s.lan_devices != lan_list {
+            s.lan_devices = lan_list;
+        }
         apply_wol_bindings_to_devices(&mut merged, &s.wol_targets);
-        s.devices = merged;
-        for rec in &mut s.recent_devices {
-            if let Some(&online) = online_map.get(&rec.id) {
-                rec.online = online;
+        if s.devices != merged {
+            s.devices = merged;
+        }
+        for i in 0..s.recent_devices.len() {
+            let rec = &s.recent_devices[i];
+            if let Some(&online) = online_map.get(&rec.id)
+                && rec.online != online
+            {
+                s.recent_devices[i].online = online;
             }
         }
-        for target in &mut s.wol_targets {
+        for i in 0..s.wol_targets.len() {
+            let target = &s.wol_targets[i];
             let key = normalize_short_id(&target.id);
-            if let Some(&online) = online_map.get(&key) {
-                target.online = online;
+            if let Some(&online) = online_map.get(&key)
+                && target.online != online
+            {
+                s.wol_targets[i].online = online;
             }
         }
-    });
+    }
 }
 
 struct ActiveBeaconResponder {
@@ -1283,20 +1562,21 @@ pub(crate) async fn run_lan_announcer(
     let mut announcer: Option<discovery::Announcer> = None;
     let mut announced: Option<(String, SocketAddr, LanMetadata)> = None;
     let mut responder: Option<ActiveBeaconResponder> = None;
-    let mut ticker = tokio::time::interval(ANNOUNCE_POLL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticker = discovery_interval(ANNOUNCE_POLL);
 
     loop {
         let delegated = *service_delegated.borrow_and_update();
         let allow_remote = *allow_remote_rx.borrow_and_update();
-        let loaded = SettingsStore::open(&data_dir).and_then(|s| s.load());
-        let physical_lan_enabled = loaded.as_ref().map(|f| f.lan_discovery).unwrap_or(false);
+        // Drop history, presets and macros before any network or timer await.
+        let (physical_lan_enabled, saved_id, alias) = SettingsStore::open(&data_dir)
+            .and_then(|s| s.load())
+            .map(|f| (f.lan_discovery, f.short_id, f.device_alias))
+            .unwrap_or_default();
         let gnb_allowed = {
             let g = state.lock();
             should_attempt_gnb_direct(&g.network_route_mode, g.gnb.running)
         };
         let lan_enabled = physical_lan_enabled || gnb_allowed;
-        let file = loaded.unwrap_or_default();
 
         if delegated || !lan_enabled || !allow_remote {
             if let Some(old) = announcer.take() {
@@ -1313,11 +1593,7 @@ pub(crate) async fn run_lan_announcer(
             } else {
                 "允许远程连接已关闭：已暂停局域网被控发现"
             };
-            state.update(|s| {
-                if s.discovery_status != msg {
-                    s.discovery_status = msg.to_owned();
-                }
-            });
+            publish_discovery_status(&state, msg);
         } else {
             let local_overlay = local_overlay_ip(&state);
             let direct = pick_preferred_addr(
@@ -1331,15 +1607,15 @@ pub(crate) async fn run_lan_announcer(
             match direct {
                 Some(direct) if direct.port() != SERVICE_PORT_FALLBACK => {
                     let short_id = {
-                        let cur = state.lock().device_id.clone();
-                        if !cur.trim().is_empty() {
-                            cur.trim().to_owned()
+                        let current = state.lock();
+                        if !current.device_id.trim().is_empty() {
+                            current.device_id.trim().to_owned()
                         } else {
-                            file.short_id.clone().unwrap_or_default().trim().to_owned()
+                            saved_id.as_deref().unwrap_or_default().trim().to_owned()
                         }
                     };
-                    let name = if !file.device_alias.trim().is_empty() {
-                        file.device_alias.trim().to_owned()
+                    let name = if !alias.trim().is_empty() {
+                        alias.trim().to_owned()
                     } else {
                         local_host_name()
                     };
@@ -1428,16 +1704,12 @@ pub(crate) async fn run_lan_announcer(
                     }
 
                     if announcer.is_some() || responder.is_some() {
-                        state.update(|s| {
-                            if s.discovery_status != STATUS_LAN_ACTIVE {
-                                s.discovery_status = STATUS_LAN_ACTIVE.to_owned();
-                            }
-                        });
+                        publish_discovery_status(&state, STATUS_LAN_ACTIVE);
                     } else if let Some(err) = beacon_err.or(mdns_err) {
-                        state.update(|s| {
-                            s.discovery_status =
-                                format!("局域网发现开启中，但宣告失败：{err}（稍后重试）");
-                        });
+                        publish_discovery_status(
+                            &state,
+                            &format!("局域网发现开启中，但宣告失败：{err}（稍后重试）"),
+                        );
                     }
                 }
                 _ => {
@@ -1449,11 +1721,7 @@ pub(crate) async fn run_lan_announcer(
                         old_resp.stop().await;
                     }
                     let msg = "局域网发现开启中：等待可宣告的直连地址…";
-                    state.update(|s| {
-                        if s.discovery_status != msg {
-                            s.discovery_status = msg.to_owned();
-                        }
-                    });
+                    publish_discovery_status(&state, msg);
                 }
             }
         }
@@ -1498,8 +1766,7 @@ pub(crate) async fn run_lan_scanner(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut watcher = endpoint.as_ref().map(|ep| ep.watch_addr());
-    let mut ticker = tokio::time::interval(LAN_SCAN_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ticker = discovery_interval(LAN_SCAN_INTERVAL);
 
     loop {
         if *shutdown.borrow_and_update() {
@@ -1523,11 +1790,17 @@ pub(crate) async fn run_lan_scanner(
         let gnb_peer_ips = crate::gnb_host::active_gnb_peer_ips(&state);
         if !lan_enabled && gnb_peer_ips.is_empty() {
             lan_cache.clear_lan_devices();
-            state.update(|s| s.lan_scanning = false);
+            {
+                let mut s = state.lock();
+                if s.lan_scanning {
+                    s.lan_scanning = false;
+                }
+            }
             lan_cache.sync_to_state(&data_dir, &state, &controlling_short_id);
         } else {
             state.update(|s| s.lan_scanning = true);
             let mut local_ips: Vec<IpAddr> = match watcher.as_mut() {
+                _ if !lan_enabled => Vec::new(),
                 Some(w) => w.get().ip_addrs().map(|a| a.ip()).collect(),
                 None => tokio::task::spawn_blocking(|| {
                     yq_core::net_iface::probe_local_network_inventory()
@@ -1563,11 +1836,20 @@ pub(crate) async fn run_lan_scanner(
                 if gnb_peer_ips.is_empty() || !allows_gnb(&state.lock().network_route_mode) {
                     return Vec::new();
                 }
-                probe_unicast_addrs_filtered(
-                    &gnb_peer_ips,
+                let due = lan_cache.reserve_gnb_refresh(gnb_epoch, &gnb_peer_ips, gnb_started);
+                if due.is_empty() || !state.lock().gnb.running || lan_cache.gnb_epoch() != gnb_epoch
+                {
+                    return Vec::new();
+                }
+                probe_unicast_addrs_guarded(
+                    &due,
                     BEACON_PORT,
                     LAN_UDP_PROBE_WINDOW,
                     Some(&local_id),
+                    || {
+                        !shutdown.has_changed().unwrap_or(true)
+                            && lan_cache.gnb_probe_current(&state, gnb_epoch)
+                    },
                 )
                 .await
             };
@@ -1634,6 +1916,308 @@ pub(crate) async fn run_lan_scanner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_diagnosis_never_displays_raw_errors() {
+        for (err, expected) in [
+            (DirectoryError::Http("dns".into()), "DNS"),
+            (DirectoryError::Http("timeout".into()), "超时"),
+            (DirectoryError::Http("tls".into()), "证书"),
+            (DirectoryError::Status(503), "暂时不可用"),
+            (DirectoryError::Status(429), "自动重试"),
+            (
+                DirectoryError::Http("http://secret.example/?token=private".into()),
+                "原因待确认",
+            ),
+        ] {
+            let hint = registration_hint(&err);
+            assert!(hint.contains(expected) && !hint.contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn gnb_reservations_cannot_send_after_shutdown_policy_change_or_reload() {
+        use std::net::UdpSocket;
+        let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let state = AppState::default();
+        let cache = LanDiscoveryCache::new();
+        state.update(|s| {
+            s.network_route_mode = "auto".into();
+            s.gnb.running = true;
+        });
+        let epoch = cache.gnb_epoch();
+        let send = || {
+            probe_unicast_addrs_guarded(
+                &[Ipv4Addr::LOCALHOST],
+                port,
+                Duration::from_millis(5),
+                None,
+                || cache.gnb_probe_current(&state, epoch),
+            )
+        };
+        let mut buf = [0; 1024];
+        sink.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        send().await;
+        assert!(sink.recv_from(&mut buf).unwrap().1.ip().is_loopback());
+        sink.set_nonblocking(true).unwrap();
+
+        let reserved = send();
+        state.update(|s| s.gnb.running = false);
+        reserved.await;
+        state.update(|s| {
+            s.gnb.running = true;
+            s.network_route_mode = "standard".into();
+        });
+        send().await;
+        state.update(|s| s.network_route_mode = "auto".into());
+        assert!(cache.gnb_probe_current(&state, epoch));
+        cache.invalidate_gnb();
+        send().await;
+        assert_eq!(
+            sink.recv_from(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    // Exercise both processes with the real reservation and UDP send paths.
+    // Only synthetic scheduling identities are private. No packets leave loopback.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn gnb_client_and_agent_share_one_loopback_batch() {
+        use crate::gnb_budget::Outstanding;
+        use std::net::UdpSocket;
+        const CHILD: &str = "YQ_TEST_GNB_LOOPBACK";
+        let ips: Vec<_> = (1..=32).map(|v| Ipv4Addr::new(10, 199, 0, v)).collect();
+        let reserve = |scope: &str, ids: &[Ipv4Addr]| {
+            let mut policy = OverlayRefresh::default();
+            let due = policy.take_if(ids, Instant::now(), |ip, slot| {
+                Outstanding::reserve(scope, ip, slot)
+            });
+            (policy, due.len())
+        };
+        async fn send(count: usize, port: u16) {
+            for _ in 0..count {
+                let replies = discovery::probe_unicast_addrs_filtered(
+                    &[Ipv4Addr::LOCALHOST],
+                    port,
+                    Duration::from_millis(5),
+                    None,
+                )
+                .await;
+                assert!(replies.is_empty());
+            }
+        }
+        if let Ok(value) = std::env::var(CHILD) {
+            let (scope, port) = value.split_once(':').unwrap();
+            let (_agent, count) = reserve(scope, &ips);
+            assert_eq!(count, 5);
+            send(count, port.parse().unwrap()).await;
+            assert_eq!(reserve(scope, &ips[8..]).1, 0);
+            return;
+        }
+        let scope = format!("loopback.{}", std::process::id());
+        let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = sink.local_addr().unwrap().port();
+        let (_gui, count) = reserve(&scope, &ips[..3]);
+        assert_eq!(count, 3);
+        send(count, port).await;
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "presence_host::tests::gnb_client_and_agent_share_one_loopback_batch",
+            ])
+            .env(CHILD, format!("{scope}:{port}"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        sink.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buffer = [0; 2048];
+        for _ in 0..8 {
+            let (n, from) = sink.recv_from(&mut buffer).unwrap();
+            assert!(from.ip().is_loopback());
+            let packet: serde_json::Value = serde_json::from_slice(&buffer[..n]).unwrap();
+            assert_eq!(packet["kind"], "probe");
+        }
+        sink.set_nonblocking(true).unwrap();
+        assert_eq!(
+            sink.recv_from(&mut buffer).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn offline_overlay_refresh_backs_off_stops_and_keeps_the_foreground_path() {
+        let mut policy = OverlayRefresh::default();
+        let ip = Ipv4Addr::new(10, 199, 0, 8);
+        let start = Instant::now();
+        for secs in [0, 8, 24, 56, 120] {
+            let now = start + Duration::from_secs(secs);
+            if secs != 0 {
+                assert!(
+                    policy
+                        .take(&[ip], now - Duration::from_millis(1))
+                        .is_empty()
+                );
+            }
+            assert_eq!(policy.take(&[ip], now), [ip]);
+            assert!(policy.take(&[ip], now).is_empty());
+        }
+        assert!(policy.paused());
+        assert!(
+            policy
+                .take(&[ip], start + Duration::from_secs(3600))
+                .is_empty()
+        );
+        let cache = LanDiscoveryCache::new();
+        cache.entries().background = policy;
+        let epoch = cache.gnb_epoch();
+        let addr = SocketAddr::from((ip, 49002));
+        let id = SecretKey::generate().public();
+        let peer = LanDevice {
+            id_b64: discovery::txt_id(&id),
+            addr,
+            addrs: vec![addr],
+            name: String::new(),
+            platform: String::new(),
+            short_id: "123456789".to_owned(),
+        };
+        assert!(cache.upsert_gnb_batch(epoch, vec![peer], None, start, 0));
+        assert!(!cache.gnb_refresh_paused());
+        assert_eq!(
+            cache.verified_gnb_addrs_at(&discovery::txt_id(&id), start),
+            [addr]
+        );
+        cache.invalidate_gnb();
+        assert!(
+            cache
+                .reserve_gnb_refresh(epoch, &[ip], start + LAN_SCAN_INTERVAL)
+                .is_empty()
+        );
+        assert!(
+            cache
+                .reserve_gnb_refresh(cache.gnb_epoch(), &[], start)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn repeated_refresh_notifications_cannot_exhaust_the_host_in_one_burst() {
+        let mut policy = OverlayRefresh::default();
+        let ips: Vec<_> = (1..=100).map(|n| Ipv4Addr::new(10, 199, 0, n)).collect();
+        let start = Instant::now();
+        let mut total = 0;
+        for i in 0..2000 {
+            let now = start + Duration::from_secs(i);
+            let batch = policy.take(&ips, now);
+            assert!(batch.len() <= 8);
+            assert!(policy.take(&ips, now).is_empty());
+            total += batch.len();
+        }
+        assert!(policy.paused());
+        assert_eq!(total, 64);
+    }
+
+    #[test]
+    fn directory_refresh_preserves_bindings_and_updates_online_status() {
+        let state = Arc::new(AppState::default());
+        let target = Arc::new(Mutex::new(None));
+        state.update(|s| {
+            s.wol_targets.push(crate::state::WolTargetSnapshot {
+                id: "123456789".into(),
+                name: "desktop".into(),
+                mac: "00:11:22:33:44:55".into(),
+                broadcast: "192.168.1.255".into(),
+                online: false,
+            })
+        });
+        for online in [true, true, false] {
+            let row = DeviceRow {
+                short_id: "123456789".into(),
+                online,
+                ..DeviceRow::default()
+            };
+            apply_directory_devices(&state, &target, None, vec![row]);
+            let s = state.lock();
+            assert_eq!(s.devices[0].mac, s.wol_targets[0].mac);
+            assert_eq!(s.devices[0].broadcast, s.wol_targets[0].broadcast);
+            assert_eq!(s.wol_targets[0].online, online);
+        }
+    }
+
+    #[test]
+    fn unchanged_announcements_keep_the_published_snapshot() {
+        let state = AppState::default();
+        publish_discovery_status(&state, STATUS_LAN_ACTIVE);
+        let revision = state.revision();
+        let before = state.shared_snapshot();
+        publish_discovery_status(&state, STATUS_LAN_ACTIVE);
+        assert_eq!(revision, state.revision());
+        assert!(Arc::ptr_eq(&before, &state.shared_snapshot()));
+        publish_discovery_status(&state, "局域网发现已关闭");
+        assert_eq!(state.revision(), revision + 1);
+        assert_eq!(before.discovery_status, STATUS_LAN_ACTIVE);
+        assert_eq!(state.lock().discovery_status, "局域网发现已关闭");
+    }
+
+    #[test]
+    fn empty_scan_remembers_overlay_for_a_late_mdns_reply_without_reading_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("not-created");
+        let state = AppState::default();
+        let cache = LanDiscoveryCache::new();
+        let overlay = discovered_at("10.88.1.3:65001".parse().unwrap());
+        state.update(|s| {
+            s.gnb.running = true;
+            s.gnb.peers.push(crate::state::GnbPeerSnapshot {
+                virtual_ip: overlay.addr.ip().to_string(),
+                ..Default::default()
+            });
+        });
+        assert!(
+            cache
+                .snapshot_lan_devices(&data, &state, cache.gnb_epoch())
+                .is_empty()
+        );
+        assert!(!data.exists());
+        cache.entries().record(
+            DiscoverySource::Mdns,
+            vec![overlay.clone()],
+            None,
+            Instant::now(),
+            0,
+        );
+        assert!(cache.get_by_id_b64(&overlay.id_b64).is_some());
+        cache.invalidate_gnb();
+        assert!(cache.get_by_id_b64(&overlay.id_b64).is_none());
+    }
+
+    #[test]
+    fn presence_keeps_only_the_original_directory_identity() {
+        let mut settings = yq_core::settings::SettingsFile {
+            server_url: "https://directory.test/".into(),
+            registration_code: "original".into(),
+            short_id: Some("123456789".into()),
+            ..Default::default()
+        };
+        settings.set_device_tags("111222333", ["personal"]);
+        let url = settings.server_url.as_ptr();
+        let code = settings.registration_code.as_ptr();
+        let PresenceSettings {
+            server_url,
+            registration_code,
+            short_id,
+        } = settings.into();
+        assert_eq!(server_url, "https://directory.test/");
+        assert_eq!(registration_code, "original");
+        assert_eq!(short_id.as_deref(), Some("123456789"));
+        assert_eq!(server_url.as_ptr(), url);
+        assert_eq!(registration_code.as_ptr(), code);
+    }
 
     #[test]
     fn refresh_mac_capability_requires_matching_endpoint_not_short_id() {
@@ -1710,6 +2294,30 @@ mod tests {
             platform: "windows".into(),
             short_id: "123456789".into(),
         }
+    }
+
+    #[test]
+    fn signed_lan_restart_retires_old_ports_only_on_the_same_peer_and_ip() {
+        let cache = LanDiscoveryCache::new();
+        let old = discovered_at("192.168.31.63:49001".parse().unwrap());
+        let restarted = discovered_at("192.168.31.63:49002".parse().unwrap());
+        let other = discovered_at("192.168.32.63:49003".parse().unwrap());
+        let overlay = discovered_at("10.199.0.1:49001".parse().unwrap());
+        let id = &old.id_b64;
+        let t = Instant::now();
+        let newer = t + Duration::from_millis(1);
+        cache.upsert_batch(vec![old.clone(), other.clone()], None, t, 0);
+        cache
+            .entries()
+            .record(DiscoverySource::Mdns, vec![old.clone()], None, newer, 1);
+        assert!(cache.upsert_gnb_batch(cache.gnb_epoch(), vec![overlay.clone()], None, t, 0));
+        cache.upsert_batch(vec![restarted.clone()], None, newer, 1);
+        cache.upsert_batch(vec![old.clone()], None, t, 0);
+        let live = cache.get_by_id_b64(id).unwrap();
+        assert!(!live.addrs.contains(&old.addr));
+        assert!(live.addrs.contains(&restarted.addr));
+        assert!(live.addrs.contains(&other.addr));
+        assert_eq!(cache.verified_gnb_addrs(id), [overlay.addr]);
     }
 
     #[test]
@@ -2284,7 +2892,7 @@ mod tests {
 
         sync_devices_from_server(
             dir.path(),
-            &settings,
+            &settings.into(),
             &handle,
             Some("111111111"),
             &state,

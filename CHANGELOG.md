@@ -2,6 +2,14 @@
 
 All notable changes to **YQdesk** are documented in this file.
 
+## 0.5.0+27 · Internal Windows build
+
+- Desktop control waits for a usable frame. A failed texture registration retries automatically, and the user can retry a failed video receiver without closing the file browser or terminal.
+- Switching displays or stream settings clears the previous frame's ready state. Reconnecting restores applicable preferences as each capability becomes available.
+- Returning from a device overview preserves the selected computer when its account, directory and endpoint still match.
+- File transfers track same-name pulls independently, retain directory preparation across reconnects and allow a queued download to wait for the active transfer.
+- Configuration sync no longer replaces installed binaries. Component upgrades preserve the service's existing user association.
+
 ## 0.5.0+7 · RC1 week 4 · Internal Windows build
 
 - Video delivery now counts frames within the current RTT and feedback interval, shares small encoded FEC buffers with QUIC, and accounts for packet reordering on jittery links.

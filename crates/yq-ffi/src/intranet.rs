@@ -106,7 +106,7 @@ pub(crate) async fn build(
         bind,
         accept: scope == Scope::Incoming,
         secret_key: Some(key.clone()),
-        cc: CongestionControl::Bbr3,
+        cc: CongestionControl::DESKTOP,
     };
     let guard: Arc<dyn Fn(EndpointId, SocketAddr) -> bool + Send + Sync> =
         Arc::new(move |id, addr| accepts(&state, &cache, scope, id, addr));

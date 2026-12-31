@@ -43,6 +43,57 @@ void main() {
   };
   final raw = jsonEncode({'hud': hud});
 
+  test('display observations survive video patches and old libraries remain readable', () {
+    final live = YqSessionState.fromJson({
+      ...hud,
+      'displayReport': {
+        'seq': 1,
+        'displayId': 0,
+        'width': 2560,
+        'height': 1440,
+        'message': '等待画面',
+      },
+      'frameStats': {
+        'networkSeq': 42,
+        'videoSeq': 1234,
+        'decodeP50Ns': 4000000,
+        'decodeSamples': 86,
+      },
+    });
+    expect(live.displayReport.displayId, 0);
+    expect(live.frameStats.supported, isTrue);
+    expect(live.frameStats.decodeSamples, 86);
+    expect(live.frameStats.renderP50Ns, isNull);
+    expect(live.copyWith(), live);
+    expect(live.copyWith().hashCode, live.hashCode);
+    final next = YqFfiBridge.decodeNativeSnapshot(
+      jsonEncode({
+        'hud': {
+          ...hud,
+          'width': 1280,
+          'height': 720,
+          'frameStats': {
+            'networkSeq': 43,
+            'videoSeq': 1235,
+            'renderP50Ns': 0,
+            'renderSamples': 1,
+          },
+        },
+      }),
+      previous: previous.copyWith(session: live),
+    ).session;
+    expect(next.width, 1280);
+    expect(next.displayReport, same(live.displayReport));
+    expect(next.displayReport.width, 2560);
+    expect(next.frameStats.networkSeq, 43);
+    expect(next.frameStats.decodeP50Ns, isNull);
+    expect(next.frameStats.renderP50Ns, 0);
+    expect(next.frameStats.renderSamples, 1);
+    expect(next, isNot(equals(next.copyWith(frameStats: live.frameStats))));
+    expect(session.withHud(hud).frameStats.supported, isFalse);
+    expect(YqSessionState.fromJson(hud).displayReport.seq, 0);
+  });
+
   const transfer = YqTransferItem(
     id: 'a1',
     name: 'demo',
@@ -335,6 +386,41 @@ void main() {
       previous: next,
     );
     expect(legacy.connectionTrace, isNull);
+  });
+
+  test('native UTF-8 snapshots own their strings and reject invalid bytes', () {
+    const name = '笔记本 🖥️';
+    final bytes = utf8.encode(
+      jsonEncode({
+        'deviceName': name,
+        'deviceId': '123456789',
+        'allowRemote': false,
+        'needsAccessSetup': true,
+        'beingControlled': false,
+        'session': {'phase': 'idle'},
+      }),
+    );
+    final state = YqFfiBridge.decodeNativeSnapshotBytes(bytes);
+    bytes.fillRange(0, bytes.length, 0);
+    expect(state.deviceName, name);
+    expect(state.deviceId, '123456789');
+    expect(state.allowRemote, isFalse);
+    expect(state.needsAccessSetup, isTrue);
+    final invalid = utf8.encode(
+      jsonEncode({
+        'deviceName': 'X',
+        'deviceId': '',
+        'allowRemote': false,
+        'needsAccessSetup': true,
+        'beingControlled': false,
+        'session': {'phase': 'idle'},
+      }),
+    );
+    invalid[invalid.indexOf('X'.codeUnitAt(0))] = 0xff;
+    expect(
+      () => YqFfiBridge.decodeNativeSnapshotBytes(invalid),
+      throwsA(YqStartupFailure.invalidState),
+    );
   });
 
   test('telemetry reuses the desktop, transfer and terminal data', () {

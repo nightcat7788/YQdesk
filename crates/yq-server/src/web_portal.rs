@@ -34,13 +34,13 @@ use yq_core::platform::{AudioSink, PlatformError};
 use yq_core::protocol::{
     AudioFormat, Capabilities, ClipboardMessage, Codec, ControlMessage, CursorShape, FEATURE_AUDIO,
     FEATURE_AUDIO_RED, FEATURE_CURSOR_SHAPE, FEATURE_MULTI_DISPLAY, FEATURE_QUALITY_TIER,
-    FEATURE_TERMINAL, FEATURE_WEBRTC_P2P, InputEvent, InputKind, MouseButton, QualityTier,
-    ReceiverReport, StreamReport, permission,
+    FEATURE_TERMINAL, InputEvent, InputKind, MouseButton, QualityTier, ReceiverReport,
+    StreamReport, permission,
 };
 use yq_core::transport::controller::{
     CONNECT_TIMEOUT, ConnectError, ControllerSession, PasswordInput, connect_controller_addr_within,
 };
-use yq_core::transport::endpoint::{EndpointConfig, RelayOpt, build_endpoint};
+use yq_core::transport::endpoint::{EndpointConfig, build_restricted_endpoint};
 
 use crate::api::{
     ApiState, HEARTBEAT_WINDOW, bad_request, internal, not_found, read_body, too_many_requests,
@@ -68,9 +68,6 @@ const TEXT_CHUNK_MAX: usize = 1024;
 const TERM_INPUT_MAX: usize = 16 * 1024;
 /// Maximum UTF-8 bytes per web clipboard push/pull frame (64 KiB).
 const WEB_CLIPBOARD_MAX: usize = 64 * 1024;
-/// Maximum bytes per WebRTC SDP / ICE signaling payload (32 KiB).
-const WEBRTC_SIGNAL_MAX: usize = 32 * 1024;
-
 /// Features announced by the Web Portal gateway: deliberately excludes
 /// `FEATURE_FEC` and `FEATURE_TRUE_COLOR_444` so controlled peers always send
 /// single-stream H.264 frames directly to `next_frame_stream()`.
@@ -79,8 +76,7 @@ const WEB_GATEWAY_FEATURES: u64 = FEATURE_AUDIO
     | FEATURE_MULTI_DISPLAY
     | FEATURE_QUALITY_TIER
     | FEATURE_TERMINAL
-    | FEATURE_CURSOR_SHAPE
-    | FEATURE_WEBRTC_P2P;
+    | FEATURE_CURSOR_SHAPE;
 
 /// Bridges decoded 48 kHz stereo PCM frames from `yq-core::audio::recv` into
 /// `FRAME_KIND_AUDIO` chunks streamed to connected browser tabs.
@@ -150,17 +146,63 @@ pub struct WebSessionCreatedReply {
     pub expires_unix_ms: Option<u64>,
 }
 
-/// `GET /` — serves the built-in zero-install WebCodecs remote-control SPA.
-pub(crate) async fn index_html() -> Response {
-    spa_html_response()
+const PREVIEW_ONLY: &str = "网页仅支持本机预览。请在 YQdesk 客户端通过局域网直连或 GNB 跨网连接。";
+
+fn local_preview(listener: bool, peer: SocketAddr, headers: &HeaderMap) -> bool {
+    if !listener
+        || !peer.ip().to_canonical().is_loopback()
+        || headers.keys().any(|name| {
+            name == "forwarded"
+                || name == "via"
+                || name == "x-real-ip"
+                || name.as_str().starts_with("x-forwarded-")
+        })
+    {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")
+        && !host.contains('@')
+        && headers
+            .get(header::ORIGIN)
+            .is_none_or(|origin| origin.as_bytes() == format!("http://{host}").as_bytes())
 }
 
-/// `GET /s/{share_token}` — serves the built-in SPA in guest share mode.
-pub(crate) async fn share_html(Path(_share_token): Path<String>) -> Response {
-    spa_html_response()
+pub(crate) async fn require_local_preview(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !local_preview(state.preview_listener, peer, req.headers()) {
+        return json_error(StatusCode::FORBIDDEN, PREVIEW_ONLY);
+    }
+    next.run(req).await
 }
 
-fn spa_html_response() -> Response {
+pub(crate) async fn index_html(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    spa_html_response(local_preview(state.preview_listener, peer, &headers))
+}
+
+pub(crate) async fn share_html(
+    Path(_share_token): Path<String>,
+    state: State<ApiState>,
+    peer: ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    index_html(state, peer, headers).await
+}
+
+fn spa_html_response(preview: bool) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -179,7 +221,16 @@ fn spa_html_response() -> Response {
              img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
         ),
     );
-    (StatusCode::OK, headers, INDEX_HTML).into_response()
+    if preview {
+        (
+            StatusCode::OK,
+            headers,
+            INDEX_HTML.replacen("data-preview=\"off\"", "data-preview=\"local\"", 1),
+        )
+            .into_response()
+    } else {
+        (StatusCode::OK, headers, INDEX_HTML).into_response()
+    }
 }
 
 /// `POST /api/v1/web/sessions` — dials a registered online device by 9-digit ID + code.
@@ -385,7 +436,7 @@ pub(crate) async fn start_share_guest_session(state: ApiState, share: ShareEntry
 #[allow(clippy::too_many_arguments)]
 async fn dial_and_register_web_session(
     state: &ApiState,
-    addr: EndpointAddr,
+    mut addr: EndpointAddr,
     expected_pk: PublicKey,
     short_id: String,
     device_name: String,
@@ -398,6 +449,17 @@ async fn dial_and_register_web_session(
     share_revoke_rx: Option<watch::Receiver<bool>>,
     wrong_code_attempt: Option<WrongCodeAttempt>,
 ) -> Result<WebSessionCreatedReply, Response> {
+    // A browser-to-gateway HTTP hop is not a verified client LAN or GNB path.
+    // Only the all-local diagnostic preview is allowed. Filter before dialing
+    // and pin both the authenticated identity and the selected socket.
+    addr.addrs.retain(|a| {
+        matches!(a,iroh::TransportAddr::Ip(socket)
+        if socket.ip().is_loopback() && socket.is_ipv4() && socket.port()!=0)
+    });
+    if !state.preview_listener || addr.id != expected_pk || addr.addrs.is_empty() {
+        return Err(json_error(StatusCode::FORBIDDEN, PREVIEW_ONLY));
+    }
+    let allowed = addr.clone();
     let effective_perm = if is_share_guest {
         permission::VIEW
     } else {
@@ -419,25 +481,14 @@ async fn dial_and_register_web_session(
         }
     };
 
-    let relay_opt = match (&state.relay_url, state.relay_port) {
-        (_, Some(port)) => RelayOpt::Custom(format!("http://127.0.0.1:{port}")),
-        (Some(url), None) => RelayOpt::Custom(url.clone()),
-        (None, None) => RelayOpt::Disabled,
-    };
-    let secret_key = iroh::SecretKey::generate();
-    let relay_guard = Some(
-        state
-            .relay_admission
-            .register_ephemeral(*secret_key.public().as_bytes()),
-    );
-
-    let node = build_endpoint(&EndpointConfig {
-        relay: relay_opt,
-        bind: None,
-        accept: false,
-        secret_key: Some(secret_key),
-        ..EndpointConfig::default()
-    })
+    let node = build_restricted_endpoint(
+        &EndpointConfig {
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            accept: false,
+            ..EndpointConfig::default()
+        },
+        Arc::new(move |id, socket| id == allowed.id && allowed.ip_addrs().any(|a| *a == socket)),
+    )
     .await
     .map_err(|e| {
         json_error(
@@ -556,7 +607,6 @@ async fn dial_and_register_web_session(
         next_term_id: AtomicU32::new(1),
         closed: AtomicBool::new(false),
         audio_enabled: AtomicBool::new(false),
-        webrtc_supported: AtomicBool::new(controller.peer_features().has(FEATURE_WEBRTC_P2P)),
         closed_tx,
         last_activity_ms: AtomicU64::new(unix_ms()),
         active_streams: AtomicUsize::new(0),
@@ -571,7 +621,6 @@ async fn dial_and_register_web_session(
         terminal_backlog: Mutex::new(String::new()),
         subscribers: Mutex::new(Vec::new()),
         _permit: permit,
-        _relay_guard: relay_guard,
     });
 
     state
@@ -691,13 +740,10 @@ fn spawn_session_pump(
                 ctrl_msg = ctrl_rx.recv(), if ctrl_open => {
                     match ctrl_msg {
                         Ok(ControlMessage::Features { .. }) => {
-                            let webrtc_ok = controller.peer_features().has(FEATURE_WEBRTC_P2P);
                             let audio_ok = controller.peer_features().has(FEATURE_AUDIO);
-                            session.webrtc_supported.store(webrtc_ok, Ordering::Release);
                             let cap_json = serde_json::json!({
                                 "type": "capabilities",
                                 "audioSupported": audio_ok,
-                                "webrtcSupported": webrtc_ok,
                             }).to_string();
                             session.broadcast_frame(pack_stream_frame(FRAME_KIND_META, 0, 0, cap_json.as_bytes()), false);
                         }
@@ -975,23 +1021,6 @@ fn handle_incoming_control(session: &WebSession, msg: ControlMessage) {
                 false,
             );
         }
-        ControlMessage::WebRtcSignal {
-            session_tag,
-            kind,
-            payload,
-        } => {
-            let body = serde_json::json!({
-                "type": "webrtc_signal",
-                "sessionTag": session_tag,
-                "kind": kind,
-                "payload": payload,
-            })
-            .to_string();
-            session.broadcast_frame(
-                pack_stream_frame(FRAME_KIND_META, 0, 0, body.as_bytes()),
-                false,
-            );
-        }
         _ => {}
     }
 }
@@ -1167,10 +1196,6 @@ enum WebAction {
     },
     Clipboard {
         text: String,
-    },
-    WebRtcSignal {
-        kind: String,
-        payload: String,
     },
 }
 
@@ -1483,23 +1508,6 @@ async fn execute_web_action(session: &WebSession, action: WebAction) -> Result<(
                 && let Some(ctrl) = &session.controller
             {
                 let _ = ctrl.send_clipboard(&ClipboardMessage::Text(text)).await;
-            }
-        }
-        WebAction::WebRtcSignal { kind, payload } => {
-            let k = kind.trim();
-            if !matches!(k, "offer" | "answer" | "ice" | "reset")
-                || payload.len() > WEBRTC_SIGNAL_MAX
-            {
-                return Err(bad_request());
-            }
-            if let Some(ctrl) = &session.controller {
-                let _ = ctrl
-                    .send_control(ControlMessage::WebRtcSignal {
-                        session_tag: 1,
-                        kind: k.to_owned(),
-                        payload,
-                    })
-                    .await;
             }
         }
     }

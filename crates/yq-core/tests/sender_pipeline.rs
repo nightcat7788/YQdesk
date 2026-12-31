@@ -501,6 +501,57 @@ async fn stopped_frames_never_give_the_writer_up() {
 }
 
 #[tokio::test]
+async fn declined_refresh_retries_on_the_next_capture_and_counts_only_real_keys() {
+    struct DeclineSecondKey(usize);
+    impl Encoder for DeclineSecondKey {
+        fn encode(
+            &mut self,
+            frame: CapturedFrame,
+            force: bool,
+        ) -> Result<EncodedBytes, PlatformError> {
+            self.0 += usize::from(force);
+            encoder().encode(frame, force && self.0 != 2)
+        }
+    }
+
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        DeclineSecondKey(0),
+        SenderConfig {
+            keyframe_interval: 0,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+    let mut stats = sender.snapshot.clone();
+    let mut frames = Vec::new();
+    let mut marker = 0;
+    push_read_one(&control, &session, &mut frames, &mut marker).await;
+    session
+        .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        stats.wait_for(|s| s.keyframe_requests == 1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for _ in 0..3 {
+        push_read_one(&control, &session, &mut frames, &mut marker).await;
+    }
+    sender.stop();
+    sender.join().await.unwrap();
+    let keys: Vec<_> = frames.iter().map(|(_, f)| f & FLAG_KEYFRAME != 0).collect();
+    assert_eq!(keys, [true, false, true, false]);
+    assert_eq!(stats.borrow().keyframes, 2);
+}
+
+#[tokio::test]
 async fn keyframe_request_forces_the_next_frame_key() {
     let (remote, session) = connected_pair().await;
     let (capture, control) = FakeCapture::new(1920, 1080);

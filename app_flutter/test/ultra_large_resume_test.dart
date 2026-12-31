@@ -208,6 +208,10 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('1.00 TB'), findsOneWidget);
+      final hitBox = tester.getSize(
+        find.byKey(const Key('transfer_pause_ultra-1')),
+      );
+      expect(hitBox.shortestSide, greaterThanOrEqualTo(38));
       expect(find.byKey(const Key('transfer_pause_ultra-1')), findsOneWidget);
       expect(find.byKey(const Key('transfer_resume_ultra-1')), findsNothing);
       expect(find.byKey(const Key('transfer_retry_ultra-1')), findsNothing);

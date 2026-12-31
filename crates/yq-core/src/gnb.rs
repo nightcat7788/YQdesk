@@ -531,6 +531,18 @@ pub fn parse_gnb_conf_dir(conf_dir: &Path) -> Result<GnbParsedConf, String> {
             continue;
         }
         let lower = line.to_ascii_lowercase();
+        // The config parser may override CLI switches. Keep discovery settings
+        // under the same policy as the account and room launch paths.
+        let option = lower
+            .trim_start_matches(['\u{feff}', '-', ' '])
+            .replace('_', "-");
+        if ["node-detect", "multi-socket", "port-detect", "extreme"]
+            .iter()
+            .any(|key| option.starts_with(key))
+            || option == "e"
+        {
+            return Err("node.conf 包含自定义 UDP 探测设置，请移除相关选项后重试。YQdesk 会自动限制探测范围。".to_owned());
+        }
         for forbidden in ["ctl-block", "log-file-path", "pid-file", "node-cache-file"] {
             if lower.starts_with(forbidden) {
                 return Err(format!(
@@ -730,10 +742,15 @@ fn parse_key_u64(line: &str, key: &str) -> Option<u64> {
 
 fn finalize_ctl_node(mut node: GnbCtlNodeStatus) -> GnbCtlNodeStatus {
     node.direct = !node.is_local && (node.ipv4_direct || node.ipv6_direct);
-    let usec = if node.addr4_ping_latency_usec > 0 {
+    // GNB 1.7.0 clears the direct flag on timeout but retains the last RTT.
+    let usec = if !node.direct {
+        0
+    } else if node.ipv4_direct && node.addr4_ping_latency_usec > 0 {
         node.addr4_ping_latency_usec
-    } else {
+    } else if node.ipv6_direct {
         node.addr6_ping_latency_usec
+    } else {
+        0
     };
     node.latency_ms = (usec / 1_000).min(u64::from(u32::MAX)) as u32;
     node
@@ -887,13 +904,10 @@ fn is_gnb_wintun(name: &str, adapter: &str, ip: Ipv4Addr) -> bool {
 fn gnb_interface_up(ip: Ipv4Addr) -> bool {
     if_addrs::get_if_addrs().is_ok_and(|interfaces| {
         interfaces.iter().any(|iface| {
-            if !iface.is_oper_up() || iface.ip() != IpAddr::V4(ip) {
-                return false;
-            }
+            let up = iface.is_oper_up() && iface.ip() == IpAddr::V4(ip);
             #[cfg(windows)]
-            return is_gnb_wintun(&iface.name, &iface.adapter_name, ip);
-            #[cfg(not(windows))]
-            true
+            let up = up && is_gnb_wintun(&iface.name, &iface.adapter_name, ip);
+            up
         })
     })
 }
@@ -979,6 +993,49 @@ pub fn sample_gnb_ctl(
     checked_ctl_output(success, &bytes, gnb_interface_up)
 }
 
+/// Only run the Windows engine/driver combination validated for our UDP policy.
+/// Reuse the packaging lock. Do not hash on every poll of an existing process.
+pub fn verify_windows_gnb_runtime(exe: &Path) -> Result<(), String> {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../packaging/windows/gnb-win64.json"))
+            .map_err(|_| "无法读取内置 GNB 组件清单".to_owned())?;
+    for name in ["gnb.exe", "gnb_ctl.exe", "wintun.dll"] {
+        let path = exe.with_file_name(name);
+        let valid = manifest["files"][name].as_str().is_some_and(|expected| {
+            let Ok(mut file) = std::fs::File::open(path) else {
+                return false;
+            };
+            let mut hash = Sha256::new();
+            let mut buffer = [0u8; 16384];
+            loop {
+                match std::io::Read::read(&mut file, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => hash.update(&buffer[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            expected.eq_ignore_ascii_case(&hex_lower(&hash.finalize()))
+        });
+        if !valid {
+            return Err(format!(
+                "GNB 组件 {name} 缺失或版本不匹配，已阻止启动。请用同一安装包修复，仍可使用局域网直连"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mismatched_engine_is_rejected_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("gnb.exe");
+    std::fs::write(&exe, b"stale").unwrap();
+    let error = verify_windows_gnb_runtime(&exe).unwrap_err();
+    assert!(error.contains("gnb.exe") && error.contains("局域网直连"));
+    assert!(!error.contains(&dir.path().display().to_string()));
+}
+
 /// Discovered `gnb.exe`, `gnb_ctl.exe`, and `wintun.dll` paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GnbBinaryProbe {
@@ -1045,6 +1102,13 @@ pub fn build_validated_gnb_args(
     ctl_block_path: &Path,
 ) -> Result<Vec<String>, String> {
     ensure_path_not_reparse_point(ctl_block_path)?;
+    // Use only advertised endpoints. GNB restores its adjacent-port
+    // defaults unless all three fields of port-detect are present.
+    const DISCOVERY_FLAGS: [&str; 3] = [
+        "--node-detect-worker=off",
+        "--multi-socket=off",
+        "--port-detect=0,1024,65535",
+    ];
     let map_str = ctl_block_path.to_string_lossy().trim().to_owned();
     if map_str.is_empty()
         || map_str.starts_with('-')
@@ -1053,7 +1117,7 @@ pub fn build_validated_gnb_args(
         return Err("无效的 GNB 控制块路径".to_owned());
     }
     let mode = GnbMode::parse(mode_raw).ok_or_else(|| format!("无效的 GNB 模式：{mode_raw}"))?;
-    match mode {
+    let mut args = match mode {
         GnbMode::Account | GnbMode::Room => {
             let valid_id = validate_gnb_node_id(node_id)?;
             let valid_index = normalize_and_validate_gnb_index_addr(index_addr)?;
@@ -1065,7 +1129,7 @@ pub fn build_validated_gnb_args(
             } else {
                 listen_port
             };
-            Ok(vec![
+            vec![
                 "-n".to_owned(),
                 valid_id.to_string(),
                 "-I".to_owned(),
@@ -1074,32 +1138,66 @@ pub fn build_validated_gnb_args(
                 valid_route,
                 "-p".to_owned(),
                 valid_pass,
-                "-E".to_owned(),
                 "-l".to_owned(),
                 port.to_string(),
-                "-b".to_owned(),
-                map_str,
-                "-q".to_owned(),
-            ])
+            ]
         }
         GnbMode::CustomConf => {
             let conf_path = Path::new(custom_conf_dir.trim());
             let _ = parse_gnb_conf_dir(conf_path)?;
             let conf_str = conf_path.to_string_lossy().trim().to_owned();
-            Ok(vec![
-                "-c".to_owned(),
-                conf_str,
-                "-b".to_owned(),
-                map_str,
-                "-q".to_owned(),
-            ])
+            vec!["-c".to_owned(), conf_str]
         }
-    }
+    };
+    args.extend(["-b".to_owned(), map_str]);
+    args.extend(DISCOVERY_FLAGS.map(str::to_owned));
+    args.push("-q".to_owned());
+    Ok(args)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_starts_never_enable_port_sweeps_or_multiple_sockets() {
+        for mode in ["account", "room"] {
+            for port in [0, 9901] {
+                let args = build_validated_gnb_args(
+                    mode,
+                    1001,
+                    "192.0.2.1/9001",
+                    "1001|10.199.0.1|255.255.0.0,1002|10.199.0.2|255.255.0.0",
+                    "11223344",
+                    port,
+                    "",
+                    Path::new("managed-test.map"),
+                )
+                .unwrap();
+                assert!(!args.iter().any(|arg| arg == "-E"));
+                for (flag, value) in [
+                    ("--node-detect-worker", "off"),
+                    ("--multi-socket", "off"),
+                    ("--port-detect", "0,1024,65535"),
+                ] {
+                    let settings = args
+                        .iter()
+                        .filter(|s| s.starts_with(flag))
+                        .collect::<Vec<_>>();
+                    assert_eq!(settings, [&format!("{flag}={value}")]);
+                }
+                let expected = if port == 0 {
+                    DEFAULT_GNB_LISTEN_PORT
+                } else {
+                    port
+                };
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == "-l" && pair[1] == expected.to_string())
+                );
+            }
+        }
+    }
 
     /// Exact output format emitted by `ctl/gnb_ctl_dump.c` (`gnb_ctl_dump_status`).
     const SAMPLE_GNB_CTL_DUMP: &str = r#"conf->conf_dir[]
@@ -1191,6 +1289,8 @@ detect_count 35
         assert!(checked_ctl_output(false, dump, |_| true).is_err());
         assert!(checked_ctl_output(true, dump, |_| false).is_err());
         for partial in [
+            // gnb_ctl 1.7.0 exits successfully even when the map is unavailable.
+            "open ctl block error [fixture.map]\n",
             "wan4_port[9002]",
             "node 1001\nipv4 Local node",
             "node 1001\ntun_ipv4 10.199.0.1\nipv4 Direct Point to Point",
@@ -1221,6 +1321,25 @@ detect_count 35
         std::fs::create_dir(&path).unwrap();
         assert!(clear_gnb_ctl_map(&path).is_err());
         assert!(path.is_dir());
+    }
+
+    #[test]
+    fn ctl_latency_ignores_stale_samples_from_inactive_address_families() {
+        for (v4, v6, us4, expected_ms) in [
+            ("InDirect", "Direct Point to Point", 8_400, 14),
+            ("InDirect", "InDirect", 8_400, 0),
+            ("Direct Point to Point", "InDirect", 0, 0),
+            ("Direct Point to Point", "Direct Point to Point", 8_400, 8),
+            ("Direct Point to Point", "Direct Point to Point", 0, 14),
+            ("Local node", "Local node", 8_400, 0),
+        ] {
+            let dump = format!(
+                "node 1002\ntun_ipv4 10.199.0.2\nipv6 {v6}\nipv4 {v4}\n\
+                 addr6_ping_latency_usec:14900\naddr4_ping_latency_usec:{us4}\n"
+            );
+            let status = parse_gnb_ctl_status(&dump).unwrap();
+            assert_eq!(status.nodes[0].latency_ms, expected_ms, "{dump}");
+        }
     }
 
     #[test]
@@ -1342,6 +1461,48 @@ detect_count 35
         assert_eq!(parsed.local_virtual_ip, Ipv4Addr::new(10, 1, 0, 1));
         assert_eq!(parsed.listen_port, Some(9003));
         assert_eq!(parsed.routes.len(), 2);
+
+        // Custom configs cannot reactivate native port prediction.
+        let dir = conf_dir.to_str().unwrap();
+        let args = build_validated_gnb_args(
+            "custom_conf",
+            0,
+            "",
+            "",
+            "",
+            0,
+            dir,
+            Path::new("custom-test.map"),
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                dir,
+                "-b",
+                "custom-test.map",
+                "--node-detect-worker=off",
+                "--multi-socket=off",
+                "--port-detect=0,1024,65535",
+                "-q"
+            ]
+        );
+        for override_line in [
+            "node-detect-worker on",
+            "MULTI_SOCKET on",
+            "port-detect 25,1024,65535",
+            "--port-detect=9",
+            "-E",
+            "extreme-nat-traversal on",
+        ] {
+            std::fs::write(
+                conf_dir.join("node.conf"),
+                format!("nodeid 1001\n{override_line}\n"),
+            )
+            .unwrap();
+            assert!(parse_gnb_conf_dir(&conf_dir).unwrap_err().contains("UDP"));
+        }
 
         // Missing local node in route.conf must fail.
         let bad_dir = tmp.path().join("1099");

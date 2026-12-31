@@ -43,7 +43,8 @@ use crate::transport::controlled::{ControlledSession, SessionError};
 use crate::transport::controller::ControllerSession;
 
 use super::archive::{
-    TempBundleGuard, is_folder_bundle_name, is_symlink_or_reparse, stage_directory_bundle,
+    TempBundleGuard, bundle_file_name_for_name, is_folder_bundle_name, is_symlink_or_reparse,
+    stage_directory_bundle,
 };
 use super::browse::{list_dir, make_dir};
 use super::fast_hash::{
@@ -237,6 +238,7 @@ pub enum FileError {
 /// `FilePull`. The path never goes to the logs.
 pub(crate) struct Outbound {
     pub meta: OfferMeta,
+    pull_request_id: Option<u32>,
     pub is_folder: bool,
     pub ultra_fast: bool,
     pub segment_bytes: u64,
@@ -282,12 +284,50 @@ pub(crate) struct Inbound {
     pub verify_notify: Arc<Notify>,
 }
 
-/// Which kind of outgoing request a pending entry waits for.
-#[derive(Clone, Copy, PartialEq)]
+/// The result is held separately from FileEvent: the bounded UI channel
+/// can drop updates and snapshots may still include older, same-name rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullResponse {
+    Pending,
+    Queued,
+    Offered(TransferId),
+    Failed,
+}
+
+/// Session-local handle to a pull. The original path never goes in a log.
+pub struct PullRequest {
+    id: u32,
+    path: String,
+    names: [String; 2],
+    response: watch::Sender<PullResponse>,
+}
+
+impl PullRequest {
+    pub fn remote_path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn response(&self) -> PullResponse {
+        *self.response.borrow()
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
+}
+
 enum PendingKind {
     Browse,
     Mkdir,
-    Pull,
+    Pull(Arc<PullRequest>),
+}
+
+impl PendingKind {
+    fn fail(self) {
+        if let Self::Pull(pull) = self {
+            pull.response.send_replace(PullResponse::Failed);
+        }
+    }
 }
 
 /// The engine's outbound send slot and the offers waiting for it: at most
@@ -478,11 +518,35 @@ impl FileEngine {
     /// goes out as the ones before it end (the waiting record shows as
     /// `Waiting` in the transfer list).
     pub async fn offer(&self, path: PathBuf) -> Result<TransferId, FileError> {
+        self.offer_file_as(self.new_transfer_id(), path).await
+    }
+
+    /// Allocate the real transfer id before starting any blocking filesystem
+    /// work. A host can now register a cancellable preparation row first.
+    pub fn prepare_send(
+        self: &Arc<Self>,
+        path: PathBuf,
+        is_dir: bool,
+    ) -> (
+        TransferId,
+        impl Future<Output = Result<TransferId, FileError>> + Send + use<>,
+    ) {
+        let id = self.new_transfer_id();
+        let engine = Arc::clone(self);
+        (id, async move {
+            if is_dir {
+                engine.offer_directory_as(id, path).await
+            } else {
+                engine.offer_file_as(id, path).await
+            }
+        })
+    }
+
+    async fn offer_file_as(&self, id: TransferId, path: PathBuf) -> Result<TransferId, FileError> {
         if !self.peer.has(FEATURE_FILE_TRANSFER) {
             debug!("offer refused: the peer has not announced the file-transfer feature");
             return Err(FileError::FeatureOff);
         }
-        let id = self.new_transfer_id();
         let peer_ultra = self.peer.has(FEATURE_ULTRA_FILE_TRANSFER);
         let threshold = self.effective_ultra_threshold();
         let seg_bytes = self.effective_segment_bytes();
@@ -520,11 +584,19 @@ impl FileEngine {
     /// `<= 16 GiB`) and offers it over the file streams; the staged `.yqdir`
     /// is automatically deleted once the transfer finishes, fails, or cancels.
     pub async fn offer_directory(&self, dir_path: PathBuf) -> Result<TransferId, FileError> {
+        self.offer_directory_as(self.new_transfer_id(), dir_path)
+            .await
+    }
+
+    async fn offer_directory_as(
+        &self,
+        id: TransferId,
+        dir_path: PathBuf,
+    ) -> Result<TransferId, FileError> {
         if !self.peer.has(FEATURE_FILE_TRANSFER) || !self.peer.has(FEATURE_FOLDER_TRANSFER) {
             debug!("directory offer refused: peer lacks file or folder transfer feature");
             return Err(FileError::FeatureOff);
         }
-        let id = self.new_transfer_id();
         let seg_bytes = self.effective_segment_bytes();
         if self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
             let scan_dir = dir_path.clone();
@@ -605,6 +677,7 @@ impl FileEngine {
             let mut out = self.lock_out();
             let record = Outbound {
                 meta: meta.clone(),
+                pull_request_id: None,
                 is_folder,
                 ultra_fast,
                 segment_bytes,
@@ -640,7 +713,29 @@ impl FileEngine {
     /// Asks the peer to send one of its files over; the peer answers with
     /// an offer (a transfer of its own making) or an `OpResult` failure.
     pub async fn pull(&self, remote_path: String) -> Result<(), FileError> {
-        self.request(remote_path, PendingKind::Pull).await
+        self.send_pull(self.prepare_pull(remote_path)).await
+    }
+
+    /// Reserve the handle before dispatch so even an immediate answer or
+    /// disconnect can be reconciled by the caller.
+    pub fn prepare_pull(&self, path: String) -> Arc<PullRequest> {
+        let base = path
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        let names = [base.to_owned(), bundle_file_name_for_name(base)];
+        Arc::new(PullRequest {
+            id: self.next_request_id(),
+            path,
+            names,
+            response: watch::channel(PullResponse::Pending).0,
+        })
+    }
+
+    pub async fn send_pull(&self, pull: Arc<PullRequest>) -> Result<(), FileError> {
+        self.request(pull.path.clone(), PendingKind::Pull(pull))
+            .await
     }
 
     /// Asks the peer for one directory listing; the reply arrives as
@@ -659,19 +754,25 @@ impl FileEngine {
     /// send, arm the pending entry's expiry.
     async fn request(&self, path: String, kind: PendingKind) -> Result<(), FileError> {
         if !self.peer.has(FEATURE_FILE_TRANSFER) {
+            kind.fail();
             return Err(FileError::FeatureOff);
         }
-        let request_id = self.next_request_id();
-        let msg = match kind {
+        let request_id = match &kind {
+            PendingKind::Pull(pull) => pull.id,
+            _ => self.next_request_id(),
+        };
+        let msg = match &kind {
             PendingKind::Browse => ControlMessage::FileBrowse { request_id, path },
             PendingKind::Mkdir => ControlMessage::FileMkdir { request_id, path },
-            PendingKind::Pull => ControlMessage::FilePull { request_id, path },
+            PendingKind::Pull(_) => ControlMessage::FilePull { request_id, path },
         };
         // Register pending BEFORE sending so a fast loopback/LAN reply can
         // never arrive and be dropped before the pending entry exists.
-        self.register_pending(request_id, kind);
+        self.register_pending(request_id, kind).await;
         if self.transport.send_control(msg).await.is_err() {
-            self.lock_pending().remove(&request_id);
+            if let Some(kind) = self.lock_pending().remove(&request_id) {
+                kind.fail();
+            }
             return Err(FileError::Closed);
         }
         Ok(())
@@ -680,6 +781,22 @@ impl FileEngine {
     /// The application pump: every control message the subscription hands
     /// over goes through here.
     pub fn on_control(&self, msg: &ControlMessage) {
+        // Offers have no request id on the wire. Match only a currently
+        // outstanding request, never an older row from the transfer list.
+        let reply = match msg {
+            ControlMessage::FileOffer {
+                transfer_id, name, ..
+            }
+            | ControlMessage::FileUltraOffer {
+                transfer_id, name, ..
+            }
+            | ControlMessage::FileTreeOffer {
+                transfer_id,
+                root_name: name,
+                ..
+            } => self.take_pull(name).map(|pull| (pull, *transfer_id)),
+            _ => None,
+        };
         match msg {
             ControlMessage::FileOffer {
                 transfer_id,
@@ -760,11 +877,23 @@ impl FileEngine {
                 // A listing carries no request id; the oldest still-pending
                 // browse entry is retired when it arrives.
                 self.emit(FileEvent::Listing(listing.clone()));
-                self.clear_one_pending(PendingKind::Browse);
+                self.clear_one_browse();
             }
-            ControlMessage::FileOpResult { request_id, error }
-                if self.lock_pending().remove(request_id).is_some() =>
-            {
+            ControlMessage::FileOpResult { request_id, error } => {
+                let mut pending = self.lock_pending();
+                if error.is_empty()
+                    && let Some(PendingKind::Pull(pull)) = pending.get(request_id)
+                {
+                    // Queue acknowledgement, not the final offer. Do not
+                    // consume an unrelated mkdir/clipboard completion.
+                    pull.response.send_replace(PullResponse::Queued);
+                    return;
+                }
+                let Some(kind) = pending.remove(request_id) else {
+                    return;
+                };
+                drop(pending);
+                kind.fail();
                 self.emit(FileEvent::OpResult {
                     request_id: *request_id,
                     error: error.clone(),
@@ -812,6 +941,14 @@ impl FileEngine {
             } => self.on_tree_need_batch(*transfer_id, items, *eof),
             _ => {}
         }
+        if let Some((pull, id)) = reply {
+            let response = if self.lock_inc().contains_key(&id) {
+                PullResponse::Offered(id)
+            } else {
+                PullResponse::Failed
+            };
+            pull.response.send_replace(response);
+        }
     }
 
     /// The application pump: every inbound `File` stream the hook hands
@@ -841,6 +978,14 @@ impl FileEngine {
             let mut out = self.lock_out();
             if let Some(record) = out.get_mut(&id).filter(|r| !terminal(r.state)) {
                 found = true;
+                if let Some(request_id) = record.pull_request_id {
+                    // The peer cannot match FileCancel before the offer.
+                    // Already-offered requests ignore this extra result.
+                    self.send_now(ControlMessage::FileOpResult {
+                        request_id,
+                        error: CANCELLED_ERROR.into(),
+                    });
+                }
                 let _ = record.cancelled_tx.send(true);
                 record.done_notify.notify_one();
                 if let Some(supervisor) = record.supervisor.take() {
@@ -1137,33 +1282,85 @@ impl FileEngine {
 
     /// Arms one outgoing request's pending entry: after [`PENDING_TIMEOUT`]
     /// an entry still present expires with the brief's unanswered message.
-    fn register_pending(&self, request_id: u32, kind: PendingKind) {
-        self.lock_pending().insert(request_id, kind);
-        let pending = Arc::clone(&self.pending);
-        let events = self.events.clone();
+    async fn register_pending(&self, request_id: u32, kind: PendingKind) {
+        // A FileOpResult has the exact request id. FileOffer and its folder
+        // variants carry only a name. Serialize just the overlapping names,
+        // including the legacy folder bundle alias, until the first reply.
+        loop {
+            let mut wait = {
+                let mut pending = self.lock_pending();
+                let conflict = match &kind {
+                    PendingKind::Pull(new) => pending.values().find_map(|other| match other {
+                        PendingKind::Pull(old)
+                            if new.names.iter().any(|name| old.matches(name)) =>
+                        {
+                            Some(old.response.subscribe())
+                        }
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                let Some(wait) = conflict else {
+                    pending.insert(request_id, kind);
+                    break;
+                };
+                wait
+            };
+            let _ = wait.changed().await;
+        }
+        let engine = self.weak_engine();
         tokio::spawn(async move {
-            tokio::time::sleep(PENDING_TIMEOUT).await;
-            if pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&request_id)
-                .is_some()
-            {
-                let _ = events.try_send(FileEvent::OpResult {
-                    request_id,
-                    error: PEER_UNANSWERED.into(),
-                });
+            let mut queue_grace = true;
+            loop {
+                tokio::time::sleep(PENDING_TIMEOUT).await;
+                let Some(engine) = engine.upgrade() else {
+                    return;
+                };
+                let mut pending = engine.lock_pending();
+                if let Some(PendingKind::Pull(pull)) = pending.get(&request_id) {
+                    // New peers acknowledge admission. Older peers only send
+                    // an offer after the active transfer releases the slot.
+                    // Neither queue wait counts as an unanswered request.
+                    if engine.lock_inc().values().any(|r| !terminal(r.state)) {
+                        queue_grace = true;
+                        continue;
+                    }
+                    if queue_grace && pull.response() == PullResponse::Queued {
+                        // Bound a lost offer even after a positive ack.
+                        queue_grace = false;
+                        continue;
+                    }
+                }
+                if let Some(kind) = pending.remove(&request_id) {
+                    kind.fail();
+                    engine.emit(FileEvent::OpResult {
+                        request_id,
+                        error: PEER_UNANSWERED.into(),
+                    });
+                }
+                return;
             }
         });
     }
 
-    /// Retires the oldest still-pending entry of one kind (the listing
-    /// reply carries no request id, so the correlation is by order).
-    fn clear_one_pending(&self, kind: PendingKind) {
+    fn take_pull(&self, name: &str) -> Option<Arc<PullRequest>> {
+        let mut pending = self.lock_pending();
+        let request_id = pending.iter().find_map(|(id, kind)| match kind {
+            PendingKind::Pull(pull) if pull.matches(name) => Some(*id),
+            _ => None,
+        })?;
+        match pending.remove(&request_id) {
+            Some(PendingKind::Pull(pull)) => Some(pull),
+            _ => None,
+        }
+    }
+
+    /// The listing reply carries no request id, so correlate by order.
+    fn clear_one_browse(&self) {
         let mut pending = self.lock_pending();
         let oldest = pending
             .iter()
-            .filter(|(_, k)| **k == kind)
+            .filter(|(_, k)| matches!(k, PendingKind::Browse))
             .map(|(id, _)| *id)
             .min();
         if let Some(id) = oldest {
@@ -1247,10 +1444,6 @@ impl FileEngine {
             debug!("ignoring a file offer from a peer without the feature");
             return;
         }
-        // A peer answers `FilePull` with a `FileOffer` rather than an
-        // `OpResult`; clear the matching pending entry so it does not fire
-        // a false "peer unanswered" error 10 s later.
-        self.clear_one_pending(PendingKind::Pull);
         if streams == 0 || streams > FILE_STREAMS {
             debug!(name = %name, streams, "refusing a file offer with invalid stream count");
             self.send_now(ControlMessage::FileAnswer {
@@ -1366,7 +1559,6 @@ impl FileEngine {
         if !self.peer.has(FEATURE_FILE_TRANSFER) || !self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
             return;
         }
-        self.clear_one_pending(PendingKind::Pull);
         if streams == 0 || streams > FILE_STREAMS {
             self.send_now(ControlMessage::FileAnswer {
                 transfer_id,
@@ -1515,7 +1707,6 @@ impl FileEngine {
         if !self.peer.has(FEATURE_FILE_TRANSFER) || !self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
             return;
         }
-        self.clear_one_pending(PendingKind::Pull);
         if self.lock_inc().values().any(|r| !terminal(r.state)) {
             self.send_now(ControlMessage::FileAnswer {
                 transfer_id,
@@ -1792,6 +1983,7 @@ impl FileEngine {
             let (cancelled_tx, cancelled_rx) = watch::channel(false);
             let record = Outbound {
                 meta: meta.clone(),
+                pull_request_id: Some(request_id),
                 is_folder,
                 ultra_fast,
                 segment_bytes: seg_bytes,
@@ -1815,6 +2007,14 @@ impl FileEngine {
             engine.emit(FileEvent::Update(view));
             if engine.take_send_slot(id, &meta.name) {
                 engine.send_queued_offer(id, meta.name, msg);
+            } else {
+                // A queued offer cannot be sent until the active sender
+                // finishes. Acknowledge just this pull using the existing
+                // success response understood by older peers.
+                engine.send_now(ControlMessage::FileOpResult {
+                    request_id,
+                    error: String::new(),
+                });
             }
         });
     }

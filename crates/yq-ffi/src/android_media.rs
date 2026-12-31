@@ -5,20 +5,22 @@
 //! preservation, and C-ABI buffer sizing invariants on desktop CI as well.
 
 use std::collections::VecDeque;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock, PoisonError};
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use std::time::{Duration, Instant};
 
 use yq_core::platform::{AudioSink, PlatformError};
 use yq_core::protocol::AudioFormat;
 #[cfg(target_os = "android")]
-use yq_core::protocol::{Codec, ControlMessage, FEATURE_AUDIO};
-#[cfg(target_os = "android")]
+use yq_core::protocol::FEATURE_AUDIO;
+#[cfg(any(target_os = "android", test))]
+use yq_core::protocol::{Codec, ControlMessage};
+#[cfg(any(target_os = "android", test))]
 use yq_core::transport::controller::ControllerSession;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 use crate::state::AppState;
 
 #[allow(dead_code)]
@@ -45,10 +47,58 @@ pub struct AndroidAudioChunk {
     pub pcm_le: Vec<u8>,
 }
 
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+#[derive(Default)]
+struct VideoQueue {
+    generation: u64,
+    display: u8,
+    requested: Option<u8>,
+    needs_keyframe: bool,
+    frames: VecDeque<AndroidVideoFrame>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl VideoQueue {
+    fn select(&mut self, display: u8) {
+        self.requested = None;
+        if self.display != display {
+            self.display = display;
+            self.needs_keyframe = true;
+            self.frames.clear();
+        }
+    }
+
+    fn push(&mut self, display: u8, frame: AndroidVideoFrame) -> bool {
+        if self.display != display {
+            // The first IDR can beat DisplaySwitched on a separate QUIC stream.
+            // A late keyframe from the old screen must never switch us back.
+            if self.requested != Some(display) || !frame.keyframe {
+                return false;
+            }
+            self.select(display);
+        }
+        if self.needs_keyframe && !frame.keyframe {
+            return false;
+        }
+        self.needs_keyframe = false;
+        if self.frames.len() >= MAX_VIDEO_QUEUE {
+            if frame.keyframe {
+                self.frames.clear();
+            } else if let Some(pos) = self.frames.iter().position(|f| !f.keyframe) {
+                self.frames.remove(pos);
+            } else {
+                self.frames.pop_front();
+            }
+        }
+        self.frames.push_back(frame);
+        true
+    }
+}
+
 /// Bounded lock-protected media bridge consumed by Android Kotlin/Flutter runner.
 #[derive(Default)]
 pub struct AndroidMediaBridge {
-    video: Mutex<VecDeque<AndroidVideoFrame>>,
+    video: Mutex<VideoQueue>,
     audio: Mutex<VecDeque<AndroidAudioChunk>>,
 }
 
@@ -58,36 +108,38 @@ impl AndroidMediaBridge {
         INSTANCE.get_or_init(AndroidMediaBridge::default)
     }
 
-    #[allow(dead_code)]
-    pub fn clear(&self) {
-        self.video
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+    #[cfg(any(target_os = "android", test))]
+    fn begin(&self, display: u8) -> u64 {
+        let mut q = self.video.lock().unwrap_or_else(PoisonError::into_inner);
+        *q = VideoQueue {
+            generation: q.generation.wrapping_add(1),
+            display,
+            needs_keyframe: true,
+            ..VideoQueue::default()
+        };
         self.audio
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        q.generation
     }
 
-    /// Enqueues an encoded video frame, dropping stale delta frames first when
-    /// backlogged so low-latency `MediaCodec` playback never accumulates lag.
-    #[allow(dead_code)]
-    pub fn push_video(&self, frame: AndroidVideoFrame) {
+    #[cfg(any(target_os = "android", test))]
+    fn with_video<T>(&self, generation: u64, f: impl FnOnce(&mut VideoQueue) -> T) -> Option<T> {
         let mut q = self.video.lock().unwrap_or_else(PoisonError::into_inner);
-        if frame.keyframe {
-            // A fresh keyframe supersedes any queued frames waiting behind it.
-            if q.len() >= MAX_VIDEO_QUEUE {
-                q.clear();
-            }
-        } else if q.len() >= MAX_VIDEO_QUEUE {
-            if let Some(pos) = q.iter().position(|f| !f.keyframe) {
-                q.remove(pos);
-            } else {
-                q.pop_front();
-            }
-        }
-        q.push_back(frame);
+        (q.generation == generation).then(|| f(&mut q))
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn finish(&self, generation: u64) {
+        self.with_video(generation, |q| {
+            q.generation = q.generation.wrapping_add(1);
+            q.frames.clear();
+            self.audio
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        });
     }
 
     /// Pops the oldest queued video frame if `buf_cap` fits its payload.
@@ -98,13 +150,13 @@ impl AndroidMediaBridge {
     /// - `Err(required_len)` (keeping the frame queued!) when `buf_cap < payload.len()`.
     pub fn pop_video_if_fits(&self, buf_cap: usize) -> Result<Option<AndroidVideoFrame>, usize> {
         let mut q = self.video.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(front) = q.front() else {
+        let Some(front) = q.frames.front() else {
             return Ok(None);
         };
         if front.payload.len() > buf_cap {
             return Err(front.payload.len());
         }
-        Ok(q.pop_front())
+        Ok(q.frames.pop_front())
     }
 
     #[allow(dead_code)]
@@ -167,16 +219,44 @@ impl AudioSink for AndroidAudioSink {
     }
 }
 
-/// Spawns the Android QUIC video-stream pump feeding `AndroidMediaBridge`.
-#[cfg(target_os = "android")]
+/// Owns exactly one pump. Dropping an old handle cannot clear a newer session.
+#[cfg(any(target_os = "android", test))]
+pub(crate) struct AndroidVideoPump {
+    generation: u64,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidVideoPump {
+    pub(crate) fn request_display(&self, id: u8) {
+        AndroidMediaBridge::global().with_video(self.generation, |q| {
+            q.requested = (q.display != id).then_some(id);
+        });
+    }
+
+    pub(crate) fn confirm_display(&self, id: u8) {
+        AndroidMediaBridge::global().with_video(self.generation, |q| q.select(id));
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Drop for AndroidVideoPump {
+    fn drop(&mut self) {
+        self.task.abort();
+        AndroidMediaBridge::global().finish(self.generation);
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn spawn_android_video_pump(
     session: Arc<ControllerSession>,
     state: Arc<AppState>,
     negotiated_codec: Codec,
-) -> tokio::task::JoinHandle<()> {
-    AndroidMediaBridge::global().clear();
-    tokio::spawn(async move {
-        let mut needs_kf = true;
+    display: u8,
+) -> AndroidVideoPump {
+    let bridge = AndroidMediaBridge::global();
+    let generation = bridge.begin(display);
+    let task = tokio::spawn(async move {
         while let Ok(Some(stream)) = session.next_frame_stream().await {
             let hdr = stream.header.clone();
             let budget = if hdr.is_keyframe() {
@@ -185,34 +265,47 @@ pub(crate) fn spawn_android_video_pump(
                 Duration::from_millis(120)
             };
             let Ok(payload) = stream.read_payload(Instant::now() + budget).await else {
-                needs_kf = true;
-                let _ = session
-                    .send_control(ControlMessage::KeyframeRequest { after_seq: hdr.seq })
-                    .await;
+                let current = bridge.with_video(generation, |q| {
+                    if hdr.display_id != q.display && q.requested != Some(hdr.display_id) {
+                        return false;
+                    }
+                    if hdr.display_id == q.display {
+                        q.needs_keyframe = true;
+                    }
+                    true
+                });
+                if current == Some(true) {
+                    let _ = session
+                        .send_control(ControlMessage::KeyframeRequest { after_seq: hdr.seq })
+                        .await;
+                }
                 continue;
             };
-            if hdr.is_keyframe() {
-                needs_kf = false;
-            } else if needs_kf {
-                continue;
-            }
-            if hdr.width > 0 && hdr.height > 0 {
-                state.update(|s| {
-                    s.session.width = u32::from(hdr.width);
-                    s.session.height = u32::from(hdr.height);
-                });
-            }
-            AndroidMediaBridge::global().push_video(AndroidVideoFrame {
+            let frame = AndroidVideoFrame {
                 codec: negotiated_codec.as_u8(),
                 keyframe: hdr.is_keyframe(),
                 width: hdr.width,
                 height: hdr.height,
                 pts_us: hdr.capture_ns / 1_000,
                 payload,
-            });
+            };
+            if bridge
+                .with_video(generation, |q| {
+                    if q.push(hdr.display_id, frame) && hdr.width > 0 && hdr.height > 0 {
+                        state.update(|s| {
+                            s.session.width = u32::from(hdr.width);
+                            s.session.height = u32::from(hdr.height);
+                        });
+                    }
+                })
+                .is_none()
+            {
+                break;
+            }
         }
-        AndroidMediaBridge::global().clear();
-    })
+        bridge.finish(generation);
+    });
+    AndroidVideoPump { generation, task }
 }
 
 /// Starts Android Opus audio reception over QUIC datagrams when requested.
@@ -289,12 +382,99 @@ pub(crate) async fn handle_audio_toggle_android(
 mod tests {
     use super::*;
 
+    fn test_frame(keyframe: bool, byte: u8) -> AndroidVideoFrame {
+        AndroidVideoFrame {
+            codec: 0,
+            keyframe,
+            width: 64,
+            height: 64,
+            pts_us: 0,
+            payload: vec![byte],
+        }
+    }
+
+    #[test]
+    fn retired_android_pump_cannot_submit_or_clear_another_session() {
+        let bridge = AndroidMediaBridge::default();
+        let old = bridge.begin(0);
+        bridge.with_video(old, |q| assert!(q.push(0, test_frame(true, 1))));
+        let new = bridge.begin(0);
+        bridge.with_video(new, |q| assert!(q.push(0, test_frame(true, 2))));
+        assert_eq!(
+            bridge.with_video(old, |q| q.push(0, test_frame(true, 3))),
+            None
+        );
+        bridge.finish(old);
+        assert_eq!(bridge.pop_video_if_fits(8), Ok(Some(test_frame(true, 2))));
+        assert_eq!(bridge.pop_video_if_fits(8), Ok(None));
+        bridge.finish(new);
+        assert!(bridge.with_video(new, |_| ()).is_none());
+    }
+
+    #[test]
+    fn android_display_ack_can_precede_or_follow_the_only_idr() {
+        for early in [false, true] {
+            let mut q = VideoQueue::default();
+            assert!(q.push(0, test_frame(true, 1)));
+            q.requested = Some(2);
+            if !early {
+                q.select(2);
+            }
+            assert!(!q.push(2, test_frame(false, 2)));
+            assert!(q.push(2, test_frame(true, 3)));
+            if early {
+                q.select(2);
+            }
+            assert!(!q.push(0, test_frame(true, 4)));
+            assert!(q.push(2, test_frame(false, 5)));
+            assert_eq!(q.frames, [test_frame(true, 3), test_frame(false, 5)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn android_pump_accepts_new_display_frame_zero_and_stops_on_drop() {
+        let (remote, session) = yq_core::testutil::connected_pair().await;
+        let state = Arc::new(AppState::default());
+        let bridge = AndroidMediaBridge::global();
+        let pump = spawn_android_video_pump(session, state.clone(), Codec::H264, 0);
+        pump.request_display(2);
+        let mut writer = remote
+            .open_video(&yq_core::protocol::FrameHeader {
+                seq: 0,
+                capture_ns: 0,
+                codec: 0,
+                flags: yq_core::protocol::FLAG_KEYFRAME,
+                display_id: 2,
+                width: 64,
+                height: 64,
+                payload_len: 1,
+            })
+            .await
+            .unwrap();
+        writer.write_payload(&[7]).await.unwrap();
+        writer.finish().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.lock().session.width != 64 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        pump.confirm_display(2);
+        assert_eq!(bridge.pop_video_if_fits(8), Ok(Some(test_frame(true, 7))));
+        let generation = pump.generation;
+        drop(pump);
+        assert!(bridge.with_video(generation, |_| ()).is_none());
+    }
+
     #[test]
     fn android_media_bridge_preserves_keyframes_under_backpressure_and_enforces_buffer_sizing() {
         let bridge = AndroidMediaBridge::default();
+        let generation = bridge.begin(0);
+        let push = |frame| bridge.with_video(generation, |q| q.push(0, frame)).unwrap();
 
         // Push 1 keyframe + 15 delta frames (> MAX_VIDEO_QUEUE = 12).
-        bridge.push_video(AndroidVideoFrame {
+        push(AndroidVideoFrame {
             codec: 0,
             keyframe: true,
             width: 1920,
@@ -303,7 +483,7 @@ mod tests {
             payload: vec![0, 0, 0, 1, 0x67, 0x64],
         });
         for i in 1..=15u64 {
-            bridge.push_video(AndroidVideoFrame {
+            push(AndroidVideoFrame {
                 codec: 0,
                 keyframe: false,
                 width: 1920,

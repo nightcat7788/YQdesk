@@ -211,13 +211,36 @@ class YqPalette extends ThemeExtension<YqPalette> {
   }
 }
 
-/// Reusable Nano Banana super-ellipse brand mark rendered from
-/// `assets/brand/yqdesk_icon.png` with a 1px specular micro-shimmer rim and
-/// resilient `errorBuilder` fallback.
+/// Horizontal logo with the outlined YQdesk lettering for wide headers.
+class YqBrandLogo extends StatelessWidget {
+  const YqBrandLogo({super.key, this.height = 32});
+
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Image.asset(
+      dark
+          ? 'assets/brand/yqdesk_logo_dark.png'
+          : 'assets/brand/yqdesk_logo.png',
+      semanticLabel: 'YQdesk',
+      width: height * 539 / 111,
+      height: height,
+      fit: BoxFit.contain,
+      alignment: Alignment.centerLeft,
+      filterQuality: FilterQuality.medium,
+      errorBuilder: (context, error, stackTrace) => const Text('YQdesk'),
+    );
+  }
+}
+
+/// Square application mark. The asset fills the tile so it is clipped only once.
 class YqBrandMark extends StatelessWidget {
   const YqBrandMark({super.key, this.size = 34, this.borderRadius});
 
   static const String assetPath = 'assets/brand/yqdesk_icon.png';
+  static const String darkAssetPath = 'assets/brand/yqdesk_icon_dark.png';
 
   final double size;
   final double? borderRadius;
@@ -248,7 +271,7 @@ class YqBrandMark extends StatelessWidget {
       child: ClipRRect(
         borderRadius: radius,
         child: Image.asset(
-          assetPath,
+          isDark ? darkAssetPath : assetPath,
           width: size,
           height: size,
           fit: BoxFit.cover,

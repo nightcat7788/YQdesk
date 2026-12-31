@@ -18,6 +18,8 @@ pub struct LiveInputSink {
     sender: Mutex<Option<InputSender>>,
     seq: AtomicU32,
     mac_key_swap: AtomicBool,
+    #[cfg(any(windows, target_os = "macos"))]
+    waiting_for_frame: AtomicBool,
 }
 
 impl Default for LiveInputSink {
@@ -26,6 +28,8 @@ impl Default for LiveInputSink {
             sender: Mutex::new(None),
             seq: AtomicU32::new(1),
             mac_key_swap: AtomicBool::new(false),
+            #[cfg(any(windows, target_os = "macos"))]
+            waiting_for_frame: AtomicBool::new(false),
         }
     }
 }
@@ -46,18 +50,47 @@ pub(crate) fn remap_mac_key(scancode: u16, extended: bool, swap: bool) -> (u16, 
 }
 
 impl LiveInputSink {
+    /// A desktop pipeline can go away while the transport remains connected.
+    /// Release held input even if Flutter is still displaying its previous poll.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn wait_for_frame(&self, waiting: bool) {
+        if !self.waiting_for_frame.swap(waiting, Ordering::AcqRel) && waiting {
+            self.release_all();
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn accepts(&self, kind: &InputKind) -> bool {
+        #[cfg(target_os = "macos")]
+        let has_frame = crate::mac_controller::frame_metrics().0 != 0;
+        #[cfg(windows)]
+        let has_frame = true;
+        (has_frame && !self.waiting_for_frame.load(Ordering::Acquire))
+            || matches!(
+                kind,
+                InputKind::ReleaseAll
+                    | InputKind::KeyUp { .. }
+                    | InputKind::MouseButton { down: false, .. }
+                    | InputKind::PointerMode { relative: false }
+            )
+    }
+
     pub fn set(&self, sender: Option<InputSender>) {
         *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = sender;
     }
 
     pub fn send_kind(&self, kind: InputKind) {
+        let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(any(windows, target_os = "macos"))]
+        if !self.accepts(&kind) {
+            return;
+        }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let event = InputEvent {
             seq,
             t_ns: monotonic_ns(),
             kind,
         };
-        let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(sender) = guard.as_ref() {
             let _ = sender.send(event);
         }
@@ -144,22 +177,7 @@ impl LiveInputSink {
     }
 
     pub fn send_text(&self, text: &str) {
-        let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
-        if cleaned.is_empty() {
-            return;
-        }
-        let mut start = 0usize;
-        while start < cleaned.len() {
-            let mut end = (start + TEXT_CHUNK_BYTES).min(cleaned.len());
-            while end > start && !cleaned.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == start {
-                break;
-            }
-            self.send_kind(InputKind::Text(cleaned[start..end].to_owned()));
-            start = end;
-        }
+        for_each_text_chunk(text, |chunk| self.send_kind(InputKind::Text(chunk)));
     }
 
     pub fn send_shortcut(&self, combo: &str) -> Result<(), String> {
@@ -172,6 +190,24 @@ impl LiveInputSink {
             self.send_raw_key(scan, extended, false);
         }
         Ok(())
+    }
+}
+
+fn for_each_text_chunk(text: &str, mut send: impl FnMut(String)) {
+    let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
+    let mut rest = cleaned.as_str();
+    while !rest.is_empty() {
+        let mut end = TEXT_CHUNK_BYTES.min(rest.len());
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        // The receiver interprets each packet separately. Keep a Windows
+        // newline together so it cannot turn into two Enter presses.
+        if rest[..end].ends_with('\r') && rest[end..].starts_with('\n') {
+            end -= 1;
+        }
+        send(rest[..end].to_owned());
+        rest = &rest[end..];
     }
 }
 
@@ -206,5 +242,57 @@ pub fn resolve_shortcut_keys(combo: &str) -> Option<&'static [(u16, bool)]> {
             Some(&[(0x1D, false), (0x2A, false), (0x01, false)])
         }
         other => shortcut_by_id(other).map(|c| c.keys),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_chunks(text: &str) {
+        let mut chunks = Vec::new();
+        for_each_text_chunk(text, |part| chunks.push(part));
+        let cleaned = text.replace('\0', "");
+        assert_eq!(chunks.concat(), cleaned);
+        assert!(
+            chunks
+                .iter()
+                .all(|s| (1..=TEXT_CHUNK_BYTES).contains(&s.len()))
+        );
+        assert!(
+            chunks
+                .windows(2)
+                .all(|pair| { !(pair[0].ends_with('\r') && pair[1].starts_with('\n')) }),
+            "split CRLF in {} byte submission",
+            cleaned.len()
+        );
+
+        #[cfg(windows)]
+        {
+            use yq_platform_windows::input_guard::{TextSegment, split_text_for_injection};
+            let mut injected = String::new();
+            for part in chunks {
+                for segment in split_text_for_injection(&part) {
+                    match segment {
+                        TextSegment::Text(s) => injected.push_str(s),
+                        TextSegment::Newline => injected.push('\n'),
+                    }
+                }
+            }
+            assert_eq!(injected, cleaned.replace("\r\n", "\n").replace('\r', "\n"));
+        }
+    }
+
+    #[test]
+    fn text_chunks_preserve_chinese_and_windows_newlines() {
+        for n in [340, 341, 342] {
+            check_chunks(&format!("{}\r\n𠮷，下一行", "中".repeat(n)));
+        }
+        for n in 0..=4096 {
+            check_chunks(&format!("{}\r\0\n\r\n𠮷🚀\n汉字\r", "a".repeat(n)));
+        }
+        for text in ["", "\0", "\r", "\n", "\r\n", "拼音选词"] {
+            check_chunks(text);
+        }
     }
 }

@@ -12,12 +12,19 @@ param(
     [string]$FlutterReleaseDir,
     [string]$RustReleaseDir,
     [string]$CrtDir,
-    [switch]$IncludeGnb = $true
+    [switch]$IncludeGnb = $true,
+    [switch]$ForDistribution
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
+$guard = Join-Path $root 'tools/check_gnb_source.py'
+if ($IncludeGnb -and ($ForDistribution -or $env:GITHUB_ACTIONS -eq 'true')) {
+    & python -B $guard --distribution
+    if ($LASTEXITCODE) { throw 'GNB distribution approval missing or stale' }
+}
+if ($IncludeGnb) { & (Join-Path $PSScriptRoot 'prepare-gnb.ps1') -VerifyOnly }
 if (!$FlutterReleaseDir) { $FlutterReleaseDir = Join-Path $root 'app_flutter/build/windows/x64/runner/Release' }
 if (!$RustReleaseDir) { $RustReleaseDir = Join-Path $root 'target/release' }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
@@ -215,12 +222,22 @@ try {
         'data/flutter_assets/AssetManifest.bin', 'data/flutter_assets/FontManifest.json',
         'data/flutter_assets/NativeAssetsManifest.json', 'data/flutter_assets/NOTICES.Z',
         'data/flutter_assets/assets/brand/yqdesk_icon.png',
+        'data/flutter_assets/assets/brand/yqdesk_icon_dark.png',
+        'data/flutter_assets/assets/brand/yqdesk_logo.png',
+        'data/flutter_assets/assets/brand/yqdesk_logo_dark.png',
         'data/flutter_assets/fonts/MaterialIcons-Regular.otf',
         'data/flutter_assets/shaders/ink_sparkle.frag',
         'data/flutter_assets/shaders/stretch_effect.frag',
         'data/flutter_assets/packages/material_ui/shaders/ink_sparkle.frag'
     )
     foreach ($name in $flutterFiles) { Copy-ReleaseFile $FlutterReleaseDir $name $payload }
+    foreach ($name in $flutterFiles -like 'data/flutter_assets/assets/brand/*') {
+        $source = Join-Path $root ('app_flutter/' + $name.Substring('data/flutter_assets/'.Length))
+        if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath (Join-Path $payload $name)).Hash) {
+            throw "Rebuild Flutter for the current brand artwork: $name"
+        }
+    }
+    & (Join-Path $PSScriptRoot 'test-brand-icon.ps1') -ExePath (Join-Path $payload 'yqdesk_flutter.exe')
     $runner = (Get-Item -LiteralPath (Join-Path $payload 'yqdesk_flutter.exe')).VersionInfo
     if ($runner.ProductVersion -ne $build -or $runner.ProductName -ne 'YQdesk' -or
         $runner.FileVersionRaw.ToString() -ne $windowsVersion -or $runner.ProductVersionRaw.ToString() -ne $windowsVersion) {
@@ -237,11 +254,12 @@ try {
             throw "Unexpected Visual C++ runtime signature: $name"
         }
     }
+    Copy-ReleaseFile $root 'LICENSE' $payload
     foreach ($name in 'QUICK_START.zh-CN.md', 'THIRD_PARTY_NOTICES.md') {
         Copy-ReleaseFile (Join-Path $root 'docs') $name $payload
     }
     if ($IncludeGnb) {
-        $vendor = Join-Path $root 'vendor/gnb-win64'
+        $vendor = Join-Path $root 'vendor/gnb-win64-1.7.0-winthreads'
         $lock = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'gnb-win64.json') | ConvertFrom-Json -AsHashtable
         foreach ($name in $lock.files.Keys) {
             Copy-ReleaseFile $vendor $name (Join-Path $payload 'gnb')
@@ -253,6 +271,8 @@ try {
     $zip = Join-Path $artifacts 'YQdesk-windows-x64.zip'
     $setup = Join-Path $artifacts "YQdesk-Setup-$Version-x64.exe"
     [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip)
+    & python -B $guard --windows $zip
+    if ($LASTEXITCODE) { throw 'Portable package failed source isolation checks' }
     # Cross-check every embedded file against the portable archive. Only the
     # installer we just built runs this check. Never run a supplied installer.
     $manifest = Join-Path $stage 'yqdesk-payload.sha256'
@@ -279,17 +299,28 @@ try {
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $setup -PathType Leaf) -or !(Get-Item -LiteralPath $setup).Length) {
         throw "Installer compilation failed (ISCC exit $LASTEXITCODE)"
     }
+    & (Join-Path $PSScriptRoot 'test-brand-icon.ps1') -ExePath $setup
+    & python -B $guard --setup $setup
+    if ($LASTEXITCODE) { throw 'Installer failed source isolation checks' }
     $info = (Get-Item -LiteralPath $setup).VersionInfo
     if ($info.ProductVersion.Trim() -ne $build -or $info.FileVersion.Trim() -ne $build -or
         $info.FileVersionRaw.ToString() -ne $windowsVersion -or $info.ProductVersionRaw.ToString() -ne $windowsVersion) {
         throw "Incorrect installer build, expected $build"
     }
+    # Running an EXE can leave its directory locked after process exit.
+    # Keep the extraction probe outside the directory published atomically.
+    $probeSetup = Join-Path $stage (Split-Path $setup -Leaf)
+    $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash
+    [IO.File]::Copy($setup, $probeSetup, $false)
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $probeSetup).Hash -ne $setupHash) {
+        throw 'Installer probe copy differs from the verified setup'
+    }
     $probeLog = Join-Path $stage 'extraction.log'
-    $probe = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+    $probe = Start-Process -FilePath $probeSetup -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
         '/CURRENTUSER', '/YQVERIFY', '/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
         ('/LOG="' + $probeLog + '"')
     )
-    # Release the handle before renaming the directory containing the EXE.
+    # Release the probe handle before cleaning up staging.
     try { $probeExit = $probe.ExitCode } finally { $probe.Dispose() }
     # InitializeSetup returns False deliberately. A cancelled wizard or a
     # generic Setup exit code is not proof that extraction/hash checks ran.
@@ -298,6 +329,10 @@ try {
         !(Select-String -LiteralPath $probeLog -SimpleMatch $success -Quiet)) {
         if (Test-Path -LiteralPath $probeLog) { Get-Content -LiteralPath $probeLog -Tail 15 | Write-Host }
         throw "Installer extraction check failed (exit $probeExit)"
+    }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash -ne $setupHash -or
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $probeSetup).Hash -ne $setupHash) {
+        throw 'Installer changed during extraction verification'
     }
     Write-Host $success
     Get-FileHash -Algorithm SHA256 -LiteralPath $zip, $setup | ForEach-Object {
@@ -328,8 +363,20 @@ try {
 } finally {
     $actual = (Resolve-Path -LiteralPath $stage).Path
     if ((Split-Path $actual -Parent) -eq $parent -and (Split-Path $actual -Leaf) -eq $stageName) {
-        # Preserve the original build error if Windows still holds an image.
-        try { Remove-Item -LiteralPath $actual -Recurse -Force }
-        catch { Write-Warning "Could not remove temporary build directory $actual ($($_.Exception.Message))" }
+        # A just-inspected DLL may still be held by Windows. Only retry
+        # transient sharing errors in this build's private staging directory.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $actual -Recurse -Force -ErrorAction Stop
+                break
+            } catch {
+                $code = $_.Exception.GetBaseException().HResult -band 0xffff
+                if ($code -notin 5, 32, 33 -or $attempt -ge 20) {
+                    Write-Warning "Could not remove temporary build directory $actual ($($_.Exception.Message))"
+                    break
+                }
+                Start-Sleep -Milliseconds 250
+            }
+        }
     }
 }

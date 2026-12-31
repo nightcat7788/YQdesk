@@ -50,6 +50,8 @@ void main() {
         await tester.pumpWidget(YqDeskApp(bridge: bridge));
         await tester.pumpAndSettle();
 
+        expect(find.byKey(const Key('assist_share_create_btn')), findsNothing);
+        expect(find.text('扫码快连'), findsNothing);
         expect(find.byKey(const Key('assist_qr_btn')), findsOneWidget);
         await tester.ensureVisible(find.byKey(const Key('assist_qr_btn')));
         await tester.tap(find.byKey(const Key('assist_qr_btn')));
@@ -61,7 +63,7 @@ void main() {
 
         await tester.tap(find.byKey(const Key('assist_qr_copy_url_btn')));
         await tester.pumpAndSettle();
-        expect(find.text('已复制扫码直连链接'), findsOneWidget);
+        expect(find.text('已复制设备号链接'), findsOneWidget);
 
         await tester.tap(find.byKey(const Key('assist_qr_close_btn')));
         await tester.pumpAndSettle();

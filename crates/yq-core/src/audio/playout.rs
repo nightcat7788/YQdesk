@@ -18,9 +18,10 @@
 //! video latency instead of letting sound lead the picture, and "late on
 //! arrival" drops plus the ring's occupancy cap keep that growth bounded.
 //! An underflow deepens D by `underflow_step_ms` (one raise per 5 s
-//! cooldown); after five quiet seconds the boost decays a step per second,
-//! and it is capped at `late_grace_ms − margin_ms` so the lag always stays
-//! inside M10's bound.
+//! cooldown); after five quiet seconds the boost decays a step per second.
+//! Sustained output lag can withdraw a step sooner. Only whole steps
+//! fitting inside `late_grace_ms − margin_ms` are
+//! taken. Leave the remainder for dispatch latency.
 //!
 //! Each frame's schedule is frozen when it is offered: the slot keeps the
 //! target it was offered with, and its play point and expiry are computed
@@ -33,9 +34,9 @@
 //! and the new value, and no estimate fed after the fact may pull their
 //! sound ahead of those pictures (the `ahead_frames` tripwire and the
 //! bench are both computed from the fed estimate and cannot see it). A
-//! rising beat correspondingly leaves in-flight frames on their old — and
-//! for their own, still-fast pictures correct — schedule instead of adding
-//! lag. The one exception is recovery: if the frontier frame itself is
+//! rising beat can consume the entire margin of a queued frame. Wait for
+//! its picture in that case, keeping its original expiry and adding no
+//! second margin. During recovery, if the frontier frame itself is
 //! lost after such a step, the concealment window releases no later than
 //! the first resident's play point, so the stream re-joins the fresh
 //! schedule instead of pacing at the stale one forever.
@@ -151,6 +152,10 @@ pub struct AudioStats {
     /// here, where it is filled, not folded into `concealed_dup`.
     pub concealed_wire_plc: u64,
     pub dropped_late: u64,
+    /// Disjoint parts of dropped_late, including the original overflow count.
+    pub late_on_arrival: u64,
+    pub expired_in_queue: u64,
+    pub ring_overflow: u64,
     /// Frames dropped at a full offer channel between the receiver's two
     /// tasks (Task 6's review N-1): the designed catch-up-by-dropping, made
     /// visible so `frames_sent − played − dropped_late` has no unexplained
@@ -179,12 +184,9 @@ pub enum PlayoutItem {
 struct Slot {
     frame: AudioFrame,
     t_ns: u64,
-    /// The target this slot was scheduled with at its offer. Its play point
-    /// and expiry are computed from this, never from the current target: a
-    /// beat fed after the frame is buffered must not re-schedule it, because
-    /// the offer-time estimate is the best knowledge of the latency this
-    /// frame's own picture will have — and M10 binds against that physical
-    /// picture, not against the estimate that happens to be current later.
+    /// The offer-time target fixes the earliest permitted play point and
+    /// the expiry. A newer picture estimate may delay playback within that
+    /// window, but cannot pull this frame earlier.
     target_ns: u64,
 }
 
@@ -211,6 +213,11 @@ pub struct AudioPlayout {
     extra_ns: u64,
     cooldown_until_ns: u64,
     decay_anchor_ns: Option<u64>,
+    // Predicted end of successfully submitted PCM, including burst writes.
+    sink_until_ns: Option<u64>,
+    // Silence already written while the frontier was waiting for RED.
+    // Keep the deadline and concealment counters independent of device I/O.
+    silence_through: Option<u32>,
     // The buffer: slots ordered by seq; `next_seq`/`next_t_ns` is the play
     // frontier (the slot due next and its predicted capture time).
     // `frontier_target_ns` is the target the frontier's own schedule uses
@@ -231,6 +238,8 @@ pub struct AudioPlayout {
     concealed_plc: u64,
     concealed_wire_plc: u64,
     dropped_late: u64,
+    late_on_arrival: u64,
+    ring_overflow: u64,
     underflows: u64,
     ahead_frames: u64,
     behind_samples: VecDeque<u64>,
@@ -254,6 +263,8 @@ impl AudioPlayout {
             extra_ns: 0,
             cooldown_until_ns: 0,
             decay_anchor_ns: None,
+            sink_until_ns: None,
+            silence_through: None,
             ring: VecDeque::new(),
             next_seq: 0,
             next_t_ns: 0,
@@ -265,6 +276,8 @@ impl AudioPlayout {
             concealed_plc: 0,
             concealed_wire_plc: 0,
             dropped_late: 0,
+            late_on_arrival: 0,
+            ring_overflow: 0,
             underflows: 0,
             ahead_frames: 0,
             behind_samples: VecDeque::new(),
@@ -321,6 +334,7 @@ impl AudioPlayout {
         // position, this counts as a late drop.
         let deadline = t_ns.saturating_add(target_ns).saturating_add(self.grace_ns);
         if now_ns > deadline {
+            self.late_on_arrival += 1;
             self.dropped_late += 1;
             return;
         }
@@ -371,6 +385,7 @@ impl AudioPlayout {
                 .is_some_and(|b| seq_before(frame.seq, b.frame.seq));
         if !self.anchored {
             // The first frame ever (or a resync) anchors the play frontier.
+            self.silence_through = None;
             self.next_seq = frame.seq;
             self.next_t_ns = t_ns;
             self.frontier_target_ns = target_ns;
@@ -417,12 +432,26 @@ impl AudioPlayout {
         }
         // Occupancy bound: one insert per offer, so one pop restores the cap.
         if self.ring.len() > RING_FRAME_CAP {
+            self.ring_overflow += 1;
             self.pop_front_late();
         }
     }
 
+    // A newer video estimate can exhaust the margin frozen at offer time.
+    // Preserve the original floor on a down-step and never extend expiry.
+    fn earliest_play_ns(&self, slot: &Slot) -> u64 {
+        slot.t_ns
+            .saturating_add(slot.target_ns.max(self.g2g_ns.unwrap_or(0)))
+    }
+
     pub fn due(&mut self, now_ns: u64) -> Vec<PlayoutItem> {
         self.apply_decay(now_ns);
+        if self
+            .silence_through
+            .is_some_and(|seq| seq_before(seq, self.next_seq))
+        {
+            self.silence_through = None;
+        }
         let mut items = Vec::new();
         if !self.anchored {
             return items; // nothing is due before the first frame ever
@@ -439,6 +468,24 @@ impl AudioPlayout {
                         .saturating_add(self.grace_ns)
             });
             if expired {
+                // Never queue expired PCM or a backlog of silence before
+                // ready audio. Only the last expired slot can fill a gap,
+                // and only if a known resident leaves a whole period free.
+                if items.is_empty()
+                    && self.sink_empty(now_ns)
+                    && let Some(slot) = self.ring.front()
+                    && slot.frame.seq == self.next_seq
+                    && self.ring.get(1).is_some_and(|next| {
+                        self.earliest_play_ns(next) >= now_ns.saturating_add(self.frame_ns)
+                    })
+                    && self.missing_needs_write(slot.frame.seq)
+                {
+                    items.push(PlayoutItem::Missing {
+                        seq: slot.frame.seq,
+                        t_ns: slot.t_ns,
+                    });
+                    self.concealed_plc += 1;
+                }
                 self.pop_front_late();
                 continue;
             }
@@ -446,7 +493,7 @@ impl AudioPlayout {
             if let Some(front) = self.ring.front()
                 && front.frame.seq == self.next_seq
             {
-                let play_ns = front.t_ns.saturating_add(front.target_ns);
+                let play_ns = self.earliest_play_ns(front);
                 let t_ns = front.t_ns;
                 if now_ns < play_ns {
                     break; // nothing due yet, and nothing behind it either
@@ -519,6 +566,62 @@ impl AudioPlayout {
         items
     }
 
+    /// Account for one successful frame write. A catch-up tick can submit
+    /// several frames, each covering another device period.
+    pub fn note_sink_write(&mut self, now_ns: u64) {
+        let start = self.sink_until_ns.unwrap_or(now_ns).max(now_ns);
+        self.sink_until_ns = Some(start.saturating_add(self.frame_ns));
+    }
+
+    /// Record a successful underflow fill. The next real frame is still
+    /// eligible for recovery up to the original deadline.
+    pub fn note_silence_write(&mut self, now_ns: u64) {
+        self.note_sink_write(now_ns);
+        let seq = self
+            .silence_through
+            .map_or(self.next_seq, |last| last.wrapping_add(1));
+        if self
+            .ring
+            .front()
+            .is_none_or(|slot| seq_before(seq, slot.frame.seq))
+        {
+            self.silence_through = Some(seq);
+        }
+    }
+
+    /// Check each Missing item in the current due batch, before calling
+    /// due again. Never replace a recovered Frame with silence.
+    pub fn missing_needs_write(&self, seq: u32) -> bool {
+        self.silence_through.is_none_or(|last| seq_after(seq, last))
+    }
+
+    fn sink_empty(&self, now_ns: u64) -> bool {
+        self.sink_until_ns.is_some_and(|end| now_ns >= end)
+    }
+
+    /// A Missing item has already exhausted its recovery window. Count
+    /// starvation only for the first uncovered period of an empty sink.
+    /// Do not mark the new frontier as filled: due has already advanced it.
+    pub fn prepare_missing(&mut self, seq: u32, now_ns: u64) -> bool {
+        if !self.missing_needs_write(seq) {
+            return false;
+        }
+        if self.sink_empty(now_ns) {
+            self.on_underflow(now_ns);
+        }
+        true
+    }
+
+    /// Only prefill a gap of known length. An empty queue does not prove
+    /// a loss: a delayed packet can still arrive up to the frozen deadline.
+    /// Without a resident, let due produce Missing at that deadline instead.
+    pub fn needs_silence(&self, now_ns: u64) -> bool {
+        self.sink_empty(now_ns)
+            && self.ring.front().is_some_and(|slot| {
+                self.earliest_play_ns(slot) >= now_ns.saturating_add(self.frame_ns)
+            })
+    }
+
     pub fn on_underflow(&mut self, now_ns: u64) -> (usize, bool) {
         self.apply_decay(now_ns);
         self.underflows += 1;
@@ -531,19 +634,15 @@ impl AudioPlayout {
         if !self.anchored {
             return (self.frame_samples, false);
         }
-        // One raise per five-second cooldown; the boost is capped at
-        // `late_grace − margin` so the worst lag stays inside M10's 40 ms —
-        // hug the limit rather than grow the buffer toward its ceiling.
+        // One raise per cooldown. A partial final step would schedule every
+        // new frame exactly at the lag limit, before the player even wakes.
         if now_ns < self.cooldown_until_ns {
             return (self.frame_samples, false);
         }
-        let capped = self
-            .extra_ns
-            .saturating_add(self.step_ns)
-            .min(self.max_boost_ns());
-        let raised = capped > self.extra_ns;
-        self.extra_ns = capped;
+        let raised =
+            self.step_ns > 0 && self.step_ns <= self.max_boost_ns().saturating_sub(self.extra_ns);
         if raised {
+            self.extra_ns += self.step_ns;
             self.cooldown_until_ns = now_ns.saturating_add(UNDERFLOW_COOLDOWN_NS);
         }
         (self.frame_samples, raised)
@@ -556,6 +655,9 @@ impl AudioPlayout {
             concealed_plc: self.concealed_plc,
             concealed_wire_plc: self.concealed_wire_plc,
             dropped_late: self.dropped_late,
+            late_on_arrival: self.late_on_arrival,
+            expired_in_queue: self.dropped_late - self.late_on_arrival - self.ring_overflow,
+            ring_overflow: self.ring_overflow,
             // The offer channel's drops live in the receiver task, not in
             // this buffer; `run_audio_receiver` folds the shared counter in.
             channel_full_drops: 0,
@@ -652,6 +754,22 @@ impl AudioPlayout {
             self.behind_samples.pop_front();
         }
         self.behind_samples.push_back(behind_ms);
+        // A deeper buffer can absorb network jitter, but cannot fix a late
+        // wakeup. If most of the last five releases already missed the A/V
+        // budget, withdraw one boost for future offers. Keep the cooldown,
+        // every measured sample and all resident deadlines intact.
+        if self.extra_ns > 0 && self.g2g_ns.is_some() && self.behind_samples.len() >= 5 {
+            let over = self
+                .behind_samples
+                .iter()
+                .rev()
+                .take(5)
+                .filter(|&&ms| ms > self.grace_ns / NS_PER_MS)
+                .count();
+            if over >= 3 {
+                self.extra_ns = self.extra_ns.saturating_sub(self.step_ns);
+            }
+        }
     }
 }
 
@@ -995,6 +1113,216 @@ mod tests {
     }
 
     #[test]
+    fn a_rising_video_estimate_consumes_margin_without_extending_expiry() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(40));
+        p.offer(frame(0, 0), ms(15));
+        p.offer(frame(1, 20), ms(35));
+        p.set_video_latency_ns(ms(60));
+        assert!(p.due(ms(55)).is_empty());
+        assert_eq!(p.due(ms(60)).len(), 1);
+        p.note_sink_write(ms(60));
+        p.set_video_latency_ns(ms(150));
+        assert!(p.due(ms(80)).is_empty());
+        assert!(p.needs_silence(ms(80)));
+        assert!(p.due(ms(116)).is_empty());
+        let stats = p.stats();
+        assert_eq!(stats.played, 1);
+        assert_eq!(stats.dropped_late, 1);
+        assert_eq!(stats.ahead_frames, 0);
+    }
+
+    #[test]
+    fn two_expired_slots_never_push_ready_pcm_behind_two_silent_periods() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(20));
+        p.offer(frame(0, 0), ms(5));
+        assert_eq!(p.due(ms(40)).len(), 1);
+        p.note_sink_write(ms(40));
+        for seq in 1..=4 {
+            let t = u64::from(seq) * 20;
+            p.offer(frame(seq, t), ms(t + 5));
+        }
+        let batch = p.due(ms(121));
+        assert!(matches!(batch.as_slice(), [
+            PlayoutItem::Frame(a), PlayoutItem::Frame(b),
+        ] if a.seq == 3 && b.seq == 4));
+        assert!(p.due(ms(122)).is_empty());
+        assert_eq!(p.stats().played, 3);
+        assert_eq!(p.stats().dropped_late, 2);
+        assert_eq!(p.stats().expired_in_queue, 2);
+        assert_eq!(p.stats().concealed_plc, 0);
+        p.offer(frame(5, 100), ms(123));
+        let stale = p.due(ms(250));
+        assert!(
+            !stale
+                .iter()
+                .any(|item| matches!(item, PlayoutItem::Missing { seq: 5, .. }))
+        );
+        assert_eq!(p.stats().dropped_late, 3);
+    }
+
+    #[test]
+    fn only_fill_an_expired_gap_with_room_before_the_next_resident() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(20));
+        p.offer(frame(0, 0), ms(5));
+        assert_eq!(p.due(ms(40)).len(), 1);
+        p.note_sink_write(ms(40));
+        p.offer(frame(1, 20), ms(45));
+        p.offer(frame(2, 100), ms(100));
+        assert!(matches!(
+            p.due(ms(101)).as_slice(),
+            [PlayoutItem::Missing { seq: 1, .. }]
+        ));
+        p.note_sink_write(ms(101));
+        assert!(!p.needs_silence(ms(121)));
+        assert_eq!(p.due(ms(140)).len(), 1);
+        assert_eq!(p.stats().expired_in_queue, 1);
+        assert_eq!(p.stats().concealed_plc, 1);
+    }
+
+    #[test]
+    fn silence_while_waiting_for_redundancy_is_not_written_twice() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(60));
+        p.offer(frame(0, 0), ms(15));
+        p.offer(frame(2, 40), ms(55));
+        assert_eq!(p.due(ms(75)).len(), 1);
+        p.note_sink_write(ms(75));
+        assert!(p.due(ms(95)).is_empty());
+        assert!(p.needs_silence(ms(95)));
+        p.on_underflow(ms(95));
+        p.note_silence_write(ms(95));
+        assert!(p.due(ms(115)).is_empty());
+        assert!(!p.needs_silence(ms(115)));
+        let items = p.due(ms(117));
+        assert!(
+            matches!(items.as_slice(), [PlayoutItem::Missing { seq: 1, .. }, PlayoutItem::Frame(f)] if f.seq == 2)
+        );
+        assert!(!p.missing_needs_write(1));
+        assert!(p.missing_needs_write(2));
+        assert_eq!(p.stats().concealed_plc, 1);
+        assert_eq!(p.stats().underflows, 1);
+    }
+
+    #[test]
+    fn a_waiting_frame_does_not_create_a_silent_period_or_raise_latency() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(60));
+        p.offer(frame(0, 0), ms(15));
+        p.offer(frame(1, 21), ms(36));
+        assert_eq!(p.due(ms(75)).len(), 1);
+        p.note_sink_write(ms(75));
+        // The first frame ran out at 95, the next one is due at 96.
+        assert!(p.due(ms(95)).is_empty());
+        assert!(!p.needs_silence(ms(95)));
+        assert_eq!(p.due(ms(96)).len(), 1);
+        p.note_sink_write(ms(96));
+        assert_eq!(p.stats().underflows, 0);
+        assert_eq!(p.target_delay_ns(), ms(75));
+        assert!(!p.needs_silence(ms(115)));
+        assert!(!p.needs_silence(ms(116)));
+        assert!(p.due(ms(156)).is_empty(), "deadline is inclusive");
+        assert!(!p.needs_silence(ms(156)));
+        assert!(matches!(
+            p.due(ms(157)).as_slice(),
+            [PlayoutItem::Missing { seq: 2, .. }]
+        ));
+        assert!(p.prepare_missing(2, ms(157)));
+        p.note_sink_write(ms(157));
+        assert_eq!(p.stats().underflows, 1);
+        assert_eq!(p.target_delay_ns(), ms(95));
+    }
+
+    #[test]
+    fn an_empty_queue_during_dispatch_jitter_does_not_raise_the_stream_delay() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(20));
+        p.offer(frame(0, 0), ms(5));
+        assert_eq!(p.due(ms(40)).len(), 1);
+        p.note_sink_write(ms(40));
+        for tick in 60..=99 {
+            assert!(p.due(ms(tick)).is_empty());
+            assert!(!p.needs_silence(ms(tick)));
+        }
+        p.offer(frame(1, 20), ms(100));
+        assert!(matches!(p.due(ms(100)).as_slice(), [PlayoutItem::Frame(f)] if f.seq == 1));
+        assert_eq!(p.target_delay_ns(), ms(40));
+        assert_eq!(p.stats().underflows, 0);
+        assert_eq!(p.stats().dropped_late, 0);
+        assert_eq!(p.stats().played, 2);
+    }
+
+    #[test]
+    fn a_catch_up_batch_covers_every_successful_sink_write() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(60));
+        assert!(!p.needs_silence(ms(20)));
+        p.offer(frame(0, 0), ms(15));
+        p.offer(frame(1, 20), ms(35));
+        let items = p.due(ms(97));
+        assert_eq!(items.len(), 2);
+        for _ in items {
+            p.note_sink_write(ms(97));
+        }
+        assert!(!p.needs_silence(ms(117)));
+        assert!(!p.needs_silence(ms(136)));
+        assert!(p.sink_empty(ms(137)));
+        assert!(!p.needs_silence(ms(137)));
+        p.offer(frame(3, 64), ms(137));
+        assert!(
+            !p.needs_silence(ms(137)),
+            "the next resident is only 2 ms away"
+        );
+    }
+
+    #[test]
+    fn sustained_dispatch_lag_withdraws_the_boost_and_keeps_the_measured_lag() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(60));
+        p.offer(frame(0, 0), ms(5));
+        assert_eq!(p.due(ms(75)).len(), 1);
+        assert!(p.on_underflow(ms(95)).1);
+        for seq in 1..=5 {
+            let t = 100 + u64::from(seq) * 20;
+            p.offer(frame(seq, t), ms(t + 5));
+        }
+        for seq in 1..=4 {
+            let t = 100 + seq * 20;
+            assert_eq!(p.due(ms(t + 108)).len(), 1);
+        }
+        assert_eq!(p.stats().behind_ms_p50, Some(48));
+        assert_eq!(p.target_delay_ns(), ms(75));
+        assert!(!p.on_underflow(ms(289)).1, "cooldown is still active");
+        assert!(p.due(ms(294)).is_empty(), "queued frames keep their target");
+        assert_eq!(p.due(ms(295)).len(), 1);
+        p.offer(frame(6, 300), ms(305));
+        assert_eq!(p.due(ms(375)).len(), 1);
+        assert_eq!(p.stats().dropped_late, 0);
+    }
+
+    #[test]
+    fn repeated_gaps_leave_dispatch_time_inside_the_av_budget() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(60));
+        p.offer(frame(0, 0), ms(15));
+        assert_eq!(p.due(ms(75)).len(), 1);
+        assert!(p.on_underflow(ms(95)).1);
+        assert!(!p.on_underflow(ms(5_095)).1);
+        assert_eq!(p.stats().underflows, 2, "both gaps are counted");
+        assert_eq!(p.target_delay_ns(), ms(95));
+        for i in 1..=128 {
+            let t = 5_100 + u64::from(i) * 20;
+            p.offer(frame(i, t), ms(t + 15));
+            assert_eq!(p.due(ms(t + 100)).len(), 1);
+        }
+        assert_eq!(p.stats().behind_ms_p50, Some(40));
+        assert_eq!(p.stats().ahead_frames, 0);
+        assert_eq!(p.stats().dropped_late, 0);
+    }
+
+    #[test]
     fn silence_gaps_do_not_grow_the_target_delay() {
         let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
         p.set_video_latency_ns(ms(20)); // D = 40 ms
@@ -1163,6 +1491,8 @@ mod tests {
             1,
             "an out-of-deadline arrival is dropped"
         );
+        assert_eq!(p.stats().late_on_arrival, 1);
+        assert_eq!(p.stats().expired_in_queue, 0);
         let items = p.due(ms(200));
         assert!(
             !items

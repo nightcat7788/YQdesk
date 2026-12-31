@@ -65,6 +65,13 @@ pub struct ColorConverter {
     processor: ID3D11VideoProcessor,
 }
 
+/// Owns one of the encoder's existing rotating destinations. The view must
+/// stay paired with the texture it writes, including across size rebuilds.
+pub(crate) struct Nv12Target {
+    pub(crate) texture: ID3D11Texture2D,
+    view: ID3D11VideoProcessorOutputView,
+}
+
 impl ColorConverter {
     /// Creates the video processor on `gpu`'s device.
     pub fn new(gpu: &Gpu) -> Result<Self, PlatformError> {
@@ -131,8 +138,7 @@ impl ColorConverter {
 
     /// Converts one BGRA frame to NV12, scaling the full source onto
     /// `dst_w x dst_h`. One-shot convenience: the views and colour-space
-    /// setup are paid per call, so it suits the encoder's single-frame
-    /// path, which converts a rotating texture pair anyway.
+    /// setup are paid per call. Repeated encoding uses a prepared output.
     pub fn bgra_to_nv12(
         &self,
         context: &ID3D11DeviceContext,
@@ -174,10 +180,6 @@ impl ColorConverter {
             .submit()
     }
 
-    /// Prepares a reusable BGRA -> NV12 pass for a fixed texture pair: views
-    /// are created and the colour spaces pinned once, so
-    /// [`ConvertPass::submit`] is a single `VideoProcessorBlt` per frame -
-    /// the shape an encoder pipeline runs at.
     fn make_pass(
         &self,
         context: &ID3D11DeviceContext,
@@ -187,6 +189,7 @@ impl ColorConverter {
         dst_h: u32,
         direction: Direction,
     ) -> Result<ConvertPass, PlatformError> {
+        let output_view = self.create_output_view(dst)?;
         let video_context: ID3D11VideoContext1 = if context == &self.cached_context {
             self.video_context.clone()
         } else {
@@ -196,7 +199,22 @@ impl ColorConverter {
         };
         let (src_w, src_h) = texture_size(src);
         let input_view = self.create_input_view(src)?;
-        let output_view = self.create_output_view(dst)?;
+        self.configure(&video_context, (src_w, src_h), (dst_w, dst_h), direction);
+        Ok(ConvertPass {
+            video_context,
+            processor: self.processor.clone(),
+            input_view,
+            output_view,
+        })
+    }
+
+    fn configure(
+        &self,
+        video_context: &ID3D11VideoContext1,
+        (src_w, src_h): (u32, u32),
+        (dst_w, dst_h): (u32, u32),
+        direction: Direction,
+    ) {
         let (stream_space, output_space) = match direction {
             Direction::BgraToNv12 => (BGRA_COLOR_SPACE, NV12_COLOR_SPACE),
             Direction::Nv12ToBgra => (NV12_COLOR_SPACE, BGRA_COLOR_SPACE),
@@ -228,12 +246,6 @@ impl ColorConverter {
             video_context.VideoProcessorSetStreamColorSpace1(&self.processor, 0, stream_space);
             video_context.VideoProcessorSetOutputColorSpace1(&self.processor, output_space);
         }
-        Ok(ConvertPass {
-            video_context,
-            processor: self.processor.clone(),
-            input_view,
-            output_view,
-        })
     }
 
     fn create_input_view(
@@ -287,12 +299,76 @@ impl ColorConverter {
     }
 }
 
-/// A prepared conversion pass for one fixed texture pair: everything
-/// expensive about a conversion (views, colour-space and rect state) done
-/// once. [`ConvertPass::submit`] is then exactly one `VideoProcessorBlt`
-/// call per frame, which is what the encoder pipeline runs per frame.
-/// Crate-private: nothing outside this crate drives a pass directly; the
-/// one-shot `bgra_to_nv12`/`nv12_to_bgra` are the public surface.
+/// Unlike the bidirectional public converter, this processor belongs to
+/// exactly one encoder, always in BGRA -> NV12 mode on its own context.
+/// Only geometry survives a frame. Never retain a capture surface.
+pub(crate) struct EncoderConverter {
+    inner: ColorConverter,
+    layout: Option<Layout>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    source: (u32, u32),
+    target: (u32, u32),
+}
+
+impl Layout {
+    fn submit<E>(
+        self,
+        cached: &mut Option<Self>,
+        blit: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let changed = cached.take() != Some(self);
+        blit(changed)?;
+        *cached = Some(self);
+        Ok(())
+    }
+}
+
+impl EncoderConverter {
+    pub(crate) fn new(gpu: &Gpu) -> Result<Self, PlatformError> {
+        Ok(Self {
+            inner: ColorConverter::new(gpu)?,
+            layout: None,
+        })
+    }
+    pub(crate) fn nv12_target(
+        &self,
+        texture: ID3D11Texture2D,
+    ) -> Result<Nv12Target, PlatformError> {
+        let view = self.inner.create_output_view(&texture)?;
+        Ok(Nv12Target { texture, view })
+    }
+
+    pub(crate) fn bgra_to_target(
+        &mut self,
+        src: &ID3D11Texture2D,
+        dst: &Nv12Target,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<(), PlatformError> {
+        let inner = &self.inner;
+        let input = inner.create_input_view(src)?;
+        let layout = Layout {
+            source: texture_size(src),
+            target: (dst_w, dst_h),
+        };
+        layout.submit(&mut self.layout, |changed| {
+            if changed {
+                inner.configure(
+                    &inner.video_context,
+                    layout.source,
+                    layout.target,
+                    Direction::BgraToNv12,
+                );
+            }
+            submit_views(&inner.video_context, &inner.processor, &input, &dst.view)
+        })
+    }
+}
+
+/// Prepared views for one-shot conversions.
 pub(crate) struct ConvertPass {
     video_context: ID3D11VideoContext1,
     processor: ID3D11VideoProcessor,
@@ -305,36 +381,45 @@ impl ConvertPass {
     /// asynchronously; wait through `gpu_flush_and_wait` before reading the
     /// output texture.
     pub(crate) fn submit(&self) -> Result<(), PlatformError> {
-        // `pInputSurface` carries a bitwise (non-owning) copy of the view
-        // pointer for the duration of the call: the current SDK header types
-        // it as a single `ID3D11VideoProcessorInputView *pInputSurface` (the
-        // pre-2020 headers had `ID3D11VideoProcessorInputView **
-        // ppInputSurfaces` instead), and windows 0.101 wraps it in
-        // `ManuallyDrop` so this borrowed copy is never released;
-        // `self.input_view` owns the real reference.
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-            Enable: TRUE,
-            OutputIndex: 0,
-            InputFrameOrField: 0,
-            PastFrames: 0,
-            FutureFrames: 0,
-            ppPastSurfaces: core::ptr::null_mut(),
-            pInputSurface: ManuallyDrop::new(Some(unsafe { core::ptr::read(&self.input_view) })),
-            ppFutureSurfaces: core::ptr::null_mut(),
-            ppPastSurfacesRight: core::ptr::null_mut(),
-            pInputSurfaceRight: ManuallyDrop::new(None),
-            ppFutureSurfacesRight: core::ptr::null_mut(),
-        };
-        unsafe {
-            self.video_context.VideoProcessorBlt(
-                &self.processor,
-                &self.output_view,
-                0,
-                core::slice::from_ref(&stream),
-            )
-        }
-        .map_err(|e| other("VideoProcessorBlt", e))
+        submit_views(
+            &self.video_context,
+            &self.processor,
+            &self.input_view,
+            &self.output_view,
+        )
     }
+}
+
+fn submit_views(
+    video_context: &ID3D11VideoContext1,
+    processor: &ID3D11VideoProcessor,
+    input_view: &ID3D11VideoProcessorInputView,
+    output_view: &ID3D11VideoProcessorOutputView,
+) -> Result<(), PlatformError> {
+    // `pInputSurface` carries a bitwise (non-owning) copy of the view
+    // pointer for the duration of the call: the current SDK header types
+    // it as a single `ID3D11VideoProcessorInputView *pInputSurface` (the
+    // pre-2020 headers had `ID3D11VideoProcessorInputView **
+    // ppInputSurfaces` instead), and windows 0.101 wraps it in
+    // `ManuallyDrop` so this borrowed copy is never released;
+    // `input_view` owns the real reference.
+    let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+        Enable: TRUE,
+        OutputIndex: 0,
+        InputFrameOrField: 0,
+        PastFrames: 0,
+        FutureFrames: 0,
+        ppPastSurfaces: core::ptr::null_mut(),
+        pInputSurface: ManuallyDrop::new(Some(unsafe { core::ptr::read(input_view) })),
+        ppFutureSurfaces: core::ptr::null_mut(),
+        ppPastSurfacesRight: core::ptr::null_mut(),
+        pInputSurfaceRight: ManuallyDrop::new(None),
+        ppFutureSurfacesRight: core::ptr::null_mut(),
+    };
+    unsafe {
+        video_context.VideoProcessorBlt(processor, output_view, 0, core::slice::from_ref(&stream))
+    }
+    .map_err(|e| other("VideoProcessorBlt", e))
 }
 
 /// (width, height) of a texture, from its cached description (no GPU call).
@@ -359,4 +444,40 @@ fn null(what: &'static str) -> PlatformError {
 
 fn other(context: &str, e: windows::core::Error) -> PlatformError {
     PlatformError::Other(format!("{context}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Layout;
+
+    #[test]
+    fn encoder_layout_reconfigures_after_source_resize_output_resize_or_failed_blit() {
+        let mut cache = None;
+        let a = Layout {
+            source: (3840, 2160),
+            target: (1920, 1080),
+        };
+        let b = Layout {
+            source: (1920, 1080),
+            ..a
+        };
+        let c = Layout {
+            target: (1280, 720),
+            ..b
+        };
+        for (layout, expected, fail) in [
+            (a, true, false),
+            (a, false, false),
+            (b, true, false),
+            (c, true, false),
+            (c, false, true),
+            (c, true, false),
+        ] {
+            let result = layout.submit(&mut cache, |changed| {
+                assert_eq!(changed, expected);
+                if fail { Err(()) } else { Ok(()) }
+            });
+            assert_eq!(result.is_err(), fail);
+        }
+    }
 }

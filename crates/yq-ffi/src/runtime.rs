@@ -29,10 +29,7 @@ use crate::gnb_host::GnbHost;
 use crate::port_forward_host;
 use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host;
-use crate::service_host::{
-    ServiceAction, ServiceCoordinator, is_status_fresh, query_scm_service_status,
-    read_service_status,
-};
+use crate::service_host::{ServiceAction, ServiceCoordinator, ServiceProbe};
 use crate::share_host::ShareHost;
 use crate::state::{
     AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, KeymapPresetSnapshot,
@@ -41,6 +38,10 @@ use crate::state::{
 };
 use crate::video_surface::VideoSurfaceBridge;
 use crate::wol_host;
+
+#[cfg(windows)]
+#[path = "display_recovery.rs"]
+mod display_recovery;
 
 const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
 
@@ -54,6 +55,8 @@ pub(crate) fn io_workers(cpus: usize, service_agent: bool) -> usize {
 struct FfiRuntime {
     data_dir: PathBuf,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    #[cfg(windows)]
+    display_recovery: Arc<display_recovery::Job>,
     state: Arc<AppState>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
     lan_cache: Arc<LanDiscoveryCache>,
@@ -79,12 +82,18 @@ fn current_runtime() -> Option<Arc<FfiRuntime>> {
 }
 
 fn init_tracing_once() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(false)
-        .try_init();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let fmt = tracing_subscriber::fmt().with_ansi(false);
+        match tracing_subscriber::EnvFilter::try_from_default_env() {
+            Ok(filter) => {
+                let _ = fmt.with_env_filter(filter).try_init();
+            }
+            Err(_) => {
+                let _ = fmt.with_max_level(tracing::Level::INFO).try_init();
+            }
+        }
+    });
 }
 
 struct StartupInputs {
@@ -92,6 +101,7 @@ struct StartupInputs {
     node_key: yq_core::transport::keys::NodeKey,
     limiter: RateLimiterState,
     allow_remote: bool,
+    service_binary_found: bool,
 }
 
 /// Keep ordered recovery, migration and device probes on the calling thread.
@@ -116,11 +126,6 @@ fn load_startup_inputs(data_dir: &Path) -> Result<StartupInputs, String> {
         .unwrap_or_default();
     let limiter = RateLimiterState::restore(limiter_entries, RateLimitConfig::default());
 
-    let device_name = if settings.device_alias.trim().is_empty() {
-        local_host_name()
-    } else {
-        settings.device_alias.trim().to_owned()
-    };
     let device_id = settings
         .short_id
         .as_deref()
@@ -139,9 +144,12 @@ fn load_startup_inputs(data_dir: &Path) -> Result<StartupInputs, String> {
     state.update(|s| {
         s.local_lan_ip = local_lan_ip;
         s.account = account;
-        s.device_name = device_name;
+        // AppState::default already sampled the host name and health.
+        let alias = settings.device_alias.trim();
+        if !alias.is_empty() {
+            alias.clone_into(&mut s.device_name);
+        }
         s.device_id = device_id;
-        s.device_health = crate::service_ipc::collect_local_health();
         s.allow_remote = settings.allow_remote.unwrap_or(false);
         s.needs_access_setup = settings.allow_remote.is_none();
         s.being_controlled = false;
@@ -195,6 +203,9 @@ fn load_startup_inputs(data_dir: &Path) -> Result<StartupInputs, String> {
         node_key,
         limiter,
         allow_remote: settings.allow_remote == Some(true),
+        // Only the sibling binary lookup overlaps credential generation.
+        // SCM and heartbeat checks stay next to the ownership decision.
+        service_binary_found: crate::service_host::find_service_binary().is_some(),
     })
 }
 
@@ -205,14 +216,6 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     if slot.is_some() {
         return Ok(());
     }
-    init_tracing_once();
-
-    let data_dir = match data_dir_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => default_data_dir(),
-    };
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
-
     let workers = io_workers(
         std::thread::available_parallelism().map_or(2, usize::from),
         false,
@@ -220,7 +223,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     // Deriving the temporary credential is independent of the filesystem
     // and platform probes. A scoped worker cannot outlive a failed init or
     // the DLL. Fall back to serial startup on one CPU or thread exhaustion.
-    let (inputs, rt, (temp_code, temp_record)) = std::thread::scope(|scope| {
+    let (data_dir, inputs, rt, (temp_code, temp_record)) = std::thread::scope(|scope| {
         let pending = if workers > 1 {
             std::thread::Builder::new()
                 .name("yq-ffi-start".into())
@@ -229,6 +232,14 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         } else {
             None
         };
+        // Overlap first-run tracing and directory setup with the independent
+        // temporary-code derivation. The scoped worker is joined on errors too.
+        init_tracing_once();
+        let data_dir = match data_dir_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => default_data_dir(),
+        };
+        std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
         let inputs = load_startup_inputs(&data_dir)?;
         // Start only the empty scheduler while the credential is derived.
         // No listener, task or service action runs before both succeed.
@@ -244,13 +255,14 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
             None => generate_temp_code(),
         }?;
-        Ok::<_, String>((inputs, rt, credential))
+        Ok::<_, String>((data_dir, inputs, rt, credential))
     })?;
     let StartupInputs {
         state,
         node_key,
         limiter,
         allow_remote,
+        service_binary_found,
     } = inputs;
     let auth_state = Arc::new(FfiAuthState::new(
         temp_record,
@@ -268,10 +280,8 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     #[cfg(not(test))]
     let status_root = crate::service_host::program_data_root();
     crate::service_ipc::sync_owner_account_from_user_dir(&data_dir, &status_root);
-    let initial_scm = query_scm_service_status();
-    let initial_delegated = initial_scm.supported
-        && initial_scm.running
-        && read_service_status(&status_root).is_some_and(|st| is_status_fresh(&st, unix_ms_now()));
+    let probe = ServiceProbe::read_with_binary(&status_root, service_binary_found);
+    let initial_delegated = probe.delegated(unix_ms_now());
     let (delegated_tx, delegated_rx) = tokio::sync::watch::channel(initial_delegated);
 
     let controlling_short_id = Arc::new(Mutex::new(None));
@@ -292,7 +302,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         },
         Some(Arc::clone(&lan_cache)),
     ));
-    let service = ServiceCoordinator::spawn(
+    let service = ServiceCoordinator::spawn_with_probe(
         &rt_handle,
         data_dir.clone(),
         status_root,
@@ -301,6 +311,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         Arc::clone(&auth_state),
         delegated_tx,
         initial_delegated,
+        probe,
     );
     let account = AccountHost::new(
         rt_handle.clone(),
@@ -340,6 +351,8 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     *slot = Some(Arc::new(FfiRuntime {
         data_dir,
         runtime: Mutex::new(Some(rt)),
+        #[cfg(windows)]
+        display_recovery: Arc::default(),
         state,
         controlling_short_id,
         lan_cache,
@@ -761,6 +774,10 @@ enum Command {
     // Virtual display & headless / wireless extended display
     #[serde(alias = "vddRefresh")]
     VddRefresh,
+    #[serde(alias = "displayRecoveryStatus")]
+    DisplayRecoveryStatus,
+    #[serde(alias = "retryDisplayRecovery")]
+    RetryDisplayRecovery,
     #[serde(alias = "vddInstall")]
     VddInstall,
     #[serde(alias = "setVirtualDisplay")]
@@ -1646,7 +1663,32 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             let snap = crate::vdisplay_host::refresh_local_vdd(&rt.state);
             DispatchResponse::ok_msg(snap.status_message).to_json()
         }
+        Command::DisplayRecoveryStatus | Command::RetryDisplayRecovery => {
+            #[cfg(windows)]
+            {
+                let retry = matches!(cmd, Command::RetryDisplayRecovery);
+                let runtime = rt.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(runtime) = runtime.as_ref() else {
+                    return DispatchResponse::err("运行时已关闭").to_json();
+                };
+                rt.display_recovery.dispatch(
+                    &rt.data_dir,
+                    &rt.state,
+                    retry,
+                    runtime.handle(),
+                    yq_platform_windows::virtual_display::retry_display_recovery,
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                serde_json::json!({"ok":false,"supported":false,"message":"当前平台不支持显示布局恢复"}).to_string()
+            }
+        }
         Command::VddInstall => {
+            #[cfg(windows)]
+            if rt.display_recovery.busy() {
+                return DispatchResponse::err("正在恢复显示布局，请稍后再安装驱动").to_json();
+            }
             match crate::vdisplay_host::dispatch_vdd_install(&rt.state, &rt.data_dir) {
                 Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
                 Err(err) => DispatchResponse::err(err).to_json(),
@@ -1714,7 +1756,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::ExportDiagnosticBundle => {
-            let snapshot = rt.state.lock().clone();
+            let snapshot = rt.state.shared_snapshot();
             match crate::diag_bundle::export_diagnostic_bundle(&rt.data_dir, &snapshot) {
                 Ok(path) => {
                     DispatchResponse::ok_msg(format!("已导出脱敏诊断包：{}", path.display()))
@@ -1824,6 +1866,22 @@ mod tests {
         for cpus in [4, 14, 32, 128] {
             assert_eq!(io_workers(cpus, false), 3);
             assert_eq!(io_workers(cpus, true), 4);
+        }
+    }
+
+    #[test]
+    fn parses_local_display_recovery_commands() {
+        for op in ["display_recovery_status", "displayRecoveryStatus"] {
+            assert!(matches!(
+                parse_command_json(&format!(r#"{{"op":"{op}"}}"#)),
+                Ok(Command::DisplayRecoveryStatus)
+            ));
+        }
+        for op in ["retry_display_recovery", "retryDisplayRecovery"] {
+            assert!(matches!(
+                parse_command_json(&format!(r#"{{"op":"{op}"}}"#)),
+                Ok(Command::RetryDisplayRecovery)
+            ));
         }
     }
 
@@ -2037,6 +2095,19 @@ mod tests {
         init(dir.path().to_str()).unwrap();
         let live = current_runtime().unwrap();
         let first = live.state.snapshot();
+        #[cfg(windows)]
+        {
+            let overlay = live.controlled.overlay.as_ref().expect("GUI overlay");
+            assert!(
+                !overlay.is_active(),
+                "idle startup must not create an overlay window"
+            );
+            live.controlled.set_overlay_show(true).unwrap();
+            assert!(
+                !overlay.is_active(),
+                "idle preferences must not start the overlay"
+            );
+        }
         let workers = live
             .runtime
             .lock()

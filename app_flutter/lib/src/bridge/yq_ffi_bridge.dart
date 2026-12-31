@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:ffi/ffi.dart';
@@ -9,10 +10,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 
 export '../models/yq_state.dart' show YqActionResult;
 
+part 'desktop_visibility.dart';
 part 'yq_ffi_bridge_mock.dart';
 
 // ---- Native C-ABI typedefs matching crates/yq-ffi ----
@@ -356,6 +359,13 @@ class YqVideoTextureChannel {
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onAndroidFrameReady') {
+      final args = call.arguments;
+      if (args is Map && _markAndroidFrame(args['generation'])) {
+        _onAndroidReady?.call();
+      }
+      return true;
+    }
     if (call.method == 'onFilesDropped') {
       final raw = call.arguments;
       if (raw is List) {
@@ -379,6 +389,18 @@ class YqVideoTextureChannel {
     return null;
   }
 
+  // The Windows QA runner optionally records the time of this callback.
+  // No runtime state, device information or paths cross the channel.
+  Future<void> markHomeFrame() async {
+    try {
+      await _channel.invokeMethod<void>('markHomeFrame');
+    } on MissingPluginException {
+      // Older Windows runners do not record timing markers.
+    } on PlatformException {
+      // Instrumentation is optional.
+    }
+  }
+
   Future<int?> ensureTexture() async {
     try {
       final result = await _channel.invokeMethod<dynamic>('ensureTexture');
@@ -394,6 +416,7 @@ class YqVideoTextureChannel {
   }
 
   Future<void> disposeTexture() async {
+    _clearAndroidFrame();
     try {
       await _channel.invokeMethod<dynamic>('disposeTexture');
     } on MissingPluginException {
@@ -431,7 +454,49 @@ class YqVideoTextureChannel {
     }
   }
 
-  Future<void> pushAndroidVideoFrame({
+  // Android decodes straight to SurfaceTexture and has no DXGI frameSeq.
+  int _androidGeneration = 0;
+  bool _hasAndroidFrame = false;
+  (int, int, int)? _androidFormat;
+  VoidCallback? _onAndroidReady;
+  bool get hasAndroidFrame => _hasAndroidFrame;
+
+  bool _markAndroidFrame(Object? generation) {
+    if (_disposed ||
+        generation is! int ||
+        generation != _androidGeneration ||
+        _androidFormat == null ||
+        _hasAndroidFrame) {
+      return false;
+    }
+    _hasAndroidFrame = true;
+    return true;
+  }
+
+  void _clearAndroidFrame() {
+    _androidGeneration++;
+    _androidFormat = null;
+    _hasAndroidFrame = false;
+    if (!_disposed && defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_resetAndroidVideo(_androidGeneration));
+    }
+  }
+
+  Future<void> _resetAndroidVideo(int generation) async {
+    try {
+      await _channel.invokeMethod<void>('resetAndroidVideo', {
+        'generation': generation,
+      });
+    } on MissingPluginException {
+      // Older runners only support pushVideoFrame.
+    } on PlatformException {
+      // Late output is still rejected by the generation check.
+    }
+  }
+
+  /// Returns true once, when the decoder releases its first output to this
+  /// session's surface. Ignore late replies from a previous connection.
+  Future<bool> pushAndroidVideoFrame({
     required int codec,
     required bool keyframe,
     required int width,
@@ -439,20 +504,35 @@ class YqVideoTextureChannel {
     required int ptsUs,
     required Uint8List data,
   }) async {
+    if (_disposed) return false;
+    final format = (codec, width, height);
+    if (_androidFormat != null && _androidFormat != format) {
+      final wasReady = _hasAndroidFrame;
+      _clearAndroidFrame();
+      if (wasReady) _onAndroidReady?.call();
+    }
+    _androidFormat = format;
+    final generation = _androidGeneration;
     try {
-      await _channel.invokeMethod<dynamic>('pushVideoFrame', <String, dynamic>{
-        'codec': codec,
-        'keyframe': keyframe,
-        'width': width,
-        'height': height,
-        'ptsUs': ptsUs,
-        'data': data,
-      });
+      final rendered = await _channel.invokeMethod<bool>(
+        'pushVideoFrame',
+        <String, dynamic>{
+          'generation': generation,
+          'codec': codec,
+          'keyframe': keyframe,
+          'width': width,
+          'height': height,
+          'ptsUs': ptsUs,
+          'data': data,
+        },
+      );
+      return rendered == true && _markAndroidFrame(generation);
     } on MissingPluginException {
       // Non-Android runner.
     } on PlatformException {
       // Ignore transient MediaCodec reconfiguration errors.
     }
+    return false;
   }
 
   Future<void> pushAndroidAudioPcm({
@@ -524,6 +604,7 @@ class YqVideoTextureChannel {
     if (_disposed) return;
     _disposed = true;
     _nativeRawMouseActive = false;
+    _onAndroidReady = null;
     _channel.setMethodCallHandler(null);
     unawaited(_droppedFilesController.close());
     unawaited(_cursorUnlockedController.close());
@@ -542,6 +623,26 @@ enum YqStartupFailure implements Exception {
   final String reference;
 }
 
+// A DynamicLibrary cannot cross isolate boundaries. Hold the worker's
+// reference until the UI isolate has opened the same image. No FFI entry
+// point, runtime, or platform channel is invoked here.
+Future<void> _mapWindowsImage((String, SendPort) request) async {
+  final (path, ready) = request;
+  final library = ffi.DynamicLibrary.open(path);
+  final release = ReceivePort();
+  try {
+    ready.send(release.sendPort);
+    // Also release the temporary reference if the UI isolate exits.
+    await release.first.timeout(
+      const Duration(seconds: 30),
+      onTimeout: () => null,
+    );
+  } finally {
+    release.close();
+    library.close();
+  }
+}
+
 /// Unified state & input bridge between Flutter UI and `yq_ffi`.
 class YqFfiBridge extends ChangeNotifier {
   YqFfiBridge._(
@@ -550,6 +651,9 @@ class YqFfiBridge extends ChangeNotifier {
     this._isLoading, {
     YqVideoTextureChannel? videoTextureChannel,
   }) : videoTexture = videoTextureChannel ?? YqVideoTextureChannel() {
+    videoTexture._onAndroidReady = () {
+      if (!_disposed) notifyListeners();
+    };
     _cursorUnlockedSub = videoTexture.onCursorUnlocked.listen((_) {
       if (_disposed) return;
       _cursorLockedSynced = false;
@@ -572,6 +676,77 @@ class YqFfiBridge extends ChangeNotifier {
     dataDir: dataDir,
     videoTextureChannel: videoTextureChannel,
   );
+
+  // The Windows runner retains raw function pointers to the loaded DLL.
+  // Keep one process-lifetime mapping across retries and runtime restarts.
+  static ffi.DynamicLibrary? _windowsImage;
+
+  @visibleForTesting
+  static Future<ffi.DynamicLibrary> openWindowsImage(String path) async {
+    final ready = ReceivePort();
+    try {
+      await Isolate.spawn(
+        _mapWindowsImage,
+        (path, ready.sendPort),
+        onError: ready.sendPort,
+        onExit: ready.sendPort,
+      );
+      final release = await ready.first;
+      if (release is! SendPort) throw YqStartupFailure.libraryUnavailable;
+      try {
+        return ffi.DynamicLibrary.open(path);
+      } finally {
+        release.send(null);
+      }
+    } catch (_) {
+      throw YqStartupFailure.libraryUnavailable;
+    } finally {
+      ready.close();
+    }
+  }
+
+  /// Overlap the packaged DLL's cold load with painting the startup view.
+  static String get _windowsLibraryPath => _YqNativeBindings._joinPath(
+    File(Platform.resolvedExecutable).parent.path,
+    'yq_ffi.dll',
+  );
+
+  static Future<ffi.DynamicLibrary?>? _preload;
+
+  // Overlap image mapping with Flutter binding and widget initialization.
+  // The worker never calls the ABI. Capture early failures until the first
+  // mounted app can display them, then allow a fresh open on explicit retry.
+  static void preloadWindowsImage() {
+    if (!Platform.isWindows || kDebugMode || _windowsImage != null) return;
+    _preload ??= _tryPreload();
+  }
+
+  static Future<ffi.DynamicLibrary?> _tryPreload() async {
+    try {
+      return await openWindowsImage(_windowsLibraryPath);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Keep the existing ABI and access checks on the owning UI isolate.
+  static Future<YqFfiBridge> createWindows({
+    required bool Function() isActive,
+  }) async {
+    final path = _windowsLibraryPath;
+    if (kDebugMode && !File(path).existsSync()) return YqFfiBridge.create();
+    final pending = _preload;
+    _preload = null;
+    final image = _windowsImage ?? await (pending ?? openWindowsImage(path));
+    if (image == null) throw YqStartupFailure.libraryUnavailable;
+    if (_windowsImage == null) {
+      _windowsImage = image;
+    } else if (!identical(image, _windowsImage)) {
+      image.close();
+    }
+    if (!isActive()) throw YqStartupFailure.initializationFailed;
+    return YqFfiBridge.fromNativeLibrary(_windowsImage);
+  }
 
   @visibleForTesting
   factory YqFfiBridge.fromNativeLibrary(
@@ -662,7 +837,15 @@ class YqFfiBridge extends ChangeNotifier {
   bool _refreshingFromNative = false;
   int _cursorLockSeq = 0;
   int _sessionEpoch = 0;
-  bool _appliedDefaultsForSession = false;
+  late final desktopVisibility = YqDesktopVisibility._(this);
+  // Each capability may arrive in a different update. Keep explicit choices
+  // across reconnects, but never carry them to another session.
+  bool _colorApplied = false;
+  bool _fpsApplied = false;
+  bool _padApplied = false;
+  YqColorMode? _sessionColor;
+  int? _sessionFps;
+  bool? _sessionPad;
   bool _prefsHydratedFromNative = false;
   int _mockReleaseAllCount = 0;
   bool _mockServerExplicitlyCleared = false;
@@ -758,9 +941,13 @@ class YqFfiBridge extends ChangeNotifier {
   String _lastConnectPermission = 'control';
   bool _lastConnectHeadlessTerminal = false;
   bool _lastConnectHeadlessFiles = false;
+  bool _startInDesktopPreview = false;
+  bool get startInDesktopPreview => _startInDesktopPreview;
   String get lastConnectTarget => _lastConnectTarget;
   @visibleForTesting
   final List<Map<String, dynamic>> mockDispatchedCommands = [];
+  @visibleForTesting
+  YqCommandResult Function(String op)? mockDisplayRecovery;
   @visibleForTesting
   String? mockLastConnectTarget;
   @visibleForTesting
@@ -800,11 +987,77 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void _updateSessionEpoch(YqSessionState prev, YqSessionState next) {
+    desktopVisibility._observe(prev, next);
+    if (prev.phase != next.phase ||
+        prev.peerLabel != next.peerLabel ||
+        (_pendingDisplay != null &&
+            _pendingDisplay?.attempt != _state.connectionTrace?.attemptId)) {
+      _pendingDisplay = null;
+      videoTexture._clearAndroidFrame();
+      _colorApplied = _fpsApplied = _padApplied = false;
+    } else if (defaultTargetPlatform == TargetPlatform.android &&
+        (prev.headlessTerminal != next.headlessTerminal ||
+            prev.headlessFiles != next.headlessFiles ||
+            (prev.displays.any((d) => d.active) &&
+                prev.displays.where((d) => d.active).firstOrNull?.idLabel !=
+                    next.displays
+                        .where((d) => d.active)
+                        .firstOrNull
+                        ?.idLabel))) {
+      videoTexture._clearAndroidFrame();
+    }
     if (prev.isActive != next.isActive ||
         (next.isActive && prev.peerLabel != next.peerLabel)) {
       _sessionEpoch++;
+      _sessionColor = null;
+      _sessionFps = null;
+      _sessionPad = null;
+    }
+    final pending = _pendingDisplay;
+    if (pending != null &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            next.frameSeq > pending.before) &&
+        (pending.id == null ||
+            next.displays.any((d) => d.active && d.idLabel == pending.id))) {
+      _pendingDisplay = null;
     }
   }
+
+  // A live transport alone cannot tell us if a control surface is visible.
+  // The screen owns registration. Media readiness belongs to this session.
+  bool _controlSurfaceMounted = false;
+  ({String? id, String? attempt, int before})? _pendingDisplay;
+  bool get awaitingDisplay => _pendingDisplay != null;
+
+  void setControlSurfaceMounted(bool mounted) {
+    if (_disposed || _controlSurfaceMounted == mounted) return;
+    _controlSurfaceMounted = mounted;
+    _syncCursorLockFromState();
+  }
+
+  bool get hasDesktopFrame {
+    final s = _state.session;
+    return s.phase == YqSessionPhase.connected &&
+        !s.headlessTerminal &&
+        !s.headlessFiles &&
+        s.width > 0 &&
+        s.height > 0 &&
+        _pendingDisplay == null &&
+        !desktopVisibility.waitingForFrame &&
+        (s.frameSeq > 0 ||
+            (defaultTargetPlatform != TargetPlatform.macOS &&
+                videoTexture.hasAndroidFrame));
+  }
+
+  bool get canControlDesktop =>
+      !_disposed &&
+      (defaultTargetPlatform != TargetPlatform.macOS ||
+          _lastConnectPermission != 'view') &&
+      _controlSurfaceMounted &&
+      hasDesktopFrame &&
+      !_state.session.desktopReadOnly &&
+      _state.session.pinAlert == null &&
+      _state.prompt == null;
 
   void _syncCursorLockFromState({bool forceUnlock = false}) {
     final session = _state.session;
@@ -813,14 +1066,7 @@ class YqFfiBridge extends ChangeNotifier {
     _hadBlockingModal = hasBlockingModal;
 
     final shouldLock =
-        !forceUnlock &&
-        !hasBlockingModal &&
-        session.isActive &&
-        session.phase == YqSessionPhase.connected &&
-        session.relativeMouse &&
-        !session.headlessTerminal &&
-        !session.headlessFiles &&
-        !session.readOnly;
+        !forceUnlock && canControlDesktop && session.relativeMouse;
     if (enteredBlockingModal) {
       releaseAllInput();
     }
@@ -836,14 +1082,13 @@ class YqFfiBridge extends ChangeNotifier {
 
   void setMockState(YqState next, {bool? isLoading}) {
     final prevSession = _state.session;
-    final prevPhase = prevSession.phase;
     _state = next;
     _updateSessionEpoch(prevSession, _state.session);
     if (isLoading != null) {
       _isLoading = isLoading;
     }
     _syncCursorLockFromState();
-    _applyDefaultStreamPreferencesIfConnected(prevPhase);
+    _applyDefaultStreamPreferencesIfConnected();
     notifyListeners();
   }
 
@@ -926,11 +1171,19 @@ class YqFfiBridge extends ChangeNotifier {
     throw YqStartupFailure.invalidState;
   }
 
+  // The VM can parse JSON straight from UTF-8, without allocating a second
+  // full-size string for every directory listing, terminal or HUD update.
+  static final _snapshotDecoder = utf8.decoder.fuse(json.decoder);
+
   @visibleForTesting
-  static YqState decodeNativeSnapshot(String raw, {YqState? previous}) {
+  static YqState decodeNativeSnapshot(String raw, {YqState? previous}) =>
+      decodeNativeSnapshotBytes(utf8.encode(raw), previous: previous);
+
+  @visibleForTesting
+  static YqState decodeNativeSnapshotBytes(List<int> raw, {YqState? previous}) {
     final dynamic json;
     try {
-      json = jsonDecode(raw);
+      json = _snapshotDecoder.convert(raw);
     } on FormatException {
       throw YqStartupFailure.invalidState;
     }
@@ -1055,9 +1308,14 @@ class YqFfiBridge extends ChangeNotifier {
         if (ptr == ffi.nullptr) return;
       }
 
-      String jsonText;
+      final YqState next;
       try {
-        jsonText = ptr.toDartString();
+        // This view borrows the native buffer. Consume it synchronously and
+        // release it before any callbacks (including listener re-entry).
+        next = decodeNativeSnapshotBytes(
+          ptr.cast<ffi.Uint8>().asTypedList(ptr.length),
+          previous: _lastNativeRevision == 0 ? null : _state,
+        );
       } catch (_) {
         _lastNativeRevision = 0;
         return;
@@ -1068,10 +1326,6 @@ class YqFfiBridge extends ChangeNotifier {
       try {
         final prevSession = _state.session;
         final prevPhase = prevSession.phase;
-        final next = decodeNativeSnapshot(
-          jsonText,
-          previous: _lastNativeRevision == 0 ? null : _state,
-        );
         if (identical(next, _state)) {
           _lastNativeRevision = nextRevision;
           return;
@@ -1096,7 +1350,7 @@ class YqFfiBridge extends ChangeNotifier {
         _lastNativeRevision = nextRevision;
         _isLoading = false;
         _syncCursorLockFromState();
-        _applyDefaultStreamPreferencesIfConnected(prevPhase);
+        _applyDefaultStreamPreferencesIfConnected();
         notifyListeners();
       } catch (_) {
         // Keep the last known good state and request a complete replacement.
@@ -1107,40 +1361,54 @@ class YqFfiBridge extends ChangeNotifier {
     }
   }
 
-  void _applyDefaultStreamPreferencesIfConnected(YqSessionPhase prevPhase) {
-    final session = _state.session;
-    if (!session.isActive) {
-      _appliedDefaultsForSession = false;
+  void _applyDefaultStreamPreferencesIfConnected() {
+    final s = _state.session;
+    if (s.phase != YqSessionPhase.connected ||
+        s.desktopReadOnly ||
+        s.headlessFiles ||
+        s.headlessTerminal ||
+        s.pinAlert != null) {
       return;
     }
-    if (session.phase != YqSessionPhase.connected ||
-        prevPhase == YqSessionPhase.connected ||
-        _appliedDefaultsForSession) {
-      return;
-    }
-    _appliedDefaultsForSession = true;
-    if (session.readOnly) return;
 
-    if (_defaultColorMode != YqColorMode.yuv420 &&
-        session.colorSupported &&
-        session.colorMode != _defaultColorMode) {
-      setColorMode(_defaultColorMode);
+    if (!_colorApplied && s.colorSupported) {
+      _colorApplied = true;
+      final color = _sessionColor ?? _defaultColorMode;
+      if ((_sessionColor != null || color != YqColorMode.yuv420) &&
+          s.colorMode != color) {
+        setColorMode(color);
+      }
     }
-    if (_defaultTargetFps != 60 &&
-        session.highFpsSupported &&
-        session.targetFps != _defaultTargetFps) {
-      setTargetFps(_defaultTargetFps);
+    if (!_fpsApplied && s.highFpsSupported) {
+      _fpsApplied = true;
+      final fps = _sessionFps ?? _defaultTargetFps;
+      if ((_sessionFps != null || fps != 60) && s.targetFps != fps) {
+        setTargetFps(fps);
+      }
     }
-    if (_defaultGamepadAutoEnable &&
-        session.gamepadSupported &&
-        !session.gamepadEnabled) {
-      setGamepadEnabled(true);
+    if (!_padApplied && s.gamepadSupported) {
+      _padApplied = true;
+      final pad = _sessionPad ?? _defaultGamepadAutoEnable;
+      if ((_sessionPad != null || pad) && s.gamepadEnabled != pad) {
+        setGamepadEnabled(pad);
+      }
     }
   }
 
   YqCommandResult dispatch(Map<String, dynamic> command) {
     if (_disposed) {
       return const YqCommandResult(ok: false, message: '桥接已释放');
+    }
+    if (const {
+          'send_shortcut',
+          'send_text',
+          'macro_replay',
+        }.contains(command['op']) &&
+        !canControlDesktop) {
+      return const YqCommandResult(
+        ok: false,
+        message: '当前无法控制桌面，请等待画面就绪并确认控制权限',
+      );
     }
     final native = _native;
     if (native == null) {
@@ -1364,12 +1632,18 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult vddInstall() => dispatch({'op': 'vdd_install'});
 
+  YqCommandResult displayRecoveryStatus() =>
+      dispatch({'op': 'display_recovery_status'});
+
+  YqCommandResult retryDisplayRecovery() =>
+      dispatch({'op': 'retry_display_recovery'});
+
   YqCommandResult setVirtualDisplay({
     required YqVirtualDisplayMode mode,
     required int width,
     required int height,
     int refreshHz = 60,
-  }) => dispatch({
+  }) => _dispatchDisplayChange({
     'op': 'set_virtual_display',
     'mode': mode.wireValue,
     'width': width,
@@ -1421,11 +1695,15 @@ class YqFfiBridge extends ChangeNotifier {
     required String permission,
     bool headlessTerminal = false,
     bool headlessFiles = false,
+    bool preview = false,
   }) {
     final trimmedTarget = target.trim();
-    final effectivePermission = (headlessTerminal || headlessFiles)
+    final headless = headlessTerminal || headlessFiles;
+    final effectivePermission = headless
         ? 'control'
-        : permission;
+        : (DeviceAccess.macViewOnly ? 'view' : permission);
+    _startInDesktopPreview =
+        preview && effectivePermission == 'view' && !headless;
     if (trimmedTarget.isNotEmpty) {
       _lastConnectTarget = trimmedTarget;
       _lastConnectPermission = effectivePermission;
@@ -1453,11 +1731,30 @@ class YqFfiBridge extends ChangeNotifier {
       permission: _lastConnectPermission,
       headlessTerminal: _lastConnectHeadlessTerminal,
       headlessFiles: _lastConnectHeadlessFiles,
+      preview: _startInDesktopPreview,
     );
   }
 
-  YqCommandResult setVideoPaused(bool paused) =>
-      dispatch({'op': 'set_video_paused', 'paused': paused});
+  YqCommandResult setVideoPaused(bool paused) {
+    final result = dispatch({'op': 'set_video_paused', 'paused': paused});
+    if (result.ok) {
+      final pending = _pendingDisplay;
+      if (!paused &&
+          pending != null &&
+          (defaultTargetPlatform == TargetPlatform.windows ||
+              defaultTargetPlatform == TargetPlatform.macOS)) {
+        // A manual restart asks the peer for its current active screen.
+        // Require a fresh receipt even when the selected screen vanished.
+        _pendingDisplay = (
+          id: null,
+          attempt: pending.attempt,
+          before: pending.before,
+        );
+      }
+      desktopVisibility._videoChoice(paused);
+    }
+    return result;
+  }
 
   YqCommandResult setTouchMode(YqTouchMode mode) =>
       dispatch({'op': 'set_touch_mode', 'mode': mode.wireValue});
@@ -1524,8 +1821,48 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult answerPin({required bool trust}) =>
       dispatch({'op': 'pin_answer', 'trust': trust});
 
-  YqCommandResult selectDisplay(Object id) =>
-      dispatch({'op': 'select_display', 'id': id});
+  YqCommandResult selectDisplay(Object id) {
+    if (_pendingDisplay == null &&
+        _state.session.displays.any((d) => d.active && d.rawId == id)) {
+      return const YqCommandResult(ok: true);
+    }
+    if ((defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.macOS) &&
+        _state.session.displays.isNotEmpty &&
+        !_state.session.displays.any((d) => d.idLabel == id.toString())) {
+      return const YqCommandResult(ok: false, message: '显示屏已不可用，请重新选择');
+    }
+    return _dispatchDisplayChange({'op': 'select_display', 'id': id}, id: id);
+  }
+
+  YqCommandResult _dispatchDisplayChange(
+    Map<String, dynamic> change, {
+    Object? id,
+  }) {
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    if (!(android && id != null) &&
+        defaultTargetPlatform != TargetPlatform.macOS &&
+        defaultTargetPlatform != TargetPlatform.windows) {
+      return dispatch(change);
+    }
+    // The old screen remains current until the peer confirms the selection.
+    // Block input now, then require a fresh native frame receipt on that screen.
+    releaseAllInput();
+    final previous = _pendingDisplay;
+    _pendingDisplay = (
+      id: id?.toString(),
+      attempt: _state.connectionTrace?.attemptId,
+      before: previous?.before ?? _state.session.frameSeq,
+    );
+    final result = dispatch(change);
+    if (!result.ok) {
+      _pendingDisplay = previous;
+    } else if (android && _pendingDisplay != null) {
+      videoTexture._clearAndroidFrame();
+    }
+    if (!_disposed) notifyListeners();
+    return result;
+  }
 
   YqCommandResult setQualityTier(YqQualityTier tier) =>
       dispatch({'op': 'set_quality_tier', 'tier': tier.wireValue});
@@ -1543,7 +1880,7 @@ class YqFfiBridge extends ChangeNotifier {
         _state.session.phase == YqSessionPhase.connected &&
         !_state.session.headlessTerminal &&
         !_state.session.headlessFiles &&
-        !_state.session.readOnly;
+        !_state.session.desktopReadOnly;
     if (shouldLock != _cursorLockedSynced || !shouldLock) {
       _cursorLockedSynced = shouldLock;
       unawaited(_applyNativeCursorLock(shouldLock));
@@ -1551,8 +1888,11 @@ class YqFfiBridge extends ChangeNotifier {
     return res;
   }
 
-  YqCommandResult setAudio(bool enabled) =>
-      dispatch({'op': 'set_audio', 'enabled': enabled});
+  YqCommandResult setAudio(bool enabled) {
+    final result = dispatch({'op': 'set_audio', 'enabled': enabled});
+    if (result.ok) desktopVisibility._audioChoice(enabled);
+    return result;
+  }
 
   YqCommandResult setRemoteMute(bool muted) =>
       dispatch({'op': 'set_remote_mute', 'muted': muted});
@@ -1568,14 +1908,32 @@ class YqFfiBridge extends ChangeNotifier {
 
   // ---- Stage 4A True-Color & High-FPS + R2 UU Feature commands ----
 
-  YqCommandResult setColorMode(YqColorMode mode) =>
-      dispatch({'op': 'set_color_mode', 'mode': mode.wireValue});
+  YqCommandResult setColorMode(YqColorMode mode) {
+    final result = dispatch({'op': 'set_color_mode', 'mode': mode.wireValue});
+    if (result.ok) {
+      _colorApplied = true;
+      _sessionColor = mode;
+    }
+    return result;
+  }
 
-  YqCommandResult setTargetFps(int fps) =>
-      dispatch({'op': 'set_target_fps', 'fps': fps});
+  YqCommandResult setTargetFps(int fps) {
+    final result = dispatch({'op': 'set_target_fps', 'fps': fps});
+    if (result.ok) {
+      _fpsApplied = true;
+      _sessionFps = fps;
+    }
+    return result;
+  }
 
-  YqCommandResult setGamepadEnabled(bool enabled) =>
-      dispatch({'op': 'set_gamepad_enabled', 'enabled': enabled});
+  YqCommandResult setGamepadEnabled(bool enabled) {
+    final result = dispatch({'op': 'set_gamepad_enabled', 'enabled': enabled});
+    if (result.ok) {
+      _padApplied = true;
+      _sessionPad = enabled;
+    }
+    return result;
+  }
 
   YqCommandResult portForwardAdd({
     String name = '',
@@ -1678,7 +2036,15 @@ class YqFfiBridge extends ChangeNotifier {
     final beforeEpoch = _sessionEpoch;
     final beforePeer = beforeSession.peerLabel;
 
-    final paths = await videoTexture.pickFiles();
+    if (desktopVisibility._pickerOpen) return null;
+    desktopVisibility.cancelPending();
+    desktopVisibility._pickerOpen = true;
+    final List<String> paths;
+    try {
+      paths = await videoTexture.pickFiles();
+    } finally {
+      desktopVisibility._pickerOpen = false;
+    }
     if (_disposed || paths.isEmpty) {
       return null;
     }
@@ -1695,6 +2061,7 @@ class YqFfiBridge extends ChangeNotifier {
   // ---- Zero-JSON high-frequency input C-ABI ----
 
   void sendMouseMove(double nx, double ny) {
+    if (!canControlDesktop) return;
     final clampedX = nx.clamp(0.0, 1.0);
     final clampedY = ny.clamp(0.0, 1.0);
     if (_native != null) {
@@ -1705,6 +2072,7 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void sendMouseRel(int dx, int dy) {
+    if (!canControlDesktop) return;
     if (_native != null) {
       _native.mouseRel(dx, dy);
     } else {
@@ -1713,6 +2081,13 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void sendMouseButton(int button, bool down, double nx, double ny) {
+    if (_pendingDisplay != null) return;
+    // macOS releases held input at deactivation. Never send a late
+    // button-up into a new screen or a view-only preview.
+    if ((down || defaultTargetPlatform == TargetPlatform.macOS) &&
+        !canControlDesktop) {
+      return;
+    }
     final clampedX = nx.clamp(0.0, 1.0);
     final clampedY = ny.clamp(0.0, 1.0);
     if (_native != null) {
@@ -1728,6 +2103,7 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void sendWheel(int dx120, int dy120, double nx, double ny) {
+    if (!canControlDesktop) return;
     final clampedX = nx.clamp(0.0, 1.0);
     final clampedY = ny.clamp(0.0, 1.0);
     if (_native != null) {
@@ -1738,6 +2114,11 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void sendKey(int scancode, bool extended, bool down) {
+    if (_pendingDisplay != null) return;
+    if ((down || defaultTargetPlatform == TargetPlatform.macOS) &&
+        !canControlDesktop) {
+      return;
+    }
     if (_native != null) {
       // Native yq_ffi_input_key applies macKeySwap on the Rust input layer.
       _native.key(scancode, extended, down);
@@ -1782,6 +2163,18 @@ class YqFfiBridge extends ChangeNotifier {
     int thumbRy = 0,
   }) {
     if (padIndex < 0 || padIndex >= 4) return;
+    // Keep neutral packets available to release a previously held control.
+    if (!canControlDesktop &&
+        (buttons |
+                leftTrigger |
+                rightTrigger |
+                thumbLx |
+                thumbLy |
+                thumbRx |
+                thumbRy) !=
+            0) {
+      return;
+    }
     final lt = leftTrigger.clamp(0, 255);
     final rt = rightTrigger.clamp(0, 255);
     final lx = thumbLx.clamp(-32768, 32767);
@@ -1792,7 +2185,7 @@ class YqFfiBridge extends ChangeNotifier {
     if (_native != null) {
       _native.gamepad?.call(padIndex, btn, lt, rt, lx, ly, rx, ry);
     } else {
-      if (_state.session.readOnly) return;
+      if (_state.session.desktopReadOnly) return;
       mockGamepads.add((
         padIndex: padIndex,
         buttons: btn,
@@ -1810,6 +2203,7 @@ class YqFfiBridge extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    desktopVisibility.cancelPending();
     _nativeRawMouseActive = false;
     _cursorUnlockedSub?.cancel();
     _pollTimer?.cancel();
@@ -1868,7 +2262,13 @@ class YqFfiBridge extends ChangeNotifier {
     const maxVideoInFlight = 3;
     const maxAudioInFlight = 6;
     final pollVideo = native.androidPollVideo;
-    if (pollVideo != null && _androidVideoInFlight < maxVideoInFlight) {
+    // Video and state poll on separate timers. Leave the first keyframe in
+    // the native queue until the display change is visible to this session.
+    if (pollVideo != null &&
+        _pendingDisplay == null &&
+        !_state.session.headlessFiles &&
+        !_state.session.headlessTerminal &&
+        _androidVideoInFlight < maxVideoInFlight) {
       _ensureAndroidScratch(512 * 1024);
       final metaPtr = _androidMetaPtr ??= calloc<ffi.Uint32>(6);
       for (var i = 0; i < 4 && _androidVideoInFlight < maxVideoInFlight; i++) {
@@ -1895,6 +2295,9 @@ class YqFfiBridge extends ChangeNotifier {
                 ptsUs: ptsUs,
                 data: copy,
               )
+              .then((firstFrame) {
+                if (firstFrame && !_disposed) notifyListeners();
+              })
               .whenComplete(() {
                 if (_androidVideoInFlight > 0) _androidVideoInFlight--;
               }),

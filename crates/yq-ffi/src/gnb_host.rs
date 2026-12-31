@@ -42,6 +42,41 @@ pub const GNB_CTL_POLL_INTERVAL: Duration = Duration::from_millis(2_500);
 pub const GNB_CTL_TIMEOUT: Duration = Duration::from_secs(2);
 const GNB_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
+// A failed launch and a process that exits before giving stable samples
+// consume the same budget. Clicking Apply starts a new explicit attempt.
+#[derive(Default)]
+struct LocalStarts {
+    attempts: u8,
+    retry_at: Option<Instant>,
+    healthy_since: Option<Instant>,
+}
+
+impl LocalStarts {
+    fn blocked(&self, now: Instant) -> bool {
+        self.attempts >= 5 || self.retry_at.is_some_and(|t| now < t)
+    }
+
+    fn reserve(&mut self, now: Instant) -> bool {
+        self.healthy_since = None;
+        if self.blocked(now) {
+            return false;
+        }
+        self.retry_at = Some(now + Duration::from_secs(5 << self.attempts));
+        self.attempts += 1;
+        true
+    }
+
+    fn sample(&mut self, now: Instant, ready: bool) {
+        if !ready {
+            self.healthy_since = None;
+        } else if now.duration_since(*self.healthy_since.get_or_insert(now))
+            >= Duration::from_secs(30)
+        {
+            *self = Self::default();
+        }
+    }
+}
+
 fn default_mode_string() -> String {
     GnbMode::Account.as_str().to_owned()
 }
@@ -100,17 +135,44 @@ pub fn gnb_settings_path(data_dir: &Path) -> PathBuf {
 }
 
 pub fn load_gnb_settings(data_dir: &Path) -> GnbSettingsFile {
+    read_saved_settings(data_dir).unwrap_or_default()
+}
+
+fn read_saved_settings(data_dir: &Path) -> Option<GnbSettingsFile> {
     if ensure_path_not_reparse_point(data_dir).is_err() {
-        return GnbSettingsFile::default();
+        return None;
     }
     let path = gnb_settings_path(data_dir);
     if ensure_path_not_reparse_point(&path).is_err() {
-        return GnbSettingsFile::default();
+        return None;
     }
     std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<GnbSettingsFile>(&bytes).ok())
-        .unwrap_or_default()
+}
+
+// An old service builds its own command line and cannot inherit the new
+// probing policy from the GUI. Never give it a new lease. Stop stays available.
+fn require_bounded_service(root: &Path, now: u64) -> Result<(), String> {
+    let status = crate::service_host::read_service_status(root)
+        .filter(|s| crate::service_host::is_status_fresh(s, now))
+        .ok_or("系统服务状态已过期，等待刷新。仍可使用局域网直连")?;
+    if !status.bounded_gnb_probes {
+        return Err("系统服务未确认 GNB 探测限制，已暂停交接。请用同一安装包升级系统服务，仍可使用局域网直连".into());
+    }
+    Ok(())
+}
+
+const STOP_PENDING: &str = "本地 GNB 已停用，系统服务关闭请求写入失败，正在重试";
+
+fn send_service_stop(root: &Path, mode: &str) -> Result<OwnerGnbSpec, String> {
+    let off = OwnerGnbSpec {
+        enabled: false,
+        mode: mode.to_owned(),
+        ..Default::default()
+    };
+    record_owner_gnb_spec(root, Some(off.clone())).map_err(|_| STOP_PENDING.to_owned())?;
+    Ok(off)
 }
 
 pub fn save_gnb_settings(data_dir: &Path, settings: &GnbSettingsFile) -> Result<(), String> {
@@ -130,7 +192,8 @@ pub fn save_gnb_settings(data_dir: &Path, settings: &GnbSettingsFile) -> Result<
     })
 }
 
-/// Probes `<exe_dir>\gnb` -> `<exe_dir>` (plus `CARGO_MANIFEST_DIR/../../vendor/gnb-win64`
+/// Probes the packaged GNB directory, then the executable directory (plus the
+/// versioned release runtime cache, isolated from older Dev binaries,
 /// in debug builds only).
 pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
     let mut dirs = Vec::with_capacity(3);
@@ -141,7 +204,9 @@ pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
         dirs.push(exe_dir.to_path_buf());
     }
     #[cfg(debug_assertions)]
-    dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/gnb-win64"));
+    dirs.push(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/gnb-win64-1.7.0-winthreads"),
+    );
 
     let mut fallback = GnbBinaryProbe::default();
     for dir in dirs {
@@ -698,6 +763,7 @@ impl GnbProcessBackend for OsGnbProcessBackend {
                 }
                 stop_slot(&mut guard);
             }
+            yq_core::gnb::verify_windows_gnb_runtime(gnb_exe)?;
             clear_gnb_ctl_map(ctl_block_path)?;
 
             if is_current_process_elevated() {
@@ -979,16 +1045,11 @@ impl GnbHost {
 
         if !enabled {
             self.backend.stop();
-            if delegated || owner_control_path(self.service.status_root()).is_file() {
-                let _ = record_owner_gnb_spec(
-                    self.service.status_root(),
-                    Some(OwnerGnbSpec {
-                        enabled: false,
-                        mode: next.mode.clone(),
-                        ..OwnerGnbSpec::default()
-                    }),
-                );
-            }
+            let stop = if delegated || owner_control_path(self.service.status_root()).is_file() {
+                send_service_stop(self.service.status_root(), &next.mode).map(|_| ())
+            } else {
+                Ok(())
+            };
             self.state.update(|s| {
                 s.gnb.binary_found = probe.binary_found;
                 s.gnb.wintun_found = probe.wintun_found;
@@ -1001,13 +1062,18 @@ impl GnbHost {
                 s.gnb.passcode_set = next.passcode_set;
                 s.gnb.custom_conf_dir = next.custom_conf_dir.clone();
                 s.gnb.index_addr = next.index_addr.clone();
-                s.gnb.status_message = "OpenGNB 虚拟专网已关闭".to_owned();
-                s.gnb.status_kind = "info".to_owned();
+                if let Err(message) = &stop {
+                    s.gnb.status_message = message.clone();
+                    s.gnb.status_kind = "error".to_owned();
+                } else {
+                    s.gnb.status_message = "OpenGNB 虚拟专网已关闭".to_owned();
+                    s.gnb.status_kind = "info".to_owned();
+                }
             });
             self.lan_cache
                 .sync_to_state(&self.data_dir, &self.state, &self.controlling_short_id);
             self.wake_notify.notify_one();
-            return Ok("OpenGNB 虚拟专网已关闭".to_owned());
+            return stop.map(|()| "OpenGNB 虚拟专网已关闭".to_owned());
         }
 
         self.state.update(|s| {
@@ -1064,6 +1130,7 @@ impl GnbHost {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut cached_lease: Option<(String, GnbMeshLease, Instant)> = None;
             let mut last_service_spec: Option<OwnerGnbSpec> = None;
+            let mut starts = LocalStarts::default();
 
             loop {
                 if *shutdown_rx.borrow_and_update() {
@@ -1075,21 +1142,38 @@ impl GnbHost {
                 };
                 let user_initiated = user_trigger.swap(false, Ordering::AcqRel);
                 let force_lease = force_lease_refresh.swap(false, Ordering::AcqRel);
-                let settings = load_gnb_settings(&data_dir);
+                let saved = read_saved_settings(&data_dir);
+                let explicit_off = saved.as_ref().is_some_and(|s| !s.enabled);
+                let settings = saved.unwrap_or_default();
                 let probe = backend.probe_binaries();
                 let delegated = service.is_delegated();
 
+                if user_initiated || !settings.enabled || delegated {
+                    starts = LocalStarts::default();
+                }
                 if !settings.enabled {
                     backend.stop();
-                    if last_service_spec.as_ref().is_some_and(|s| s.enabled) {
-                        let off_spec = OwnerGnbSpec {
-                            enabled: false,
-                            mode: settings.mode.clone(),
-                            ..OwnerGnbSpec::default()
-                        };
-                        let _ =
-                            record_owner_gnb_spec(service.status_root(), Some(off_spec.clone()));
-                        last_service_spec = Some(off_spec);
+                    // A previous client may have saved "off" but failed to
+                    // notify the service. A fresh profile is not a stop request.
+                    let retry_stop = last_service_spec.as_ref().is_some_and(|s| s.enabled)
+                        || (explicit_off && (state.lock().gnb.status_message == STOP_PENDING
+                            || (last_service_spec.is_none()
+                                && crate::service_ipc::read_owner_control(service.status_root())
+                                    .and_then(|c| c.gnb).is_some_and(|spec| spec.enabled))));
+                    if retry_stop && load_gnb_settings(&data_dir) == settings {
+                        let result = send_service_stop(service.status_root(), &settings.mode);
+                        let mut snapshot = state.lock();
+                        if snapshot.gnb.generation == generation {
+                            let g = &mut snapshot.gnb;
+                            if let Ok(off) = result {
+                                last_service_spec = Some(off);
+                                g.status_message = "OpenGNB 虚拟专网已关闭".into();
+                                g.status_kind = "info".into();
+                            } else {
+                                g.status_message = STOP_PENDING.into();
+                                g.status_kind = "error".into();
+                            }
+                        }
                     }
                     cached_lease = None;
                     let mut s = state.lock();
@@ -1112,6 +1196,20 @@ impl GnbHost {
                         s.gnb.busy = false;
                         s.gnb.service_managed = delegated;
                     }
+                } else if !delegated && !backend.is_running() && starts.blocked(Instant::now()) {
+                    state.update(|s| {
+                        if s.gnb.generation != generation {
+                            return;
+                        }
+                        if s.gnb.running {
+                            reset_overlay(s, &lan_cache);
+                        }
+                        s.gnb.busy = false;
+                        if starts.attempts >= 5 && !s.gnb.status_message.contains("已暂停自动启动") {
+                            s.gnb.status_message.push_str("。GNB 连续启动失败，已暂停自动启动。请检查配置后点击保存并应用。");
+                            s.gnb.status_kind = "error".into();
+                        }
+                    });
                 } else {
                     busy.store(true, Ordering::Release);
                     let step_res = reconcile_enabled_step(
@@ -1124,11 +1222,15 @@ impl GnbHost {
                         force_lease,
                         &mut cached_lease,
                         &mut last_service_spec,
+                        &mut starts,
                         &service,
                         &backend,
                     )
                     .await;
                     busy.store(false, Ordering::Release);
+                    if !delegated {
+                        starts.sample(Instant::now(), step_res.as_ref().is_ok_and(|outcome| outcome.running));
+                    }
 
                     match step_res {
                         Ok(outcome) => {
@@ -1166,6 +1268,9 @@ impl GnbHost {
                                 s.gnb.peers = outcome.peers;
                                 s.gnb.status_message = outcome.status_message;
                                 s.gnb.status_kind = outcome.status_kind;
+                                if s.gnb.running && lan_cache.gnb_refresh_paused() {
+                                    s.gnb.status_message.push_str("。部分设备未响应，已暂停后台探测。同一网络下可使用局域网直连。");
+                                }
                             });
                             lan_cache.sync_to_state(&data_dir, &state, &controlling_short_id);
                             if refresh_routes {
@@ -1255,15 +1360,37 @@ impl ReconcileOutcome {
             || previous.service_managed != delegated
             || previous.local_node_id != self.local_node_id
             || previous.virtual_ip != self.virtual_ip
-            || previous.lease_peers.as_ref() != self.lease_peers.as_slice()
         {
             return true;
         }
+        if !self.lease_peers.is_empty() || !previous.lease_peers.is_empty() {
+            // Renaming a device or reordering a lease must not discard signed
+            // paths, cancel a dial, or reset the silent-peer probe budget.
+            fn binding(p: &GnbMeshPeer) -> (u64, &str, &str, &str) {
+                (
+                    p.node_id,
+                    p.virtual_ip.trim(),
+                    p.public_key.trim(),
+                    p.short_id.trim(),
+                )
+            }
+            let old = previous.lease_peers.iter().map(binding);
+            let new = self.lease_peers.iter().map(binding);
+            if old.len() != new.len() {
+                return true;
+            }
+            if old.clone().eq(new.clone()) {
+                return false;
+            }
+            // Preserve multiplicity so an ambiguous duplicate is never hidden.
+            let mut old: Vec<_> = old.collect();
+            let mut new: Vec<_> = new.collect();
+            old.sort_unstable();
+            new.sort_unstable();
+            return old != new;
+        }
         // In the absence of a lease the control sample *is* the mesh.
         // Ignore latency, byte counters, labels and changes in row ordering.
-        if !self.lease_peers.is_empty() {
-            return false;
-        }
         fn binding(p: &GnbPeerSnapshot) -> (u64, &str) {
             (p.node_id, p.virtual_ip.trim())
         }
@@ -1284,6 +1411,7 @@ async fn reconcile_enabled_step(
     force_lease: bool,
     cached_lease: &mut Option<(String, GnbMeshLease, Instant)>,
     last_service_spec: &mut Option<OwnerGnbSpec>,
+    starts: &mut LocalStarts,
     service: &ServiceCoordinator,
     backend: &Arc<dyn GnbProcessBackend>,
 ) -> Result<ReconcileOutcome, String> {
@@ -1409,6 +1537,12 @@ async fn reconcile_enabled_step(
 
     if delegated {
         backend.stop();
+        if let Err(reason) =
+            require_bounded_service(service.status_root(), crate::state::unix_ms_now())
+        {
+            *last_service_spec = None;
+            return Err(reason);
+        }
         let mut spec = spec;
         if let Some(last) = last_service_spec.as_ref() {
             spec.configuration_id = last.configuration_id;
@@ -1510,6 +1644,14 @@ async fn reconcile_enabled_step(
         });
     }
 
+    // The owner may have turned GNB off while we awaited a lease.
+    if load_gnb_settings(data_dir) != *settings {
+        return Err("组网设置已更改，取消上次启动".into());
+    }
+    // Directory or lease errors before this point are not process failures.
+    if !backend.is_running() && !starts.reserve(Instant::now()) {
+        return Err("等待 GNB 启动重试".into());
+    }
     let ctl_map_path = data_dir.join("gnb").join("gnb.map");
     {
         let backend_start = Arc::clone(backend);
@@ -1521,6 +1663,10 @@ async fn reconcile_enabled_step(
         })
         .await
         .map_err(|e| format!("启动 OpenGNB 任务异常：{e}"))??;
+    }
+    if load_gnb_settings(data_dir) != *settings {
+        backend.stop();
+        return Err("组网设置已更改，已停止上次启动".into());
     }
     let query_res = {
         let backend_bg = Arc::clone(backend);
@@ -1723,6 +1869,75 @@ fn map_gnb_dir_err(err: DirectoryError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_or_stale_service_cannot_receive_new_gnb_lease_but_can_stop() {
+        use crate::service_host::{ServiceStatusFile, service_status_path, write_service_status};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let status = ServiceStatusFile {
+            running: true,
+            updated_unix_ms: 100,
+            bounded_gnb_probes: true,
+            ..Default::default()
+        };
+        let mut legacy = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            legacy.as_object_mut().unwrap().remove("boundedGnbProbes"),
+            Some(true.into())
+        );
+        std::fs::write(service_status_path(root), legacy.to_string()).unwrap();
+        assert!(
+            require_bounded_service(root, 101)
+                .unwrap_err()
+                .contains("升级")
+        );
+        assert!(!send_service_stop(root, "room").unwrap().enabled);
+        write_service_status(root, &status).unwrap();
+        assert!(require_bounded_service(root, 99).is_err());
+        assert!(require_bounded_service(root, 6000).is_err());
+        require_bounded_service(root, 101).unwrap();
+    }
+
+    #[test]
+    fn stop_write_failures_are_visible_and_the_request_can_be_replayed() {
+        let root = tempfile::tempdir().unwrap();
+        let bad = root.path().join("not-a-directory");
+        std::fs::write(&bad, b"x").unwrap();
+        assert_eq!(send_service_stop(&bad, "room").unwrap_err(), STOP_PENDING);
+        assert!(read_saved_settings(root.path()).is_none());
+        save_gnb_settings(root.path(), &GnbSettingsFile::default()).unwrap();
+        assert!(!read_saved_settings(root.path()).unwrap().enabled);
+        record_owner_gnb_spec(
+            root.path(),
+            Some(OwnerGnbSpec {
+                enabled: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        send_service_stop(root.path(), "room").unwrap();
+        let owner = crate::service_ipc::read_owner_control(root.path()).unwrap();
+        assert!(!owner.gnb.unwrap().enabled);
+        assert!(owner.gnb_bindings.is_none());
+    }
+
+    #[test]
+    fn short_lived_local_processes_cannot_restart_forever() {
+        let mut starts = LocalStarts::default();
+        let start = Instant::now();
+        for second in [0, 5, 15, 35, 75] {
+            let now = start + Duration::from_secs(second);
+            assert!(starts.reserve(now));
+            starts.sample(now, true);
+            assert!(!starts.reserve(now + Duration::from_secs(1)));
+        }
+        let later = start + Duration::from_secs(3600);
+        assert!(!starts.reserve(later));
+        starts.sample(later, true);
+        starts.sample(later + Duration::from_secs(30), true);
+        assert!(starts.reserve(later + Duration::from_secs(31)));
+    }
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -1876,6 +2091,21 @@ mod tests {
         previous.lease_peers = next.lease_peers.clone().into();
         assert!(!next.bindings_changed(&previous, false));
         next.lease_peers[0].virtual_ip = "10.199.0.4".into();
+        assert!(next.bindings_changed(&previous, false));
+        next.lease_peers.push(GnbMeshPeer {
+            node_id: 2,
+            virtual_ip: "10.199.0.2".into(),
+            public_key: SecretKey::generate().public().to_string(),
+            ..Default::default()
+        });
+        previous.lease_peers = next.lease_peers.clone().into();
+        next.lease_peers[1].name = "Renamed".into();
+        assert!(!next.bindings_changed(&previous, false));
+        next.lease_peers.reverse();
+        assert!(!next.bindings_changed(&previous, false));
+        next.lease_peers[0].public_key = SecretKey::generate().public().to_string();
+        assert!(next.bindings_changed(&previous, false));
+        next.lease_peers.clear();
         assert!(next.bindings_changed(&previous, false));
     }
 
@@ -2138,6 +2368,10 @@ mod tests {
         }
         assert!(backend.starts.load(Ordering::Acquire) >= 2);
         let args = backend.last_args.lock().unwrap().clone();
+        assert!(args.iter().any(|a| a == "--node-detect-worker=off"));
+        assert!(args.iter().any(|a| a == "--multi-socket=off"));
+        assert!(args.iter().any(|a| a == "--port-detect=0,1024,65535"));
+        assert!(!args.iter().any(|a| a == "-E"));
         assert!(
             args.iter()
                 .any(|a| a == "1001|10.199.1.1|255.255.0.0,1002|10.199.1.2|255.255.0.0")

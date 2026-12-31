@@ -9,71 +9,69 @@ import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 import 'package:yqdesk_flutter/src/widgets/touch_trackpad_layer.dart';
 
+import 'support/desktop_texture.dart';
+
 void main() {
-  test(
-    'YqSessionState supports cursorShape & remoteCursorLocked in fromJson, copyWith, ==, and hashCode',
-    () {
-      const defaults = YqSessionState();
-      expect(defaults.cursorShape, 'default');
-      expect(defaults.remoteCursorLocked, isFalse);
+  setUp(mockDesktopTexture);
+  test('YqSessionState supports cursorShape & remoteCursorLocked in fromJson, copyWith, ==, and hashCode', () {
+    const defaults = YqSessionState();
+    expect(defaults.cursorShape, 'default');
+    expect(defaults.remoteCursorLocked, isFalse);
 
-      final parsedA = YqSessionState.fromJson({
-        'phase': 'connected',
-        'peerLabel': 'Render-Node',
-        'width': 1920,
-        'height': 1080,
-        'cursorShape': 'pointer',
-        'remoteCursorLocked': true,
-        'displays': [
-          {
-            'id': 0,
-            'name': 'Main',
-            'width': 1920,
-            'height': 1080,
-            'primary': true,
-            'active': true,
-          },
-        ],
-      });
-      final parsedB = YqSessionState.fromJson({
-        'phase': 'connected',
-        'peerLabel': 'Render-Node',
-        'width': 1920,
-        'height': 1080,
-        'cursorShape': 'pointer',
-        'remoteCursorLocked': true,
-        'displays': [
-          {
-            'id': 0,
-            'name': 'Main',
-            'width': 1920,
-            'height': 1080,
-            'primary': true,
-            'active': true,
-          },
-        ],
-      });
+    final parsedA = YqSessionState.fromJson({
+      'phase': 'connected',
+      'peerLabel': 'Render-Node',
+      'width': 1920,
+      'height': 1080,
+      'cursorShape': 'pointer',
+      'remoteCursorLocked': true,
+      'displays': [
+        {
+          'id': 0,
+          'name': 'Main',
+          'width': 1920,
+          'height': 1080,
+          'primary': true,
+          'active': true,
+        },
+      ],
+    });
+    final parsedB = YqSessionState.fromJson({
+      'phase': 'connected',
+      'peerLabel': 'Render-Node',
+      'width': 1920,
+      'height': 1080,
+      'cursorShape': 'pointer',
+      'remoteCursorLocked': true,
+      'displays': [
+        {
+          'id': 0,
+          'name': 'Main',
+          'width': 1920,
+          'height': 1080,
+          'primary': true,
+          'active': true,
+        },
+      ],
+    });
 
-      expect(parsedA.cursorShape, 'pointer');
-      expect(parsedA.remoteCursorLocked, isTrue);
-      expect(parsedA, equals(parsedB));
-      expect(parsedA.hashCode, equals(parsedB.hashCode));
+    expect(parsedA.cursorShape, 'pointer');
+    expect(parsedA.remoteCursorLocked, isTrue);
+    expect(parsedA, equals(parsedB));
+    expect(parsedA.hashCode, equals(parsedB.hashCode));
 
-      final updated = parsedA.copyWith(
-        cursorShape: 'not_allowed',
-        remoteCursorLocked: false,
-      );
-      expect(updated.cursorShape, 'not_allowed');
-      expect(updated.remoteCursorLocked, isFalse);
-      expect(updated == parsedA, isFalse);
+    final updated = parsedA.copyWith(
+      cursorShape: 'not_allowed',
+      remoteCursorLocked: false,
+    );
+    expect(updated.cursorShape, 'not_allowed');
+    expect(updated.remoteCursorLocked, isFalse);
+    expect(updated == parsedA, isFalse);
 
-      final fallback = YqSessionState.fromJson({
-        'cursorShape': '  ',
-      });
-      expect(fallback.cursorShape, 'default');
-      expect(fallback.remoteCursorLocked, isFalse);
-    },
-  );
+    final fallback = YqSessionState.fromJson({'cursorShape': '  '});
+    expect(fallback.cursorShape, 'default');
+    expect(fallback.remoteCursorLocked, isFalse);
+  });
 
   testWidgets(
     'YqTouchTrackpadLayer maps all 14 cursorShape names inside videoRect and restores basic cursor in black bars',
@@ -231,18 +229,10 @@ void main() {
                 onRequestCanvasFocus: () => focusRequestCount++,
                 onMouseMove: (nx, ny) => moves.add((nx: nx, ny: ny)),
                 onMouseRel: (_, _) {},
-                onMouseButton: (btn, down, nx, ny) => buttons.add((
-                  button: btn,
-                  down: down,
-                  nx: nx,
-                  ny: ny,
-                )),
-                onWheel: (dx, dy, nx, ny) => wheels.add((
-                  dx120: dx,
-                  dy120: dy,
-                  nx: nx,
-                  ny: ny,
-                )),
+                onMouseButton: (btn, down, nx, ny) =>
+                    buttons.add((button: btn, down: down, nx: nx, ny: ny)),
+                onWheel: (dx, dy, nx, ny) =>
+                    wheels.add((dx120: dx, dy120: dy, nx: nx, ny: ny)),
                 onReleaseAll: () {},
                 child: const ColoredBox(color: Colors.black),
               ),
@@ -345,6 +335,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'FallbackHost',
             signal: YqSignalLevel.good,
             width: 1920,
@@ -380,11 +371,12 @@ void main() {
           .setMockMethodCallHandler(channel, (call) async {
             if (call.method == 'setCursorLocked') {
               final args = call.arguments;
-              final locked =
-                  args is Map ? args['locked'] == true : args == true;
+              final locked = args is Map
+                  ? args['locked'] == true
+                  : args == true;
               return locked;
             }
-            if (call.method == 'ensureTexture') return null;
+            if (call.method == 'ensureTexture') return 77;
             return true;
           });
       addTearDown(() {
@@ -397,6 +389,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: 'Win32RawHost',
             signal: YqSignalLevel.good,
             width: 1920,
@@ -436,12 +429,13 @@ void main() {
           .setMockMethodCallHandler(channel, (call) async {
             if (call.method == 'setCursorLocked') {
               final args = call.arguments;
-              final locked =
-                  args is Map ? args['locked'] == true : args == true;
+              final locked = args is Map
+                  ? args['locked'] == true
+                  : args == true;
               cursorLockCalls.add(locked);
               return locked;
             }
-            if (call.method == 'ensureTexture') return null;
+            if (call.method == 'ensureTexture') return 77;
             return true;
           });
       addTearDown(() {
@@ -454,6 +448,7 @@ void main() {
           deviceId: '482910635',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '3D-Workstation',
             signal: YqSignalLevel.good,
             width: 1920,

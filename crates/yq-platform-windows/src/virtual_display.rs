@@ -13,12 +13,13 @@
 //! - Before any display resolution or virtual monitor topology change, the
 //!   pre-session `DEVMODEW` snapshot is persisted atomically via
 //!   `.tmp` + `sync_all` + `rename` to `<data_dir>/display_recovery.json`, and
-//!   restored + removed on `Off`, session teardown, `Drop`, or next startup
-//!   ([`recover_stale_display`]).
+//!   removed only after every original device and the session-owned virtual
+//!   output have been checked. Failed restores remain available for retry.
 
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::mem::size_of;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -30,9 +31,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_RESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY,
-    ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW, DM_BITSPERPEL,
-    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
-    EnumDisplayDevicesW, EnumDisplaySettingsW, GetMonitorInfoW, MONITORINFOEXW,
+    ChangeDisplaySettingsExW, DEVMODE_DISPLAY_ORIENTATION, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+    DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION, DM_PELSHEIGHT,
+    DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
+    GetMonitorInfoW, MONITORINFOEXW,
 };
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Registry::{
@@ -41,7 +43,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, SW_HIDE};
 use windows::core::{Interface, PCWSTR, PWSTR, w};
 
 use yq_core::platform::PlatformError;
@@ -52,8 +54,7 @@ use crate::gpu::pick_render_gpu;
 /// Recovery file persisted inside `<data_dir>` before modifying any display
 /// topology or virtual display resolution.
 pub const DISPLAY_RECOVERY_FILENAME: &str = "display_recovery.json";
-/// Maximum consecutive failed startup self-healing attempts before retiring a
-/// permanently unrecoverable `display_recovery.json`.
+/// Pause automatic retries at this limit. Never discard an unverified layout.
 pub const DISPLAY_RECOVERY_MAX_ATTEMPTS: u32 = 5;
 /// Named pipe exposed by open-source Virtual-Display-Driver (MttVDD).
 pub const MTT_VDD_PIPE_PATH: &str = r"\\.\pipe\MttVDDPipe";
@@ -474,6 +475,11 @@ pub fn install_vdd_inf_via_pnputil(inf_path: &Path) -> Result<String, String> {
 #[serde(rename_all = "camelCase")]
 pub struct SavedDisplayMode {
     pub device_name: String,
+    /// PnP monitor interface, independent of the reusable GDI display number.
+    #[serde(default)]
+    pub monitor_path: Option<String>,
+    #[serde(default)]
+    pub orientation: Option<u32>,
     pub width: u32,
     pub height: u32,
     pub bits_per_pel: u32,
@@ -488,6 +494,12 @@ pub struct SavedDisplayMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisplayRecoveryRecord {
+    /// Version zero was name-only and never proves virtual screen ownership.
+    #[serde(default)]
+    pub version: u8,
+    /// Actual output read back after activation, never inferred by set difference.
+    #[serde(default)]
+    pub session_output: Option<SavedDisplayMode>,
     pub vdd_mounted_by_session: bool,
     pub backend: String,
     pub displays: Vec<SavedDisplayMode>,
@@ -601,6 +613,38 @@ fn enumerate_gdi_adapters() -> Vec<GdiAdapterInfo> {
         });
     }
     out
+}
+
+fn monitor_interface(device_name: &str) -> Option<String> {
+    let name = to_wide_nul(device_name);
+    let mut interface = None;
+    for idx in 0..8 {
+        let mut monitor = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(name.as_ptr()),
+                idx,
+                &mut monitor,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        }
+        .as_bool()
+        {
+            break;
+        }
+        if monitor.StateFlags.0 & DD_ATTACHED_TO_DESKTOP == 0 {
+            continue;
+        }
+        let path = wide_to_string(&monitor.DeviceID);
+        if interface.is_some() || path.is_empty() {
+            return None; // Mirrored or unidentified monitors are ambiguous.
+        }
+        interface = Some(path);
+    }
+    interface
 }
 
 fn read_current_devmode(device_name: &str) -> Option<DEVMODEW> {
@@ -793,29 +837,41 @@ impl VirtualDisplayBackend for Win32VddBackend {
 
     fn capture_original_modes(&mut self) -> Result<Vec<SavedDisplayMode>, PlatformError> {
         let mut saved = Vec::new();
-        for g in enumerate_gdi_adapters().into_iter().filter(|g| g.attached) {
-            if let Some(dm) = read_current_devmode(&g.device_name) {
-                let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
-                saved.push(SavedDisplayMode {
-                    device_name: g.device_name,
-                    width: dm.dmPelsWidth,
-                    height: dm.dmPelsHeight,
-                    bits_per_pel: if dm.dmBitsPerPel == 0 {
-                        32
-                    } else {
-                        dm.dmBitsPerPel
-                    },
-                    refresh_hz: if dm.dmDisplayFrequency == 0 {
-                        60
-                    } else {
-                        dm.dmDisplayFrequency
-                    },
-                    pos_x: pos.x,
-                    pos_y: pos.y,
-                    is_primary: g.is_primary,
-                    is_virtual: g.is_virtual,
-                });
-            }
+        let adapters = enumerate_gdi_adapters();
+        if adapters.is_empty() {
+            return Err(PlatformError::Other(
+                "无法确认显示适配器状态，等待设备可用".into(),
+            ));
+        }
+        for g in adapters.into_iter().filter(|g| g.attached) {
+            let dm = read_current_devmode(&g.device_name).ok_or_else(|| {
+                PlatformError::Other(format!("无法读取显示器 {}，保留原有布局", g.device_name))
+            })?;
+            let mode = unsafe { dm.Anonymous1.Anonymous2 };
+            saved.push(SavedDisplayMode {
+                monitor_path: monitor_interface(&g.device_name),
+                orientation: dm
+                    .dmFields
+                    .contains(DM_DISPLAYORIENTATION)
+                    .then_some(mode.dmDisplayOrientation.0),
+                device_name: g.device_name,
+                width: dm.dmPelsWidth,
+                height: dm.dmPelsHeight,
+                bits_per_pel: if dm.dmBitsPerPel == 0 {
+                    32
+                } else {
+                    dm.dmBitsPerPel
+                },
+                refresh_hz: if dm.dmDisplayFrequency == 0 {
+                    60
+                } else {
+                    dm.dmDisplayFrequency
+                },
+                pos_x: mode.dmPosition.x,
+                pos_y: mode.dmPosition.y,
+                is_primary: g.is_primary,
+                is_virtual: g.is_virtual,
+            });
         }
         Ok(saved)
     }
@@ -871,7 +927,7 @@ impl VirtualDisplayBackend for Win32VddBackend {
             if let Some(found) = active
                 .iter()
                 .find(|o| {
-                    o.device_name.eq_ignore_ascii_case(&target_vdd.device_name) || o.is_virtual
+                    o.is_virtual && o.device_name.eq_ignore_ascii_case(&target_vdd.device_name)
                 })
                 .cloned()
             {
@@ -890,54 +946,9 @@ impl VirtualDisplayBackend for Win32VddBackend {
         &mut self,
         record: &DisplayRecoveryRecord,
     ) -> Result<(), PlatformError> {
-        let mut staged_any = false;
-        let current_gdi = enumerate_gdi_adapters();
-
-        // 1. Detach any virtual display that was NOT attached before the session began.
-        for g in current_gdi.iter().filter(|g| g.attached && g.is_virtual) {
-            let existed_originally = record
-                .displays
-                .iter()
-                .any(|s| s.device_name.eq_ignore_ascii_case(&g.device_name));
-            if !existed_originally {
-                let wide = to_wide_nul(&g.device_name);
-                let mut dm = DEVMODEW {
-                    dmSize: size_of::<DEVMODEW>() as u16,
-                    dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION,
-                    dmPelsWidth: 0,
-                    dmPelsHeight: 0,
-                    ..Default::default()
-                };
-                dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
-                let rc = unsafe {
-                    ChangeDisplaySettingsExW(
-                        PCWSTR(wide.as_ptr()),
-                        Some(&dm),
-                        None,
-                        CDS_UPDATEREGISTRY | CDS_NORESET,
-                        None,
-                    )
-                };
-                if rc == DISP_CHANGE_SUCCESSFUL {
-                    staged_any = true;
-                }
-            }
-        }
-
-        // 2. Restore original modes ONLY for displays whose current mode actually drifted.
-        for saved in &record.displays {
-            let unchanged = read_current_devmode(&saved.device_name).is_some_and(|cur| {
-                let pos = unsafe { cur.Anonymous1.Anonymous2.dmPosition };
-                cur.dmPelsWidth == saved.width
-                    && cur.dmPelsHeight == saved.height
-                    && cur.dmDisplayFrequency == saved.refresh_hz
-                    && pos.x == saved.pos_x
-                    && pos.y == saved.pos_y
-            });
-            if unchanged {
-                continue;
-            }
-            let wide = to_wide_nul(&saved.device_name);
+        let current = self.capture_original_modes()?;
+        let changes = record.plan(&current)?;
+        for saved in &changes.restore {
             let mut dm = DEVMODEW {
                 dmSize: size_of::<DEVMODEW>() as u16,
                 dmBitsPerPel: saved.bits_per_pel,
@@ -955,31 +966,74 @@ impl VirtualDisplayBackend for Win32VddBackend {
                 x: saved.pos_x,
                 y: saved.pos_y,
             };
-            let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
-            if saved.is_primary {
-                flags |= CDS_SET_PRIMARY;
+            if let Some(orientation) = saved.orientation {
+                dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+                    DEVMODE_DISPLAY_ORIENTATION(orientation);
+                dm.dmFields |= DM_DISPLAYORIENTATION;
             }
-            let rc = unsafe {
-                ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(&dm), None, flags, None)
-            };
-            if rc == DISP_CHANGE_SUCCESSFUL {
-                staged_any = true;
-            }
+            stage_restore(saved, &dm, saved.is_primary)?;
+        }
+        if !changes.restore.is_empty() {
+            commit_restore()?;
         }
 
-        if staged_any {
-            let commit_rc =
-                unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_RESET, None) };
-            if commit_rc != DISP_CHANGE_SUCCESSFUL {
-                return Err(PlatformError::Other(format!(
-                    "恢复原始显示器配置失败（代码 {}）",
-                    commit_rc.0
-                )));
-            }
+        // Re-enumerate after the first commit. A missing physical monitor or
+        // a reused DISPLAY number must never cause the last output to vanish.
+        let current = self.capture_original_modes()?;
+        let verified = record.plan(&current)?;
+        if !verified.restore.is_empty() {
+            return Err(PlatformError::Other(
+                "原显示器布局尚未恢复，已保留虚拟屏".into(),
+            ));
+        }
+        if let Some(owned) = verified.detach {
+            let dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION,
+                ..Default::default()
+            };
+            stage_restore(owned, &dm, false)?;
+            commit_restore()?;
         }
         Ok(())
     }
 }
+
+fn stage_restore(
+    display: &SavedDisplayMode,
+    dm: &DEVMODEW,
+    primary: bool,
+) -> Result<(), PlatformError> {
+    let name = to_wide_nul(&display.device_name);
+    let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+    if primary {
+        flags |= CDS_SET_PRIMARY;
+    }
+    let rc =
+        unsafe { ChangeDisplaySettingsExW(PCWSTR(name.as_ptr()), Some(dm), None, flags, None) };
+    if rc != DISP_CHANGE_SUCCESSFUL {
+        return Err(PlatformError::Other(format!(
+            "恢复显示器 {} 失败（代码 {}）",
+            display.device_name, rc.0
+        )));
+    }
+    Ok(())
+}
+
+fn commit_restore() -> Result<(), PlatformError> {
+    let rc = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_RESET, None) };
+    if rc != DISP_CHANGE_SUCCESSFUL {
+        return Err(PlatformError::Other(format!(
+            "提交显示器布局失败（代码 {}）",
+            rc.0
+        )));
+    }
+    Ok(())
+}
+
+#[path = "virtual_display_recovery.rs"]
+mod recovery;
+use recovery::{acquire_lease, restore_verified};
 
 pub fn display_recovery_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DISPLAY_RECOVERY_FILENAME)
@@ -994,39 +1048,34 @@ fn write_display_recovery_file(
     let payload = serde_json::to_vec_pretty(record)
         .map_err(|e| PlatformError::Other(format!("serialize display recovery: {e}")))?;
     let final_path = display_recovery_path(data_dir);
-    let tmp_path = data_dir.join("display_recovery.json.tmp");
-
-    let write_tmp = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
-        Ok(())
+    let tmp_path = data_dir.join(format!("display_recovery.{}.tmp", std::process::id()));
+    let mut file = File::create_new(&tmp_path)
+        .map_err(|e| PlatformError::Other(format!("创建临时显示记录失败（{e}）")))?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &final_path)
     })();
-
-    match write_tmp {
-        Ok(()) => {
-            if std::fs::rename(&tmp_path, &final_path).is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-                std::fs::write(&final_path, &payload)
-                    .map_err(|e| PlatformError::Other(format!("write display recovery: {e}")))?;
-            }
-        }
-        Err(_) => {
-            std::fs::write(&final_path, &payload)
-                .map_err(|e| PlatformError::Other(format!("write display recovery: {e}")))?;
-        }
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PlatformError::Other(format!(
+            "原子保存显示记录失败（{err}）"
+        )));
     }
     Ok(())
 }
 
 pub fn read_display_recovery_file(data_dir: &Path) -> Option<DisplayRecoveryRecord> {
     let raw = std::fs::read_to_string(display_recovery_path(data_dir)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let record: DisplayRecoveryRecord = serde_json::from_str(&raw).ok()?;
+    record.validate().ok()?;
+    Some(record)
 }
 
-fn remove_display_recovery_file(data_dir: &Path) {
-    let _ = std::fs::remove_file(display_recovery_path(data_dir));
-    let _ = std::fs::remove_file(data_dir.join("display_recovery.json.tmp"));
+fn remove_display_recovery_file(data_dir: &Path) -> Result<(), PlatformError> {
+    std::fs::remove_file(display_recovery_path(data_dir))
+        .map_err(|e| PlatformError::Other(format!("清除已恢复的显示记录失败（{e}）")))
 }
 
 /// Resulting protocol state emitted after a virtual display transition.
@@ -1078,7 +1127,8 @@ struct ControllerInner {
     backend: Box<dyn VirtualDisplayBackend>,
     mode: VirtualDisplayMode,
     recovery_record: Option<DisplayRecoveryRecord>,
-    modified: bool,
+    recovery_lease: Option<File>,
+
     headless_fallback_active: bool,
     active_display_id: u8,
     active_dims: (u16, u16),
@@ -1117,7 +1167,8 @@ impl VirtualDisplayController {
                 backend,
                 mode: VirtualDisplayMode::Off,
                 recovery_record: None,
-                modified: false,
+                recovery_lease: None,
+
                 headless_fallback_active: false,
                 active_display_id: initial_display_id,
                 active_dims: initial_dims,
@@ -1170,32 +1221,18 @@ impl VirtualDisplayController {
         if !driver.installed {
             return Ok(None);
         }
-        let record = DisplayRecoveryRecord {
-            vdd_mounted_by_session: true,
-            backend: driver.backend,
-            displays: Vec::new(),
-            failed_attempts: 0,
-        };
-        write_display_recovery_file(&self.data_dir, &record)?;
-        match guard.backend.ensure_virtual_output(
+        self.ensure_recovery_persisted_locked(&mut guard, &driver.backend)?;
+        let vout = self.configure_output_locked(
+            &mut guard,
             HEADLESS_DEFAULT_WIDTH,
             HEADLESS_DEFAULT_HEIGHT,
             HEADLESS_DEFAULT_REFRESH_HZ,
             None,
-        ) {
-            Ok(vout) => {
-                guard.recovery_record = Some(record);
-                guard.modified = true;
-                guard.headless_fallback_active = true;
-                guard.active_display_id = vout.display_id;
-                guard.active_dims = (vout.width, vout.height);
-                Ok(Some(vout))
-            }
-            Err(err) => {
-                remove_display_recovery_file(&self.data_dir);
-                Err(err)
-            }
-        }
+        )?;
+        guard.headless_fallback_active = true;
+        guard.active_display_id = vout.display_id;
+        guard.active_dims = (vout.width, vout.height);
+        Ok(Some(vout))
     }
 
     /// Applies a `SetVirtualDisplay` request (`Off`, `MatchClient`, `ExtendSecond`).
@@ -1215,7 +1252,7 @@ impl VirtualDisplayController {
 
         match requested_mode {
             VirtualDisplayMode::Off => {
-                if !guard.modified {
+                if guard.recovery_record.is_none() {
                     guard.mode = VirtualDisplayMode::Off;
                     guard.active_display_id = current_display_id;
                     guard.active_dims = current_dims;
@@ -1230,7 +1267,11 @@ impl VirtualDisplayController {
                 }
 
                 if guard.headless_fallback_active
-                    && let Ok(vout) = guard.backend.ensure_virtual_output(
+                    && self
+                        .ensure_recovery_persisted_locked(&mut guard, &driver.backend)
+                        .is_ok()
+                    && let Ok(vout) = self.configure_output_locked(
+                        &mut guard,
                         HEADLESS_DEFAULT_WIDTH,
                         HEADLESS_DEFAULT_HEIGHT,
                         HEADLESS_DEFAULT_REFRESH_HZ,
@@ -1263,7 +1304,16 @@ impl VirtualDisplayController {
                     })
                     .map(|d| (d.width as u16, d.height as u16));
 
-                self.restore_locked(&mut guard);
+                if let Err(err) = self.restore_locked(&mut guard) {
+                    return VirtualDisplayOutcome::of(
+                        guard.mode,
+                        driver.installed,
+                        current_display_id,
+                        current_dims,
+                        format!("显示布局尚未恢复（{err}），已保留记录，可重新尝试退出"),
+                        false,
+                    );
+                }
 
                 let (restored_id, restored_dims) = guard
                     .backend
@@ -1309,20 +1359,17 @@ impl VirtualDisplayController {
                     );
                 }
 
-                let freshly_persisted =
-                    match self.ensure_recovery_persisted_locked(&mut guard, &driver.backend) {
-                        Ok(fresh) => fresh,
-                        Err(err) => {
-                            return VirtualDisplayOutcome::of(
-                                guard.mode,
-                                true,
-                                current_display_id,
-                                current_dims,
-                                format!("写入显示器恢复快照失败（{err}），已保持当前屏幕输出"),
-                                false,
-                            );
-                        }
-                    };
+                if let Err(err) = self.ensure_recovery_persisted_locked(&mut guard, &driver.backend)
+                {
+                    return VirtualDisplayOutcome::of(
+                        guard.mode,
+                        true,
+                        current_display_id,
+                        current_dims,
+                        format!("显示器恢复快照不可用（{err}），已保持当前屏幕输出"),
+                        false,
+                    );
+                }
 
                 let extend_pos = is_extend.then(|| {
                     let right_edge = guard
@@ -1339,16 +1386,15 @@ impl VirtualDisplayController {
                     (right_edge, 0)
                 });
 
-                match guard
-                    .backend
-                    .ensure_virtual_output(width, height, refresh_hz, extend_pos)
+                match self
+                    .configure_output_locked(&mut guard, width, height, refresh_hz, extend_pos)
                 {
                     Ok(vout) => {
                         let dims = (vout.width, vout.height);
                         let changed = vout.display_id != current_display_id
                             || dims != current_dims
                             || guard.mode != requested_mode;
-                        guard.modified = true;
+
                         guard.mode = requested_mode;
                         guard.active_display_id = vout.display_id;
                         guard.active_dims = dims;
@@ -1374,20 +1420,14 @@ impl VirtualDisplayController {
                             changed,
                         )
                     }
-                    Err(err) => {
-                        if freshly_persisted && !guard.modified {
-                            guard.recovery_record = None;
-                            remove_display_recovery_file(&self.data_dir);
-                        }
-                        VirtualDisplayOutcome::of(
-                            guard.mode,
-                            false,
-                            current_display_id,
-                            current_dims,
-                            format!("虚拟显示器激活失败（{err}），已保持当前屏幕输出"),
-                            false,
-                        )
-                    }
+                    Err(err) => VirtualDisplayOutcome::of(
+                        guard.mode,
+                        driver.installed,
+                        current_display_id,
+                        current_dims,
+                        format!("虚拟显示器激活未确认（{err}），已保留恢复记录"),
+                        false,
+                    ),
                 }
             }
         }
@@ -1397,47 +1437,95 @@ impl VirtualDisplayController {
         &self,
         guard: &mut ControllerInner,
         backend_name: &str,
-    ) -> Result<bool, PlatformError> {
-        if guard.recovery_record.is_some() {
-            return Ok(false);
+    ) -> Result<(), PlatformError> {
+        if let Some(record) = &guard.recovery_record {
+            // Do not redirect an active session to a different virtual device.
+            let active = guard.backend.capture_original_modes()?;
+            if active.iter().filter(|d| d.is_virtual).count() != 1
+                || !record
+                    .session_output
+                    .as_ref()
+                    .is_some_and(|output| active.iter().any(|d| output.matches(d)))
+            {
+                return Err(PlatformError::Other(
+                    "虚拟显示器状态已变化，请先恢复显示布局".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let lease = acquire_lease(&self.data_dir)?;
+        if display_recovery_path(&self.data_dir)
+            .try_exists()
+            .map_err(|e| PlatformError::Other(e.to_string()))?
+        {
+            return Err(PlatformError::Other(
+                "仍有待恢复的显示布局，已保留原始记录".into(),
+            ));
         }
         let original = guard.backend.capture_original_modes()?;
-        let had_virtual = original.iter().any(|d| d.is_virtual);
+        let mut virtuals = original.iter().filter(|d| d.is_virtual);
+        let existing = virtuals.next();
+        if virtuals.next().is_some() || existing.is_some_and(|d| d.monitor_path.is_none()) {
+            return Err(PlatformError::Other(
+                "已有虚拟屏归属不明确，保留当前布局".into(),
+            ));
+        }
         let record = DisplayRecoveryRecord {
-            vdd_mounted_by_session: !had_virtual,
+            version: 1,
+            session_output: None,
+            vdd_mounted_by_session: existing.is_none(),
             backend: backend_name.to_owned(),
             displays: original,
             failed_attempts: 0,
         };
+        record.validate()?;
         write_display_recovery_file(&self.data_dir, &record)?;
+        // A failed backend call may already have changed part of the layout.
+        guard.recovery_lease = Some(lease);
         guard.recovery_record = Some(record);
-        Ok(true)
+        Ok(())
     }
 
-    fn restore_locked(&self, guard: &mut ControllerInner) {
-        let had_work = guard.modified || guard.recovery_record.is_some();
-        guard.modified = false;
+    fn configure_output_locked(
+        &self,
+        guard: &mut ControllerInner,
+        width: u16,
+        height: u16,
+        refresh_hz: u16,
+        position: Option<(i32, i32)>,
+    ) -> Result<BackendDisplayOutput, PlatformError> {
+        let record = guard
+            .recovery_record
+            .as_mut()
+            .ok_or_else(|| PlatformError::Other("缺少原显示布局".into()))?;
+        let output = guard
+            .backend
+            .ensure_virtual_output(width, height, refresh_hz, position)?;
+        let current = guard.backend.capture_original_modes()?;
+        record.note_output(&output, &current)?;
+        write_display_recovery_file(&self.data_dir, record)?;
+        Ok(output)
+    }
+
+    fn restore_locked(&self, guard: &mut ControllerInner) -> Result<(), PlatformError> {
+        if let Some(record) = &guard.recovery_record {
+            restore_verified(guard.backend.as_mut(), record)?;
+            remove_display_recovery_file(&self.data_dir)?;
+        }
+        guard.recovery_record = None;
+        guard.recovery_lease = None;
+
         guard.headless_fallback_active = false;
         guard.mode = VirtualDisplayMode::Off;
-        let mut restore_ok = true;
-        if let Some(record) = guard.recovery_record.take()
-            && let Err(err) = guard.backend.restore_display_modes(&record)
-        {
-            restore_ok = false;
-            tracing::warn!(
-                error = %err,
-                "恢复被控端原始显示器配置失败，保留 display_recovery.json 待下次启动自愈"
-            );
-        }
-        if had_work && restore_ok {
-            remove_display_recovery_file(&self.data_dir);
-        }
+        Ok(())
     }
 
-    /// Idempotently restores original display modes and removes `display_recovery.json`.
+    /// Leave recovery evidence and mode intact if any step remains unverified.
     pub fn restore_and_clear(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.restore_locked(&mut guard);
+        if let Err(err) = self.restore_locked(&mut guard) {
+            tracing::warn!(error = %err, "显示器恢复未完成，保留恢复记录");
+        }
     }
 }
 
@@ -1478,50 +1566,68 @@ pub fn recover_stale_display_with<F>(data_dir: &Path, open_backend: F) -> bool
 where
     F: FnOnce() -> Box<dyn VirtualDisplayBackend>,
 {
-    let path = display_recovery_path(data_dir);
-    if !path.exists() {
+    recover_display_with(data_dir, None, open_backend)
+}
+
+/// Read-only hint for the settings panel. The retry itself always acquires
+/// the lease and revalidates the snapshot before opening a display backend.
+pub fn display_recovery_in_use(data_dir: &Path) -> bool {
+    File::open(data_dir.join(recovery::LEASE_FILE))
+        .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Retry only the pending layout that the caller inspected, under the
+/// same exclusive lease and monitor-identity checks as automatic recovery.
+pub fn retry_display_recovery(data_dir: &Path, expected: &DisplayRecoveryRecord) -> bool {
+    recover_display_with(
+        data_dir,
+        Some(expected),
+        || Box::new(Win32VddBackend::new()),
+    )
+}
+
+fn recover_display_with<F>(
+    data_dir: &Path,
+    expected: Option<&DisplayRecoveryRecord>,
+    open_backend: F,
+) -> bool
+where
+    F: FnOnce() -> Box<dyn VirtualDisplayBackend>,
+{
+    if !display_recovery_path(data_dir).exists() {
         return false;
     }
-    match read_display_recovery_file(data_dir) {
-        Some(mut record) => {
-            let mut backend = open_backend();
-            match backend.restore_display_modes(&record) {
-                Ok(()) => {
-                    tracing::info!(
-                        displays = record.displays.len(),
-                        "检测到残留 display_recovery.json，已自愈恢复原始显示器配置"
-                    );
-                    remove_display_recovery_file(data_dir);
-                    true
-                }
-                Err(err) => {
-                    record.failed_attempts = record.failed_attempts.saturating_add(1);
-                    if record.failed_attempts >= DISPLAY_RECOVERY_MAX_ATTEMPTS {
-                        tracing::warn!(
-                            error = %err,
-                            attempts = record.failed_attempts,
-                            "执行 display_recovery.json 显示器自愈超过重试上限，已清理残留文件"
-                        );
-                        remove_display_recovery_file(data_dir);
-                        true
-                    } else {
-                        tracing::warn!(
-                            error = %err,
-                            attempts = record.failed_attempts,
-                            "执行 display_recovery.json 显示器自愈失败，保留恢复文件以待重试"
-                        );
-                        let _ = write_display_recovery_file(data_dir, &record);
-                        false
-                    }
-                }
-            }
-        }
-        None => {
-            tracing::warn!("检测到损坏的 display_recovery.json，已自动清理");
-            remove_display_recovery_file(data_dir);
-            true
-        }
+    let Ok(_lease) = acquire_lease(data_dir) else {
+        tracing::warn!("显示器布局正在使用或无法锁定，跳过本次恢复");
+        return false;
+    };
+    let Some(mut record) = read_display_recovery_file(data_dir) else {
+        tracing::warn!("显示器恢复记录不可读或无效，已保留原始记录");
+        return false;
+    };
+    if expected.is_some_and(|r| r != &record) {
+        tracing::warn!("恢复记录已变化，取消过期的重试请求");
+        return false;
     }
+    if expected.is_none() && record.failed_attempts >= DISPLAY_RECOVERY_MAX_ATTEMPTS {
+        tracing::warn!("已暂停自动恢复显示布局，等待手动重试");
+        return false;
+    }
+    let mut backend = open_backend();
+    if let Err(err) = restore_verified(backend.as_mut(), &record) {
+        record.failed_attempts = record.failed_attempts.saturating_add(1);
+        tracing::warn!(error = %err, attempts = record.failed_attempts, "显示器恢复未通过，已保留恢复记录");
+        if let Err(err) = write_display_recovery_file(data_dir, &record) {
+            tracing::warn!(error = %err, "无法保存显示器恢复尝试次数");
+        }
+        return false;
+    }
+    if let Err(err) = remove_display_recovery_file(data_dir) {
+        tracing::warn!(error = %err, "显示器已恢复，但未能清除恢复记录");
+        return false;
+    }
+    tracing::info!(displays = record.displays.len(), "已回读确认原始显示器布局");
+    true
 }
 
 // ===========================================================================
@@ -1628,6 +1734,8 @@ impl VirtualDisplayBackend for FakeVddBackend {
             .iter()
             .map(|o| SavedDisplayMode {
                 device_name: o.device_name.clone(),
+                monitor_path: Some(format!("fake:{}:{}", o.device_name, o.friendly_name)),
+                orientation: Some(0),
                 width: u32::from(o.width),
                 height: u32::from(o.height),
                 bits_per_pel: 32,
@@ -1693,29 +1801,29 @@ impl VirtualDisplayBackend for FakeVddBackend {
         &mut self,
         record: &DisplayRecoveryRecord,
     ) -> Result<(), PlatformError> {
+        let current = self.capture_original_modes()?;
+        let plan = record.plan(&current)?;
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.restore_calls += 1;
-        guard.outputs = record
-            .displays
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| BackendDisplayOutput {
-                display_id: idx as u8,
-                device_name: s.device_name.clone(),
-                friendly_name: if s.is_virtual {
-                    "MttVDD Virtual Display".to_owned()
-                } else {
-                    "Physical Primary".to_owned()
-                },
-                width: s.width as u16,
-                height: s.height as u16,
-                refresh_hz: s.refresh_hz as u16,
-                pos_x: s.pos_x,
-                pos_y: s.pos_y,
-                is_primary: s.is_primary,
-                is_virtual: s.is_virtual,
-            })
-            .collect();
+        for saved in plan.restore {
+            if let Some(output) = guard
+                .outputs
+                .iter_mut()
+                .find(|d| d.device_name == saved.device_name)
+            {
+                output.width = saved.width as u16;
+                output.height = saved.height as u16;
+                output.pos_x = saved.pos_x;
+                output.pos_y = saved.pos_y;
+                output.refresh_hz = saved.refresh_hz as u16;
+                output.is_primary = saved.is_primary;
+            }
+        }
+        if let Some(owned) = plan.detach {
+            guard
+                .outputs
+                .retain(|o| !o.device_name.eq_ignore_ascii_case(&owned.device_name));
+        }
         Ok(())
     }
 }

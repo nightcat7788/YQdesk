@@ -42,34 +42,37 @@ use crate::port_forward_host::PortForwardCoordinator;
 use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host::MacroReplayCoordinator;
 use crate::state::{
-    AppState, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target, format_elapsed,
-    friendly_connect_error, map_displays, normalize_share_whitespace, normalize_short_id, short_id,
-    signal_for, unix_ms_now,
+    AppState, FrameStats, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target,
+    format_elapsed, friendly_connect_error, map_displays, normalize_share_whitespace,
+    normalize_short_id, short_id, signal_for, unix_ms_now,
 };
 use crate::terminal_host::{
     ControllerTerminalState, REFUSE_READ_ONLY, TERMINAL_CHUNK_MAX, split_utf8_chunks,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::vdisplay_host::build_panel_numbers;
 pub(crate) use crate::vdisplay_host::{
     apply_remote_cursor_state, reset_remote_cursor_state, should_rebuild_receiver_for_quality,
     should_send_quality_tier,
 };
 use crate::vdisplay_host::{
-    apply_virtual_display_state, codec_for_color_mode, empty_panel_numbers,
-    reset_virtual_display_state, send_controller_virtual_display, unquote_key,
+    apply_virtual_display_state, codec_for_color_mode, empty_panel_numbers, reset_display_state,
+    send_controller_virtual_display, unquote_key,
 };
 use crate::video_surface::VideoSurfaceBridge;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use crate::controller_media::{
-    build_windows_receiver, handle_audio_toggle_windows, rebuild_windows_receiver,
-    teardown_windows_session,
+    DisplayWait, ResumeAck, SWITCH_TIMEOUT, accept_desktop_frame, invalidate_desktop,
+    rebuild_desktop_receiver, report_video_failure, stop_desktop_receiver,
+    teardown_desktop_session,
 };
 #[cfg(windows)]
+use crate::controller_media::{build_windows_receiver, handle_audio_toggle_windows};
+#[cfg(any(windows, target_os = "macos"))]
 use yq_core::audio::recv::AudioReceiverHandle;
-#[cfg(windows)]
-use yq_core::media::recv::{ReceiverHandle, ReceiverSnapshot};
+#[cfg(any(windows, target_os = "macos"))]
+use yq_core::media::recv::ReceiverHandle;
 #[cfg(windows)]
 use yq_platform_windows::gpu::pick_render_gpu;
 
@@ -118,6 +121,7 @@ enum SessionControlCmd {
 }
 
 struct ActiveControllerHandle {
+    pause_requested: Arc<AtomicBool>,
     run_id: u64,
     cancelled: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<SessionControlCmd>,
@@ -221,11 +225,13 @@ impl ControllerHost {
         };
 
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let pause_requested = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (pin_tx, pin_rx) = mpsc::unbounded_channel();
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) =
             Some(ActiveControllerHandle {
+                pause_requested: Arc::clone(&pause_requested),
                 run_id,
                 cancelled: Arc::clone(&cancelled),
                 cmd_tx,
@@ -272,6 +278,7 @@ impl ControllerHost {
         });
 
         let ctx = SessionTaskCtx {
+            pause_requested,
             runtime: self.runtime.clone(),
             data_dir: self.data_dir.clone(),
             secret_key: self.secret_key.clone(),
@@ -412,7 +419,26 @@ impl ControllerHost {
     }
 
     pub fn set_video_paused(&self, paused: bool) -> Result<(), String> {
-        self.send_cmd(SessionControlCmd::SetVideoPaused(paused))
+        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let handle = guard.as_ref().ok_or("当前没有活跃的远控会话")?;
+        handle
+            .cmd_tx
+            .send(SessionControlCmd::SetVideoPaused(paused))
+            .map_err(|_| "当前没有活跃的远控会话".to_owned())?;
+        if paused {
+            // Suppress a concurrent stats tick before returning to Flutter.
+            // Only the session task can reopen input after a new frame arrives.
+            handle.pause_requested.store(true, Ordering::Release);
+            #[cfg(any(windows, target_os = "macos"))]
+            self.state.update(|s| {
+                self.input.wait_for_frame(true);
+                s.session.frame_seq = 0;
+                s.session.frame_stats.clear_video();
+                s.session.fps = 0;
+                s.session.bitrate_kbps = 0;
+            });
+        }
+        Ok(())
     }
 
     pub fn terminal_open(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -498,6 +524,7 @@ fn clear_session_route(session: &mut SessionSnapshot) {
     session.hud_peer_gnb_ip.clear();
     session.hud_local_gnb_ip.clear();
     session.hud_telemetry.clear();
+    session.frame_stats = FrameStats::default();
     session.rtt_ms = 0;
     session.frame_seq = 0;
     session.fps = 0;
@@ -562,12 +589,13 @@ impl RecoveryState {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn needs_desktop_receiver(headless_terminal: bool, headless_files: bool) -> bool {
     !headless_terminal && !headless_files
 }
 
 struct SessionTaskCtx {
+    pause_requested: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
     data_dir: PathBuf,
     secret_key: SecretKey,
@@ -1031,6 +1059,12 @@ async fn run_controller_task(
     let known_mac = known_mac_target(&resolved, &ctx.state);
     let mut mac_desktop_started = false;
     let mut video_paused = headless_terminal || headless_files;
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut resumed_display = ResumeAck::default();
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut display_wait = DisplayWait::default();
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut next_video_retry_ns = 0;
     let mut pending_headless_open = false;
     let mut connected_at_ns: u64 = 0;
     let mut term_state = ControllerTerminalState::new(Arc::clone(&ctx.state));
@@ -1051,16 +1085,27 @@ async fn run_controller_task(
         ResolvedTarget::Ticket(_) => Vec::new(),
     };
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut receiver: Option<ReceiverHandle> = None;
-    #[cfg(windows)]
-    let mut snapshot_rx: Option<watch::Receiver<ReceiverSnapshot>> = None;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
+    let build_receiver =
+        |session: &Arc<ControllerSession>, codec: Codec, dims: (u16, u16), display: u8| {
+            #[cfg(windows)]
+            {
+                build_windows_receiver(&gpu, session, &ctx.state, codec, dims.0, dims.1, display)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = dims;
+                crate::mac_controller::build_mac_receiver(session, &ctx.state, codec, display)
+            }
+        };
+    #[cfg(any(windows, target_os = "macos"))]
     let mut audio_handle: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut audio_lat_tx: Option<watch::Sender<Option<u64>>> = None;
     #[cfg(target_os = "android")]
-    let mut android_video_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut android_video_task: Option<crate::android_media::AndroidVideoPump> = None;
     #[cfg(target_os = "android")]
     let mut android_audio_handle: Option<(
         yq_core::audio::recv::AudioReceiverHandle,
@@ -1070,11 +1115,15 @@ async fn run_controller_task(
     let mut terminal_error: Option<(FailureReason, String)> = None;
 
     loop {
+        #[cfg(any(windows, target_os = "macos"))]
+        let mut rebuild_requested = false;
         tokio::select! {
             ev = events_rx.recv() => match ev {
                 None => break,
                 Some(SessionEvent::Connected(session)) => {
                     if ctx.cancelled.load(Ordering::Acquire) { break; }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    { display_wait = DisplayWait::default(); }
                     pending_privacy_changes = 0;
                     // Tear down any previous session resources before installing new ones.
                     ctx.macro_replay.cancel_and_release(&ctx.input);
@@ -1087,9 +1136,10 @@ async fn run_controller_task(
                         fh.teardown();
                     }
                     clip_host.teardown_session();
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
-                        teardown_windows_session(&mut receiver, &mut audio_handle).await;
+                        teardown_desktop_session(&mut receiver, &mut audio_handle).await;
+                        VideoSurfaceBridge::global().clear_active();
                         audio_lat_tx = None;
                     }
 
@@ -1113,7 +1163,12 @@ async fn run_controller_task(
                     let mac_host = flags & FEATURE_MAC_HOST != 0;
                     let can_input = mac_desktop::input_allowed(can_control, flags);
                     let clipboard_on = can_control && !mac_host && !recovery.clipboard_disabled;
-                    video_paused = headless_terminal || headless_files;
+                    video_paused = headless_terminal || headless_files || ctx.pause_requested.load(Ordering::Acquire);
+                    #[cfg(any(windows, target_os = "macos"))]
+                    {
+                        resumed_display = ResumeAck::default();
+                        next_video_retry_ns = 0;
+                    }
                     mac_desktop_started = false;
                     if video_paused {
                         let _ = session.send_control(ControlMessage::SetVideoPaused { paused: true }).await;
@@ -1144,6 +1199,8 @@ async fn run_controller_task(
                         }
                     });
 
+                    #[cfg(any(windows, target_os = "macos"))]
+                    ctx.input.wait_for_frame(true);
                     if can_input {
                         match session.open_input().await {
                             Ok(sender) => ctx.input.set(Some(sender)),
@@ -1156,29 +1213,25 @@ async fn run_controller_task(
                         ctx.input.set(None);
                     }
 
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
-                        if needs_desktop_receiver(headless_terminal, headless_files) {
-                            match build_windows_receiver(&gpu, &session, &ctx.state, active_codec, welcome.width, welcome.height) {
-                                Ok(handle) => {
-                                    snapshot_rx = Some(handle.snapshot.clone());
-                                    receiver = Some(handle);
-                                }
+                        if !video_paused && needs_desktop_receiver(headless_terminal, headless_files) {
+                            match build_receiver(&session, active_codec, frame_dims, active_display_id) {
+                                Ok(handle) => receiver = Some(handle),
                                 Err(err) => {
                                     terminal_error = Some((FailureReason::DecodeFailed, format!("启动视频解码管线失败：{err}")));
                                     break;
                                 }
                             }
                         }
+                        #[cfg(windows)]
                         if can_control && !mac_host {
                             clip_host.start_windows_session(&session, clipboard_on).await;
                         }
                     }
                     #[cfg(target_os = "android")]
                     {
-                        if let Some(prev) = android_video_task.take() {
-                            prev.abort();
-                        }
+                        drop(android_video_task.take());
                         if let Some((prev_a, _)) = android_audio_handle.take() {
                             prev_a.stop();
                         }
@@ -1186,6 +1239,7 @@ async fn run_controller_task(
                             Arc::clone(&session),
                             Arc::clone(&ctx.state),
                             welcome.codec,
+                            active_display_id,
                         ));
                     }
 
@@ -1202,12 +1256,10 @@ async fn run_controller_task(
                     let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
                     let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
                     let terminal_supported = peer.has(FEATURE_TERMINAL) && can_control;
-                    let color_supported = peer.has(FEATURE_TRUE_COLOR_444) && can_control;
+                    let color_supported = !cfg!(target_os = "macos") && peer.has(FEATURE_TRUE_COLOR_444) && can_control;
                     let high_fps_supported = peer.has(FEATURE_HIGH_FPS) && can_control;
                     let gamepad_supported = peer.has(FEATURE_GAMEPAD) && can_control;
                     let port_forward_supported = peer.has(FEATURE_PORT_FORWARD) && can_control;
-                    let virtual_display_supported =
-                        peer.has(FEATURE_VIRTUAL_DISPLAY) && can_control;
                     let peer_name = if !ctx.peer_label.is_empty() {
                         ctx.peer_label.clone()
                     } else {
@@ -1240,8 +1292,9 @@ async fn run_controller_task(
                         s.session.headless_files = headless_files;
                         s.session.terminal_supported = terminal_supported;
                         ControllerTerminalState::reset(&mut s.session.terminal);
-                        s.session.width = u32::from(welcome.width);
-                        s.session.height = u32::from(welcome.height);
+                        // The Mac preview mounts only after the new receiver submits a buffer.
+                        s.session.width = if cfg!(target_os = "macos") { 0 } else { u32::from(welcome.width) };
+                        s.session.height = if cfg!(target_os = "macos") { 0 } else { u32::from(welcome.height) };
                         s.session.pin_alert = None;
                         s.session.color_mode = active_color_mode.as_str().to_owned();
                         s.session.color_supported = color_supported;
@@ -1252,8 +1305,7 @@ async fn run_controller_task(
                         s.session.gamepad_backend.clear();
                         s.session.port_forward_supported = port_forward_supported;
                         s.session.clipboard_sync = Default::default();
-                        s.session.virtual_display_supported = virtual_display_supported;
-                        reset_virtual_display_state(&mut s.session, false);
+                        displays_raw = reset_display_state(&mut s.session, Some(&session));
                         reset_remote_cursor_state(&mut s.session);
                     });
                     if can_control && !mac_host {
@@ -1365,28 +1417,24 @@ async fn run_controller_task(
                         fh.teardown();
                     }
                     clip_host.teardown_session();
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
-                        teardown_windows_session(&mut receiver, &mut audio_handle).await;
+                        teardown_desktop_session(&mut receiver, &mut audio_handle).await;
                         VideoSurfaceBridge::global().clear_active();
-                        snapshot_rx = None;
                         audio_lat_tx = None;
                     }
                     #[cfg(target_os = "android")]
                     {
-                        if let Some(prev) = android_video_task.take() {
-                            prev.abort();
-                        }
+                        drop(android_video_task.take());
                         if let Some((prev_a, _)) = android_audio_handle.take() {
                             prev_a.stop();
                         }
-                        crate::android_media::AndroidMediaBridge::global().clear();
                     }
                     ctx.state.update(|s| {
                         s.session.privacy_mode = false;
                         s.session.gamepad_enabled = false;
                         s.session.gamepad_backend.clear();
-                        reset_virtual_display_state(&mut s.session, true);
+                        displays_raw = reset_display_state(&mut s.session, None);
                         reset_remote_cursor_state(&mut s.session);
                     });
                 }
@@ -1430,53 +1478,48 @@ async fn run_controller_task(
                     ctx.state.update(|s| s.session.displays = snaps);
                 }
                 Some(ControlMessage::DisplaySwitched { display_id, width, height }) => {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    display_wait.switched(display_id);
+                    // A Windows sender confirms resume with DisplaySwitched.
+                    // Keep the fresh receiver if this confirms the same screen:
+                    // the sole IDR of a static desktop may already be in it.
+                    #[cfg(any(windows, target_os = "macos"))]
+                    let resume_ack = resumed_display.consume(display_id, (width, height), monotonic_ns(),
+                        receiver.as_ref().is_some_and(ReceiverHandle::running));
                     active_display_id = display_id;
                     frame_dims = (width, height);
+                    #[cfg(target_os = "android")]
+                    if let Some(pump) = android_video_task.as_ref() {
+                        pump.confirm_display(display_id);
+                    }
                     let snaps = map_displays(&displays_raw, active_display_id);
                     ctx.state.update(|s| {
                         s.session.displays = snaps;
+                        // An inventory switch is not a response to a resolution request.
+                        if s.session.display_report.display_id != Some(display_id) {
+                            s.session.display_report = crate::state::DisplayReport {
+                                seq: s.session.display_report.seq,
+                                ..Default::default()
+                            };
+                        }
                         s.session.width = u32::from(width);
                         s.session.height = u32::from(height);
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if !resume_ack { rebuild_requested = invalidate_desktop(&mut s.session, &ctx.input); }
                     });
-                    #[cfg(windows)]
-                    if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref() {
-                        rebuild_windows_receiver(
-                            &gpu,
-                            session,
-                            &ctx.state,
-                            active_codec,
-                            width,
-                            height,
-                            &mut receiver,
-                            &mut snapshot_rx,
-                        )
-                        .await;
-                    }
                 }
                 Some(ControlMessage::QualityTierApplied { tier, .. }) => {
+                    let changed = should_rebuild_receiver_for_quality(applied_tier, tier);
+                    if changed {
+                        applied_tier = tier;
+                    }
                     ctx.state.update(|s| {
                         s.session.quality_tier = tier.as_str().to_owned();
-                    });
-                    if should_rebuild_receiver_for_quality(applied_tier, tier) {
-                        applied_tier = tier;
-                        #[cfg(windows)]
-                        if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref()
-                            && frame_dims.0 > 0
-                            && frame_dims.1 > 0
-                        {
-                            rebuild_windows_receiver(
-                                &gpu,
-                                session,
-                                &ctx.state,
-                                active_codec,
-                                frame_dims.0,
-                                frame_dims.1,
-                                &mut receiver,
-                                &mut snapshot_rx,
-                            )
-                            .await;
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if changed {
+                            rebuild_requested = invalidate_desktop(&mut s.session, &ctx.input);
                         }
-                    }
+                    });
                 }
                 Some(ControlMessage::ColorModeApplied { mode, reason }) => {
                     active_color_mode = mode;
@@ -1493,24 +1536,9 @@ async fn run_controller_task(
                                 ColorMode::Yuv420 => "已切换至 YUV 4:2:0 均衡模式".to_owned(),
                             };
                         }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        { rebuild_requested = invalidate_desktop(&mut s.session, &ctx.input); }
                     });
-                    #[cfg(windows)]
-                    if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref()
-                        && frame_dims.0 > 0
-                        && frame_dims.1 > 0
-                    {
-                        rebuild_windows_receiver(
-                            &gpu,
-                            session,
-                            &ctx.state,
-                            active_codec,
-                            frame_dims.0,
-                            frame_dims.1,
-                            &mut receiver,
-                            &mut snapshot_rx,
-                        )
-                        .await;
-                    }
                 }
                 Some(ControlMessage::TargetFpsApplied { fps }) => {
                     active_target_fps = fps;
@@ -1521,24 +1549,9 @@ async fn run_controller_task(
                         } else {
                             format!("已切换至 {fps} Hz 高刷档位")
                         };
+                        #[cfg(any(windows, target_os = "macos"))]
+                        { rebuild_requested = invalidate_desktop(&mut s.session, &ctx.input); }
                     });
-                    #[cfg(windows)]
-                    if needs_desktop_receiver(headless_terminal, headless_files) && let Some(session) = current_session.as_ref()
-                        && frame_dims.0 > 0
-                        && frame_dims.1 > 0
-                    {
-                        rebuild_windows_receiver(
-                            &gpu,
-                            session,
-                            &ctx.state,
-                            active_codec,
-                            frame_dims.0,
-                            frame_dims.1,
-                            &mut receiver,
-                            &mut snapshot_rx,
-                        )
-                        .await;
-                    }
                 }
                 Some(ControlMessage::GamepadBackendState {
                     enabled,
@@ -1621,10 +1634,26 @@ async fn run_controller_task(
                 Some(ControlMessage::VirtualDisplayState {
                     mode,
                     driver_ready,
+                    active_display_id: reported_id,
+                    width,
+                    height,
                     message,
-                    ..
                 }) => {
-                    apply_virtual_display_state(&ctx.state, mode, driver_ready, message);
+                    apply_virtual_display_state(&ctx.state, yq_core::transport::controller::RemoteDisplayState {
+                        mode, driver_ready, active_display_id: reported_id, width, height,
+                    }, message);
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if display_wait.waiting() {
+                        display_wait.observed();
+                        // A refusal or unchanged mode can produce only a state
+                        // report. Recover the previous screen through a new
+                        // receiver, never through its old texture.
+                        if !display_wait.waiting() && receiver.is_none()
+                            && active_display_id == reported_id && !video_paused
+                        {
+                            rebuild_requested = true;
+                        }
+                    }
                 }
                 _ => {}
             },
@@ -1634,9 +1663,32 @@ async fn run_controller_task(
                 }
                 Some(SessionControlCmd::SelectDisplay(id)) => {
                     if let Some(session) = current_session.as_ref() {
-                        let _ = session
+                        #[cfg(any(windows, target_os = "macos"))]
+                        {
+                            if id == active_display_id && !display_wait.waiting() {
+                                continue;
+                            }
+                            // Stop even native input while the peer changes its coordinate map.
+                            // An earlier screen's ACK or same-sized texture cannot end this wait.
+                            display_wait.select(id, monotonic_ns());
+                            resumed_display = ResumeAck::default();
+                            ctx.macro_replay.cancel_and_release(&ctx.input);
+                            ctx.state.update(|s| {
+                                invalidate_desktop(&mut s.session, &ctx.input);
+                            });
+                        }
+                        #[cfg(target_os = "android")]
+                        if let Some(pump) = android_video_task.as_ref() {
+                            pump.request_display(id);
+                        }
+                        if session
                             .send_control(ControlMessage::SelectDisplay { display_id: id })
-                            .await;
+                            .await.is_err()
+                        {
+                            ctx.state.update(|s| {
+                                s.session.notice = "切屏请求未送达，请重试或重新连接".to_owned();
+                            });
+                        }
                     }
                 }
                 Some(SessionControlCmd::Clipboard(cb_cmd)) => {
@@ -1688,7 +1740,7 @@ async fn run_controller_task(
                             ctx.state.update(|s| {
                                 s.session.notice = "仅观看模式下不可切换色彩模式".to_owned();
                             });
-                        } else if !session.peer_features().has(FEATURE_TRUE_COLOR_444) {
+                        } else if cfg!(target_os = "macos") || !session.peer_features().has(FEATURE_TRUE_COLOR_444) {
                             ctx.state.update(|s| {
                                 s.session.notice = "对端版本暂不支持 4:4:4 真彩模式".to_owned();
                             });
@@ -1762,6 +1814,19 @@ async fn run_controller_task(
                     refresh_hz,
                 }) => {
                     if let Some(session) = current_session.as_ref() {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if !video_paused && session.permission() == permission::CONTROL &&
+                            session.peer_features().has(FEATURE_VIRTUAL_DISPLAY)
+                        {
+                            display_wait.resize(monotonic_ns());
+                            resumed_display = ResumeAck::default();
+                            ctx.macro_replay.cancel_and_release(&ctx.input);
+                            ctx.state.update(|s| {
+                                invalidate_desktop(&mut s.session, &ctx.input);
+                            });
+                            stop_desktop_receiver(&mut receiver).await;
+                            session.discard_queued_video();
+                        }
                         send_controller_virtual_display(
                             session,
                             &ctx.state,
@@ -1774,28 +1839,56 @@ async fn run_controller_task(
                     }
                 }
                 Some(SessionControlCmd::SetVideoPaused(paused)) => {
+                    ctx.pause_requested.store(paused, Ordering::Release);
                     let Some(session) = current_session.as_ref() else { continue; };
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if !paused && display_wait.waiting() {
+                        // Explicit retry cancels an unconfirmed selection. An
+                        // already running sender ignores resume, so stop it
+                        // first to elicit a fresh active ID and keyframe.
+                        if !video_paused && session.send_control(ControlMessage::SetVideoPaused { paused: true }).await.is_err() {
+                            ctx.state.update(|s| s.session.notice = SWITCH_TIMEOUT.to_owned());
+                            continue;
+                        }
+                        stop_desktop_receiver(&mut receiver).await;
+                        video_paused = true;
+                        display_wait = DisplayWait::default();
+                        next_video_retry_ns = 0;
+                    }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    let resuming = !paused && video_paused;
                     if !paused {
                         let flags = session.peer_features().bits();
                         if let Some(reason) = mac_desktop::desktop_error(known_mac, flags) {
                             ctx.state.update(|s| s.session.notice = reason.to_owned());
                             continue;
                         }
-                        #[cfg(windows)]
-                        if !needs_desktop_receiver(headless_terminal, headless_files) && receiver.is_none() {
-                            match build_windows_receiver(&gpu, session, &ctx.state, active_codec, frame_dims.0, frame_dims.1) {
-                                Ok(handle) => {
-                                    snapshot_rx = Some(handle.snapshot.clone());
-                                    receiver = Some(handle);
-                                }
-                                Err(err) => {
-                                    ctx.state.update(|s| {
-                                        s.event(Stage::Unavailable, None, Some(FailureReason::DecodeFailed));
-                                        s.session.notice = format!("桌面解码初始化失败，保留当前会话：{err}");
-                                    });
-                                    continue;
-                                }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if receiver.is_none() || !video_paused && VideoSurfaceBridge::global().frame_metrics().1 == 0 {
+                            let now = monotonic_ns();
+                            if now < next_video_retry_ns { continue; }
+                            next_video_retry_ns = now.saturating_add(1_000_000_000);
+                            // A manual resume also recovers a failed video-only rebuild.
+                            // Preserve file/terminal-only sessions if the first promotion fails.
+                            ctx.input.wait_for_frame(true);
+                            ctx.state.update(|s| {
+                                invalidate_desktop(&mut s.session, &ctx.input);
+                            });
+                            if resuming {
+                                // The previous sender may have queued frames after our
+                                // receiver stopped. Drain before asking for the next IDR.
+                                session.discard_queued_video();
                             }
+                            if let Err(err) = rebuild_desktop_receiver(&mut receiver, || {
+                                build_receiver(session, active_codec, frame_dims, active_display_id)
+                            }).await {
+                                report_video_failure(&ctx.state, &err);
+                                continue;
+                            }
+                        }
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if resuming && !session.peer_features().has(FEATURE_MAC_HOST) {
+                            resumed_display.arm(active_display_id, frame_dims, monotonic_ns());
                         }
                         headless_terminal = false;
                         headless_files = false;
@@ -1808,9 +1901,27 @@ async fn run_controller_task(
                             }
                         });
                     }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if paused {
+                        resumed_display = ResumeAck::default();
+                        next_video_retry_ns = 0;
+                        ctx.input.wait_for_frame(true);
+                        ctx.macro_replay.cancel_and_release(&ctx.input);
+                        ctx.state.update(|s| { invalidate_desktop(&mut s.session, &ctx.input); });
+                        stop_desktop_receiver(&mut receiver).await;
+                    }
                     video_paused = paused;
                     mac_desktop_started = !paused && session.peer_features().has(FEATURE_MAC_HOST);
-                    let _ = session.send_control(ControlMessage::SetVideoPaused { paused }).await;
+                    if session.send_control(ControlMessage::SetVideoPaused { paused }).await.is_err() {
+                        ctx.state.update(|s| s.session.notice = "画面状态同步失败，请检查连接后重试".to_owned());
+                    } else {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if !paused && !resuming && VideoSurfaceBridge::global().frame_metrics().1 == 0 {
+                            // An already-running sender ignores an unpause. Ask
+                            // explicitly for the frame needed after manual retry.
+                            let _ = session.send_control(ControlMessage::KeyframeRequest { after_seq: 0 }).await;
+                        }
+                    }
                 }
                 Some(SessionControlCmd::TerminalOpen { cols, rows }) => {
                     if let Some(session) = current_session.as_ref() {
@@ -1984,25 +2095,40 @@ async fn run_controller_task(
                         }
                     }
                     let gnb_generation = ctx.state.lock().gnb.generation;
-                    let (info, selected) = session.connection_snapshot(custom_relay_host.as_deref());
-                    let (seq, surf_w, surf_h) = VideoSurfaceBridge::global().frame_metrics();
-                    let w = if surf_w > 0 { surf_w } else { u32::from(frame_dims.0) };
-                    let h = if surf_h > 0 { surf_h } else { u32::from(frame_dims.1) };
-
-                    #[cfg(windows)]
-                    let (panel, awaiting_kf, g2g_p50) = if let Some(snap_rx) = snapshot_rx.as_mut() {
-                        let snap = snap_rx.borrow_and_update().clone();
-                        let p = build_panel_numbers(&snap, &info);
-                        (p, snap.awaiting_keyframe, snap.glass_to_glass_p50_ns)
+                    let (info, selected, ack_count) = session.connection_sample(custom_relay_host.as_deref());
+                    #[cfg(any(windows, target_os = "macos"))]
+                    if receiver.as_ref().is_some_and(|r| !r.running()) {
+                        ctx.state.update(|s| { invalidate_desktop(&mut s.session, &ctx.input); });
+                        ctx.macro_replay.cancel_and_release(&ctx.input);
+                        receiver = None;
+                        VideoSurfaceBridge::global().clear_active();
+                        report_video_failure(&ctx.state, "视频接收管线已停止");
+                    }
+                    #[cfg(any(windows, target_os = "macos"))]
+                    let metrics = receiver.as_ref().map_or((0, 0, 0), |_| VideoSurfaceBridge::global().frame_metrics());
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let metrics = VideoSurfaceBridge::global().frame_metrics();
+                    let (_, surf_w, surf_h) = metrics;
+                    let (w,h) = if cfg!(target_os = "macos") || (surf_w > 0 && surf_h > 0) {
+                        (surf_w, surf_h)
                     } else {
-                        (empty_panel_numbers(&info), false, None)
+                        (u32::from(frame_dims.0), u32::from(frame_dims.1))
                     };
-                    #[cfg(not(windows))]
-                    let (panel, awaiting_kf) = (empty_panel_numbers(&info), false);
 
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
+                    let (panel, awaiting_kf, mut frame_stats) = if let Some(recv) = receiver.as_mut() {
+                        let snap = recv.snapshot.borrow_and_update().clone();
+                        let p = build_panel_numbers(&snap, &info);
+                        (p, snap.awaiting_keyframe, FrameStats::from_receiver(&snap))
+                    } else {
+                        (empty_panel_numbers(&info), false, FrameStats::default())
+                    };
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let (panel, awaiting_kf, mut frame_stats) = (empty_panel_numbers(&info), false, FrameStats::default());
+
+                    #[cfg(any(windows, target_os = "macos"))]
                     if let Some(lat_tx) = audio_lat_tx.as_ref() {
-                        let _ = lat_tx.send(g2g_p50);
+                        let _ = lat_tx.send(frame_stats.glass_to_glass_p50_ns);
                     }
 
                     let telemetry = format_hud_telemetry(&panel, w as u16, h as u16);
@@ -2045,6 +2171,8 @@ async fn run_controller_task(
                         term_state.set_error("对端版本暂不支持远程终端".to_owned());
                     }
                     ctx.state.update_hud(|s| {
+                        frame_stats.network_seq = if rtt_ms > 0 { ack_count } else { 0 };
+                        s.session.frame_stats = frame_stats;
                         s.session.signal = sig;
                         s.session.session_time = elapsed;
                         s.session.hud_telemetry = telemetry;
@@ -2054,10 +2182,36 @@ async fn run_controller_task(
                         s.session.bitrate_kbps = bitrate_kbps;
                         s.session.width = w;
                         s.session.height = h;
-                        if s.session.frame_seq == 0 && seq > 0 && surf_w > 0 && surf_h > 0 {
-                            s.session.frame_seq = seq;
+                        #[cfg(any(windows, target_os = "macos"))]
+                        {
+                            if display_wait.waiting() || video_paused || ctx.pause_requested.load(Ordering::Acquire) {
+                                s.session.frame_seq = 0;
+                                s.session.fps = 0;
+                                s.session.bitrate_kbps = 0;
+                            } else {
+                                #[cfg(target_os = "macos")]
+                                if metrics.0 == 0 {
+                                    ctx.input.wait_for_frame(true);
+                                    s.session.frame_seq = 0;
+                                }
+                                accept_desktop_frame(&mut s.session, &ctx.input, metrics);
+                            }
+                            if s.session.frame_seq == 0 {
+                                s.session.frame_stats.clear_video();
+                            }
+                        }
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        if s.session.frame_seq == 0 && metrics.0 > 0 && surf_w > 0 && surf_h > 0 {
+                            s.session.frame_seq = metrics.0;
                         }
                         if s.session.phase == "connected" {
+                            #[cfg(any(windows, target_os = "macos"))]
+                            if display_wait.timed_out(monotonic_ns()) {
+                                if s.session.notice != SWITCH_TIMEOUT {
+                                    s.session.notice = SWITCH_TIMEOUT.to_owned();
+                                }
+                                return;
+                            }
                             if awaiting_kf && !headless_terminal && !headless_files {
                                 s.session.notice = KEYFRAME_WAIT_NOTICE.to_owned();
                             } else if s.session.notice == KEYFRAME_WAIT_NOTICE {
@@ -2069,8 +2223,34 @@ async fn run_controller_task(
                 }
             }
         }
+
+        #[cfg(any(windows, target_os = "macos"))]
+        if rebuild_requested && let Some(session) = current_session.as_ref() {
+            resumed_display = ResumeAck::default();
+            if video_paused || ctx.pause_requested.load(Ordering::Acquire) {
+                continue;
+            }
+            ctx.macro_replay.cancel_and_release(&ctx.input);
+            let needs_keyframe = receiver.is_none();
+            if needs_keyframe {
+                session.discard_queued_video();
+            }
+            if let Err(err) = rebuild_desktop_receiver(&mut receiver, || {
+                build_receiver(session, active_codec, frame_dims, active_display_id)
+            })
+            .await
+            {
+                report_video_failure(&ctx.state, &err);
+            } else if needs_keyframe {
+                let _ = session
+                    .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
+                    .await;
+            }
+        }
     }
 
+    #[cfg(target_os = "android")]
+    drop(android_video_task.take());
     if let Some((reason, error)) = terminal_error.take()
         && !ctx.cancelled.load(Ordering::Acquire)
     {
@@ -2100,8 +2280,8 @@ async fn run_controller_task(
         fh.teardown();
     }
     clip_host.teardown_session();
-    #[cfg(windows)]
-    teardown_windows_session(&mut receiver, &mut audio_handle).await;
+    #[cfg(any(windows, target_os = "macos"))]
+    teardown_desktop_session(&mut receiver, &mut audio_handle).await;
     if let Some(gn) = gnb_node {
         let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
     }
@@ -2424,7 +2604,8 @@ fn sync_peer_capabilities(
     let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
     let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
     let terminal_supported = peer.has(FEATURE_TERMINAL) && can_control;
-    let color_supported = peer.has(FEATURE_TRUE_COLOR_444) && can_control;
+    let color_supported =
+        !cfg!(target_os = "macos") && peer.has(FEATURE_TRUE_COLOR_444) && can_control;
     let high_fps_supported = peer.has(FEATURE_HIGH_FPS) && can_control;
     let gamepad_supported = peer.has(FEATURE_GAMEPAD) && can_control;
     let port_forward_supported = peer.has(FEATURE_PORT_FORWARD) && can_control;
@@ -2478,7 +2659,7 @@ fn set_session_error(state: &Arc<AppState>, cause: FailureReason, error: String)
         s.session.pin_alert = None;
         s.session.headless_terminal = false;
         s.session.headless_files = false;
-        reset_virtual_display_state(&mut s.session, true);
+        reset_display_state(&mut s.session, None);
         reset_remote_cursor_state(&mut s.session);
     });
 }
@@ -2676,7 +2857,7 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn file_and_terminal_only_sessions_defer_the_desktop_pipeline() {
         assert!(!needs_desktop_receiver(true, false));

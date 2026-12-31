@@ -105,6 +105,56 @@ foreach ($build in '0.5.0+6', '0.5.0+10', '0.6.0+1') {
 Assert-Rejected { Assert-UpgradePair @{ Hash='week3'; Build='0.5.0+5' } $week3 } 'strictly newer'
 
 & {
+    function New-LabRuntimeFixture([string]$Build, [string]$LockName) {
+        $path = Join-Path $PSScriptRoot "../../packaging/windows/$LockName"
+        $lock = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable
+        $files = @{'yq-cli.exe'=('C' * 64)}
+        foreach ($name in $lock.files.Keys) { $files["gnb/$name"] = $lock.files[$name] }
+        return @{Build=$Build; Files=$files}
+    }
+    $old = New-LabRuntimeFixture '0.5.0+17' 'gnb-win64-0.5.0-17.json'
+    $legacy = New-LabRuntimeFixture '0.5.0+23' 'gnb-win64-0.5.0-18-23.json'
+    $new = New-LabRuntimeFixture '0.5.0+24' 'gnb-win64.json'
+    Assert-LabGnbPayload $old -Previous
+    foreach ($revision in 18..23) {
+        $baseline = @{Build="0.5.0+$revision"; Files=$legacy.Files}
+        Assert-LabGnbPayload $baseline -Previous
+        Assert-Rejected { Assert-LabGnbPayload $baseline } 'Unsupported GNB lab build'
+        Assert-Rejected { Assert-LabGnbPayload @{Build=$baseline.Build; Files=$new.Files} -Previous } 'Incorrect GNB component'
+        Assert-Rejected { Assert-LabGnbPayload @{Build=$baseline.Build; Files=$old.Files} -Previous } 'Incorrect GNB component'
+    }
+    Assert-LabGnbPayload $new
+    Assert-LabGnbPayload $new -Previous
+    Assert-Rejected { Assert-LabGnbPayload $old } 'Unsupported GNB lab build'
+    Assert-Rejected { Assert-LabGnbPayload @{Build='0.5.0+16'; Files=$old.Files} -Previous } 'Unsupported GNB lab build'
+    Assert-Rejected { Assert-LabGnbPayload @{Build=$old.Build; Files=$new.Files} -Previous } 'Incorrect GNB component'
+    Assert-Rejected { Assert-LabGnbPayload @{Build=$old.Build; Files=$legacy.Files} -Previous } 'Incorrect GNB component'
+    foreach ($previous in $old, $legacy) {
+        $mixed = @{Build=$new.Build; Files=$previous.Files}
+        Assert-Rejected { Assert-LabGnbPayload $mixed } 'Incorrect GNB component'
+        Assert-Rejected { Assert-LabGnbPayload $mixed -Previous } 'Incorrect GNB component'
+        $mixed.Files = $new.Files.Clone()
+        $mixed.Files['gnb/gnb.exe'] = $previous.Files['gnb/gnb.exe']
+        Assert-Rejected { Assert-LabGnbPayload $mixed } 'Incorrect GNB component gnb.exe'
+    }
+    foreach ($pkg in $old, $legacy, $new) {
+        $isOld = $pkg.Build -cne $new.Build
+        foreach ($path in @($pkg.Files.Keys | Where-Object { $_ -like 'gnb/*' })) {
+            $bad = @{Build=$pkg.Build; Files=$pkg.Files.Clone()}
+            $bad.Files[$path] = '0' * 64
+            Assert-Rejected { Assert-LabGnbPayload $bad -Previous:$isOld } 'Incorrect GNB component'
+            $bad.Files.Remove($path)
+            Assert-Rejected { Assert-LabGnbPayload $bad -Previous:$isOld } 'component count'
+            $bad.Files[$path.Replace('gnb/', 'GNB/')] = $pkg.Files[$path]
+            Assert-Rejected { Assert-LabGnbPayload $bad -Previous:$isOld } 'Incorrect GNB component'
+        }
+        $bad = @{Build=$pkg.Build; Files=$pkg.Files.Clone()}
+        $bad.Files['gnb/extra.exe'] = 'F' * 64
+        Assert-Rejected { Assert-LabGnbPayload $bad -Previous:$isOld } 'component count'
+    }
+}
+
+& {
     $app = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('yq-lab-' + [guid]::NewGuid()))).FullName
     $keyFile = Join-Path $app 'identity.fixture'
     $cli = Join-Path $app 'yq-cli.exe'

@@ -23,7 +23,6 @@ use yq_core::transport::endpoint::NodeEndpoint;
 
 use crate::api::unix_ms;
 use crate::auth::RateLimitKey;
-use crate::relay::EphemeralRelayKeyGuard;
 use crate::web_portal::spawn_lifecycle_watcher;
 
 /// Maximum concurrent active Web gateway sessions across the server.
@@ -144,7 +143,6 @@ pub struct WebSession {
     pub(crate) next_term_id: AtomicU32,
     pub(crate) closed: AtomicBool,
     pub(crate) audio_enabled: AtomicBool,
-    pub(crate) webrtc_supported: AtomicBool,
     pub(crate) closed_tx: watch::Sender<bool>,
     pub(crate) last_activity_ms: AtomicU64,
     pub(crate) active_streams: AtomicUsize,
@@ -154,7 +152,6 @@ pub struct WebSession {
     pub(crate) terminal_backlog: Mutex<String>,
     pub(crate) subscribers: Mutex<Vec<mpsc::Sender<Bytes>>>,
     pub(crate) _permit: OwnedSemaphorePermit,
-    pub(crate) _relay_guard: Option<EphemeralRelayKeyGuard>,
 }
 
 impl WebSession {
@@ -275,7 +272,6 @@ impl WebSession {
                 "shortId": self.short_id,
                 "expiresUnixMs": self.expires_unix_ms,
                 "audioEnabled": self.audio_enabled.load(Ordering::Acquire),
-                "webrtcSupported": self.webrtc_supported.load(Ordering::Acquire),
             })
             .to_string()
         };
@@ -563,7 +559,6 @@ impl WebPortalRegistry {
             next_term_id: AtomicU32::new(1),
             closed: AtomicBool::new(false),
             audio_enabled: AtomicBool::new(false),
-            webrtc_supported: AtomicBool::new(false),
             closed_tx,
             last_activity_ms: AtomicU64::new(unix_ms()),
             active_streams: AtomicUsize::new(0),
@@ -578,7 +573,6 @@ impl WebPortalRegistry {
             terminal_backlog: Mutex::new(String::new()),
             subscribers: Mutex::new(Vec::new()),
             _permit: permit,
-            _relay_guard: None,
         });
         self.sessions
             .lock()

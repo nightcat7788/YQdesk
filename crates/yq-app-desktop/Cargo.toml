@@ -2,6 +2,7 @@
 name = "yq-app-desktop"
 version = "0.3.0"
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
@@ -39,3 +40,7 @@ png = "0.18"
 # 无窗口的界面测试用软件渲染器顶替窗口系统；特性只在测试构建里合并，
 # 产品二进制不带它。
 slint = { workspace = true, features = ["renderer-software"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# 无硬件适配器的 CI 上为 ui_controller_flow 构造 D3D11 WARP 设备。
+windows.workspace = true

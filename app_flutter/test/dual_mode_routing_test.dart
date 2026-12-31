@@ -24,10 +24,7 @@ void main() {
     expect(parsed.session.hudLocalGnbIp, '10.199.0.1');
     expect(parsed.session.resolvedLinkLabel, '自建中继');
 
-    expect(
-      const YqSessionState(hudPathKind: 'lan').resolvedLinkLabel,
-      '局域网直连',
-    );
+    expect(const YqSessionState(hudPathKind: 'lan').resolvedLinkLabel, '局域网直连');
     expect(
       const YqSessionState(hudPathKind: 'gnb').resolvedLinkLabel,
       'GNB 跨网',
@@ -119,9 +116,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Network settings offer only LAN and opt-in GNB', (
-    tester,
-  ) async {
+  testWidgets('Network settings offer only LAN and opt-in GNB', (tester) async {
     tester.view.physicalSize = const Size(1280, 900);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -132,11 +127,7 @@ void main() {
         deviceName: 'YQ-NB',
         serverUrl: 'https://desktop.homedns.net',
         networkRouteMode: 'auto',
-        gnb: YqGnbState(
-          supported: true,
-          binaryFound: true,
-          wintunFound: true,
-        ),
+        gnb: YqGnbState(supported: true, binaryFound: true, wintunFound: true),
       ),
     );
     addTearDown(bridge.dispose);
@@ -195,7 +186,9 @@ void main() {
     expect(bridge.mockDispatchedCommands, isEmpty);
   });
 
-  testWidgets('Legacy auto follows GNB until the user pins LAN', (tester) async {
+  testWidgets('Legacy auto follows GNB until the user pins LAN', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(1280, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -403,6 +396,11 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
+        if (size.width >= 760) {
+          expect(find.byKey(const Key('device_overview')), findsOneWidget);
+          await tester.tap(find.byKey(const Key('nav_item_assist')));
+          await tester.pumpAndSettle();
+        }
         expect(find.byKey(const Key('assist_local_gnb_badge')), findsOneWidget);
 
         if (size.width < 760) {

@@ -71,6 +71,8 @@ pub struct AccountRecord {
 /// One lookup answer: the key and name behind a short ID plus its presence.
 #[derive(Debug, Clone)]
 pub struct LookupRow {
+    pub device_id: i64,
+    pub account_id: Option<i64>,
     pub public_key: [u8; 32],
     pub name: String,
     pub online: bool,
@@ -268,28 +270,33 @@ impl Db {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT d.public_key, d.name, d.alias, p.last_seen_unix_ms, p.addr_json
+                "SELECT d.id, d.account_id, d.public_key, d.name, d.alias,
+                        p.last_seen_unix_ms, p.addr_json
                  FROM devices d LEFT JOIN presence p ON p.device_id = d.id
                  WHERE d.short_id = ?1",
                 params![short_id],
                 |row| {
                     Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((blob, name, alias, last_seen, addr_json)) = row else {
+        let Some((device_id, account_id, blob, name, alias, last_seen, addr_json)) = row else {
             return Ok(None);
         };
         let last_seen_unix_ms = last_seen.map(|value| value as u64);
         let online = is_online(last_seen_unix_ms, now_unix_ms, online_window);
         let effective_name = if alias.trim().is_empty() { name } else { alias };
         Ok(Some(LookupRow {
+            device_id,
+            account_id,
             public_key: key_from_blob(blob)?,
             name: effective_name,
             online,
@@ -396,6 +403,64 @@ impl Db {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Creates an account and its first session in one transaction. A failed
+    /// session insert rolls the account back instead of leaving a partial
+    /// registration that returns 500 on the first attempt and 409 on retry.
+    pub fn create_account_with_session(
+        &self,
+        username: &str,
+        password_hash: &str,
+        token_hash: &[u8; 32],
+        now_unix_ms: u64,
+        expires_unix_ms: u64,
+    ) -> Result<AccountRecord, DbError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT INTO accounts (username, password_hash, created_unix_ms)
+             VALUES (?1, ?2, ?3)",
+            params![username, password_hash, now_unix_ms as i64],
+        );
+        if let Err(e) = inserted {
+            return if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) {
+                Err(DbError::UsernameTaken)
+            } else {
+                Err(e.into())
+            };
+        }
+        let account_id = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM account_sessions WHERE expires_unix_ms <= ?1",
+            params![now_unix_ms as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO account_sessions (account_id, token_hash, created_unix_ms, expires_unix_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                account_id,
+                token_hash.as_slice(),
+                now_unix_ms as i64,
+                expires_unix_ms as i64
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM account_sessions
+             WHERE account_id = ?1
+               AND id NOT IN (
+                 SELECT id FROM account_sessions
+                 WHERE account_id = ?1
+                 ORDER BY created_unix_ms DESC, id DESC
+                 LIMIT ?2
+               )",
+            params![account_id, MAX_ACCOUNT_SESSIONS_PER_ACCOUNT],
+        )?;
+        tx.commit()?;
+        Ok(AccountRecord {
+            id: account_id,
+            username: username.to_owned(),
+        })
     }
 
     /// Looks up an account by username (`COLLATE NOCASE`), returning the record
@@ -1351,6 +1416,25 @@ mod tests {
         assert_eq!(rows[0].name, "LegacyPC");
         assert_eq!(rows[0].hostname, "LegacyPC");
         assert!(!rows[0].account_bound);
+    }
+
+    #[test]
+    fn account_with_session_rolls_back_when_session_insert_fails() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = open_db(&dir);
+        let token = [0x5A; 32];
+        db.create_account_with_session("first_user", "$argon2id$stub", &token, 1_000, 9_000)
+            .expect("first account and session");
+        let error = db
+            .create_account_with_session("second_user", "$argon2id$stub", &token, 1_100, 9_000)
+            .expect_err("duplicate session token must fail");
+        assert!(!matches!(error, DbError::UsernameTaken));
+        assert!(
+            db.account_by_username("second_user")
+                .expect("lookup rolled-back account")
+                .is_none(),
+            "the failed session insert must roll back the account"
+        );
     }
 
     #[test]

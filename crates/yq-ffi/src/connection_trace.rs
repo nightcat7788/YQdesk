@@ -20,7 +20,7 @@ pub(crate) enum Stage {
     Authorizing,
     Authorized,
     Selected,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", test))]
     FirstFrame,
     FirstInput,
     Disconnected,
@@ -121,7 +121,7 @@ pub(crate) struct ConnectionTrace {
     selected: Option<Route>,
     #[serde(skip)]
     media_epoch: u64,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", test))]
     #[serde(skip)]
     first_frame: bool,
     #[serde(skip)]
@@ -141,7 +141,7 @@ impl ConnectionTrace {
             started: Instant::now(),
             selected: None,
             media_epoch: 0,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", test))]
             first_frame: false,
             first_input: false,
         };
@@ -161,12 +161,12 @@ impl ConnectionTrace {
             return;
         }
         match stage {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", test))]
             Stage::FirstFrame if std::mem::replace(&mut self.first_frame, true) => return,
             Stage::FirstInput if std::mem::replace(&mut self.first_input, true) => return,
             Stage::Disconnected => {
                 self.media_epoch += 1;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos", test))]
                 {
                     self.first_frame = false;
                 }
@@ -214,10 +214,31 @@ impl AppStateSnapshot {
         // A failed candidate carries a more precise cause than the final
         // transport error. Do not carry it past a new candidate or authorization.
         if fallback == FailureReason::Transport
-            && let Some(event) = self.connection_trace.as_ref().and_then(|t| t.events.last())
-            && event.stage == Stage::Unavailable
+            && let Some(trace) = &self.connection_trace
         {
-            return event.reason.unwrap_or(fallback);
+            let mut unavailable = trace
+                .events
+                .iter()
+                .rev()
+                .take_while(|e| e.stage == Stage::Unavailable);
+            let Some(last) = unavailable.next() else {
+                return fallback;
+            };
+            // A disabled or unready fallback was never dialled. Report the
+            // failed LAN attempt, keeping both route events for diagnostics.
+            if last.route == Some(Route::Gnb)
+                && last.reason != Some(FailureReason::GnbFailed)
+                && unavailable.any(|e| {
+                    e.route == Some(Route::Lan)
+                        && matches!(
+                            e.reason,
+                            Some(FailureReason::LanFailed | FailureReason::Timeout)
+                        )
+                })
+            {
+                return FailureReason::LanFailed;
+            }
+            return last.reason.unwrap_or(fallback);
         }
         fallback
     }
@@ -270,14 +291,14 @@ impl AppState {
 
 /// An old decoder can finish after reconnect. Reject its callbacks even if
 /// the new session selected the very same device and path.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Clone)]
 pub(crate) struct MediaObserver {
     state: std::sync::Weak<AppState>,
     epoch: Option<(Instant, u64)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", test))]
 impl MediaObserver {
     pub(crate) fn new(state: &std::sync::Arc<AppState>) -> Self {
         let epoch = state
@@ -377,7 +398,7 @@ mod tests {
         assert_eq!(list[3]["route"], "lan");
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", test))]
     #[test]
     fn delayed_media_cannot_confirm_a_new_epoch_and_each_milestone_is_unique() {
         let state = std::sync::Arc::new(AppState::default());
@@ -413,6 +434,63 @@ mod tests {
                 Stage::Ended
             ]
         );
+    }
+
+    #[test]
+    fn unavailable_backup_cannot_mask_a_lan_dial_or_a_later_rejection() {
+        let state = AppState::default();
+        state.update(|s| {
+            s.connection_trace = Some(ConnectionTrace::start());
+            s.event(Stage::Candidate, Some(Route::Lan), None);
+            s.event(
+                Stage::Unavailable,
+                Some(Route::Lan),
+                Some(FailureReason::Timeout),
+            );
+            s.event(
+                Stage::Unavailable,
+                None,
+                Some(FailureReason::DirectoryUnavailable),
+            );
+            s.event(
+                Stage::Unavailable,
+                Some(Route::Gnb),
+                Some(FailureReason::GnbNotRunning),
+            );
+            assert_eq!(
+                s.failure_reason(FailureReason::Transport),
+                FailureReason::LanFailed
+            );
+            assert_eq!(
+                s.failure_reason(FailureReason::PermissionDenied),
+                FailureReason::PermissionDenied
+            );
+            s.event(Stage::Candidate, Some(Route::Gnb), None);
+            s.event(
+                Stage::Unavailable,
+                Some(Route::Gnb),
+                Some(FailureReason::GnbFailed),
+            );
+            assert_eq!(
+                s.failure_reason(FailureReason::Transport),
+                FailureReason::GnbFailed
+            );
+            s.event(Stage::Retrying, None, None);
+            s.event(
+                Stage::Unavailable,
+                Some(Route::Lan),
+                Some(FailureReason::NoLanAddress),
+            );
+            s.event(
+                Stage::Unavailable,
+                Some(Route::Gnb),
+                Some(FailureReason::GnbNotRunning),
+            );
+            assert_eq!(
+                s.failure_reason(FailureReason::Transport),
+                FailureReason::GnbNotRunning
+            );
+        });
     }
 
     #[test]

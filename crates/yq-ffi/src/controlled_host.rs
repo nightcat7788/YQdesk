@@ -203,6 +203,118 @@ impl PromptAnswer {
 
 type TrustedFn = Arc<dyn Fn(&iroh::EndpointId) -> Option<u8> + Send + Sync>;
 
+/// Only an accepted session needs a Win32 overlay window and message pump.
+/// Serialize its lifetime with preference changes and shutdown. Input retains
+/// the actual handle for the lock-free remote-input guard.
+#[cfg(windows)]
+pub(crate) struct ControlledOverlay {
+    events: mpsc::UnboundedSender<OverlayEvent>,
+    slot: Mutex<OverlaySlot>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct OverlaySlot {
+    active: Option<Arc<OverlayHandle>>,
+    show: Option<bool>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+impl ControlledOverlay {
+    fn new(events: mpsc::UnboundedSender<OverlayEvent>) -> Self {
+        Self {
+            events,
+            slot: Mutex::default(),
+        }
+    }
+
+    fn start_session(&self, peer_label: String, data_dir: &Path) -> Option<Arc<OverlayHandle>> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.closed {
+            return None;
+        }
+        let settings = SettingsStore::open(data_dir)
+            .and_then(|s| s.load())
+            .unwrap_or_default();
+        let handle = match OverlayHandle::spawn(
+            slot.show.unwrap_or(settings.overlay_show),
+            settings.overlay_pos,
+            false,
+            self.events.clone(),
+        ) {
+            Ok(handle) => Arc::new(handle),
+            Err(error) => {
+                tracing::warn!(error = %error, "被控端提示条启动失败，继续无提示条运行");
+                return None;
+            }
+        };
+        // Queue the mandatory intro before input or capture can start.
+        handle.start_session(peer_label);
+        slot.active = Some(Arc::clone(&handle));
+        Some(handle)
+    }
+
+    fn set_overlay_show(&self, show: bool) -> Result<(), String> {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = &slot.active {
+            handle.set_overlay_show(show)?;
+        }
+        slot.show = Some(show);
+        Ok(())
+    }
+
+    fn stop(&self, shutdown: bool) {
+        let active = {
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.closed |= shutdown;
+            slot.active.take()
+        };
+        if let Some(handle) = active {
+            handle.end_session();
+            handle.shutdown();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.slot.lock().unwrap().active.is_some()
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn controlled_overlay_lives_only_during_a_session_and_honors_shutdown() {
+    let profile = tempfile::tempdir().unwrap();
+    let (events, _rx) = mpsc::unbounded_channel();
+    let overlay = ControlledOverlay::new(events);
+    overlay.set_overlay_show(false).unwrap();
+    assert!(!overlay.is_active());
+
+    // Even with the preference off, the intro and remote-input guard must run.
+    for _ in 0..2 {
+        let handle = overlay
+            .start_session("本地提示条测试".into(), profile.path())
+            .expect("受控会话必须创建提示条");
+        assert!(overlay.is_active());
+        handle.note_remote_input();
+        assert!(overlay.set_overlay_show(false).is_err());
+        let weak = Arc::downgrade(&handle);
+        drop(handle);
+        overlay.stop(false);
+        assert!(!overlay.is_active());
+        assert!(weak.upgrade().is_none());
+        overlay.set_overlay_show(false).unwrap();
+    }
+    overlay.stop(true);
+    overlay.stop(true);
+    assert!(
+        overlay
+            .start_session("late".into(), profile.path())
+            .is_none()
+    );
+}
+
 /// Control handles for driving the controlled standby host from the FFI layer.
 pub struct ControlledBridge {
     pub allow_tx: watch::Sender<bool>,
@@ -213,7 +325,7 @@ pub struct ControlledBridge {
     pub shutdown_tx: watch::Sender<bool>,
     pub host_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     #[cfg(windows)]
-    pub overlay: Option<Arc<OverlayHandle>>,
+    pub(crate) overlay: Option<Arc<ControlledOverlay>>,
 }
 
 impl ControlledBridge {
@@ -257,7 +369,7 @@ impl ControlledBridge {
         let _ = self.shutdown_tx.send(true);
         #[cfg(windows)]
         if let Some(ov) = &self.overlay {
-            ov.shutdown();
+            ov.stop(true);
         }
     }
 
@@ -320,41 +432,28 @@ pub(crate) fn spawn_controlled_host_full(
 
     #[cfg(windows)]
     let overlay = if options.spawn_overlay {
-        let settings = SettingsStore::open(&data_dir)
-            .and_then(|s| s.load())
-            .unwrap_or_default();
         let (ov_tx, mut ov_rx) = mpsc::unbounded_channel::<OverlayEvent>();
-        let handle =
-            match OverlayHandle::spawn(settings.overlay_show, settings.overlay_pos, false, ov_tx) {
-                Ok(h) => Some(Arc::new(h)),
-                Err(error) => {
-                    tracing::warn!(error = %error, "被控端提示条启动失败，继续无提示条运行");
-                    None
-                }
-            };
-        if handle.is_some() {
-            let cmd_tx_ov = cmd_tx.clone();
-            let dir_ov = data_dir.clone();
-            let mut shut_ov = shutdown_rx.clone();
-            runtime.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = shut_ov.changed() => break,
-                        ev = ov_rx.recv() => match ev {
-                            Some(OverlayEvent::Disconnect) => {
-                                let _ = cmd_tx_ov.send(ControlledCommand::Disconnect);
-                            }
-                            Some(OverlayEvent::AnchorChanged(pos)) => {
-                                let _ = save_overlay_pos(&dir_ov, pos);
-                            }
-                            Some(OverlayEvent::HiddenByUser) => {}
-                            None => break,
+        let cmd_tx_ov = cmd_tx.clone();
+        let dir_ov = data_dir.clone();
+        let mut shut_ov = shutdown_rx.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shut_ov.changed() => break,
+                    ev = ov_rx.recv() => match ev {
+                        Some(OverlayEvent::Disconnect) => {
+                            let _ = cmd_tx_ov.send(ControlledCommand::Disconnect);
                         }
+                        Some(OverlayEvent::AnchorChanged(pos)) => {
+                            let _ = save_overlay_pos(&dir_ov, pos);
+                        }
+                        Some(OverlayEvent::HiddenByUser) => {}
+                        None => break,
                     }
                 }
-            });
-        }
-        handle
+            }
+        });
+        Some(Arc::new(ControlledOverlay::new(ov_tx)))
     } else {
         None
     };
@@ -411,7 +510,7 @@ async fn run_controlled_host(
     service_delegated_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
-    #[cfg(windows)] overlay: Option<Arc<OverlayHandle>>,
+    #[cfg(windows)] overlay: Option<Arc<ControlledOverlay>>,
 ) {
     let mut service_delegated_rx = service_delegated_rx;
     let trusted_devices = match TrustedDevices::open(&data_dir) {
@@ -505,14 +604,18 @@ async fn run_controlled_host(
             continue;
         }
 
-        let mut settings = yq_core::settings::SettingsStore::open(&data_dir)
-            .and_then(|s| s.load())
-            .unwrap_or_default();
-        settings.network_route_mode = state.lock().network_route_mode.clone();
-        let bind = crate::intranet::effective_physical_bind_addr(
-            &settings,
-            crate::gnb_host::load_gnb_settings(&data_dir).enabled || state.lock().gnb.running,
-        );
+        // Only the resolved address belongs in the long-lived listener future.
+        // Release presets, macros and device history before the first await.
+        let bind = {
+            let mut settings = SettingsStore::open(&data_dir)
+                .and_then(|s| s.load())
+                .unwrap_or_default();
+            settings.network_route_mode = state.lock().network_route_mode.clone();
+            crate::intranet::effective_physical_bind_addr(
+                &settings,
+                crate::gnb_host::load_gnb_settings(&data_dir).enabled || state.lock().gnb.running,
+            )
+        };
         let route_cache = lan_cache.clone().unwrap_or_default();
         let node = match tokio::select! {
             _ = shutdown_rx.changed() => return,
@@ -727,12 +830,12 @@ async fn run_controlled_host(
                     });
 
                     #[cfg(windows)]
-                    {
+                    let session_overlay = {
                         let _ = sleep_inhibitor.acquire();
-                        if let Some(ov) = &overlay {
-                            ov.start_session(peer_label.clone());
-                        }
-                    }
+                        overlay
+                            .as_ref()
+                            .and_then(|ov| ov.start_session(peer_label.clone(), &data_dir))
+                    };
 
                     let lost = run_controlled_session(
                         Arc::clone(&session),
@@ -743,14 +846,14 @@ async fn run_controlled_host(
                         &mut shutdown_rx,
                         service_ctx.clone(),
                         #[cfg(windows)]
-                        overlay.clone(),
+                        session_overlay,
                     )
                     .await;
 
                     #[cfg(windows)]
                     {
                         if let Some(ov) = &overlay {
-                            ov.end_session();
+                            ov.stop(false);
                         }
                         sleep_inhibitor.release();
                     }
@@ -1352,6 +1455,7 @@ async fn run_controlled_session_windows(
 
     let mut current_display = init_display_id;
     let mut current_dims = init_dims;
+    let mut peer_features = session.subscribe_peer_features();
     vdd_session
         .announce_initial_if_needed(&session, current_display, current_dims)
         .await;
@@ -1393,12 +1497,12 @@ async fn run_controlled_session_windows(
                 }
                 None => {}
             },
+            Ok(()) = peer_features.changed() => {
+                vdd_session
+                    .announce_initial_if_needed(&session, current_display, current_dims)
+                    .await;
+            }
             msg = display_control.recv() => match msg {
-                Ok(ControlMessage::Features { .. }) => {
-                    vdd_session
-                        .announce_initial_if_needed(&session, current_display, current_dims)
-                        .await;
-                }
                 Ok(ControlMessage::SetVirtualDisplay {
                     mode,
                     width,

@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -42,6 +45,7 @@ class SettingsScreen extends StatefulWidget {
 
 class SettingsScreenState extends State<SettingsScreen> {
   final _gnbAnchor = GlobalKey();
+  final _doctorAnchor = GlobalKey();
   final _routeAnchor = GlobalKey();
 
   void showGnbSection({required bool route}) {
@@ -64,6 +68,10 @@ class SettingsScreenState extends State<SettingsScreen> {
   final TextEditingController _gnbPasscodeController = TextEditingController();
   late final TextEditingController _gnbConfDirController;
   late final TextEditingController _gnbIndexAddrController;
+
+  Timer? _recoveryPoll;
+  YqCommandResult? _recovery;
+  bool? _recoveryBlocked;
 
   bool _showRegCode = false;
   bool _showNewPassword = false;
@@ -109,11 +117,13 @@ class SettingsScreenState extends State<SettingsScreen> {
           : kYqDefaultGnbIndexAddr,
     );
     _syncSecurityFromState(st.security);
+    _syncDisplayRecovery();
   }
 
   @override
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _syncDisplayRecovery(bridgeChanged: oldWidget.bridge != widget.bridge);
     final st = widget.bridge.state;
     if (!_aliasDirty) {
       final nextAlias = _savedAlias(st);
@@ -164,6 +174,7 @@ class SettingsScreenState extends State<SettingsScreen> {
 
   @override
   void dispose() {
+    _recoveryPoll?.cancel();
     _aliasController.dispose();
     _serverUrlController.dispose();
     _regCodeController.dispose();
@@ -760,6 +771,118 @@ class SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  // Only query on entry, explicit refresh or a change in local availability.
+  // Bridge commands can notify listeners, so don't dispatch during build.
+  void _syncDisplayRecovery({bool bridgeChanged = false}) {
+    final state = widget.bridge.state;
+    final blocked =
+        defaultTargetPlatform == TargetPlatform.windows &&
+            widget.section == YqSettingsSection.general
+        ? state.beingControlled || state.vdd.busy
+        : null;
+    if (!bridgeChanged && blocked == _recoveryBlocked) return;
+    _recoveryBlocked = blocked;
+    _recoveryPoll?.cancel();
+    _recovery = null;
+    if (blocked != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _readDisplayRecovery(),
+      );
+    }
+  }
+
+  bool get _recovering => _recovery?.raw['busy'] == true;
+  bool get _canRecover =>
+      _recoveryBlocked == false &&
+      !_recovering &&
+      _recovery?.raw['canRetry'] == true;
+
+  void _readDisplayRecovery() {
+    if (!mounted || _recoveryBlocked == null) return;
+    _showDisplayRecovery(
+      widget.bridge.displayRecoveryStatus(),
+      wasRunning: _recovering,
+    );
+  }
+
+  void _showDisplayRecovery(
+    YqCommandResult result, {
+    required bool wasRunning,
+  }) {
+    _recoveryPoll?.cancel();
+    final raw = result.raw;
+    final pending = raw['supported'] == true && raw['pending'] == true;
+    setState(() => _recovery = pending ? result : null);
+    if (_recovering) {
+      _recoveryPoll = Timer(
+        const Duration(milliseconds: 400),
+        _readDisplayRecovery,
+      );
+    } else if (wasRunning && !pending) {
+      final restored = result.ok && raw['restored'] == true;
+      final fallback = restored ? '本机显示布局已恢复' : '未能确认恢复结果，请重新检测';
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              result.message.isNotEmpty ? result.message : fallback,
+            ),
+          ),
+        );
+    }
+  }
+
+  Future<void> _confirmDisplayRecovery() async {
+    final current = _recovery;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('恢复本机显示布局？'),
+        content: const Text('将尝试恢复远控前的显示设置，屏幕可能短暂闪烁。请先接好原来的显示器和扩展坞。'),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('display_recovery_confirm'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('确认恢复'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || current != _recovery || !_canRecover) {
+      return;
+    }
+    _showDisplayRecovery(
+      widget.bridge.retryDisplayRecovery(),
+      wasRunning: true,
+    );
+  }
+
+  Widget _displayRecoveryBanner(YqCommandResult result) {
+    final raw = result.raw;
+    final failures = raw['failedAttempts'];
+    final count = failures is int && failures > 0 ? '（已失败 $failures 次）' : '';
+    final message = result.message.trim();
+    return YqStatusBanner(
+      key: const Key('display_recovery_banner'),
+      kind: result.ok ? YqNetworkStatusKind.info : YqNetworkStatusKind.error,
+      title: _recovering ? null : '本机显示布局待恢复$count',
+      message: [
+        if (raw['paused'] == true && !message.contains('暂停') && !_recovering)
+          '已暂停自动恢复。',
+        if (message.isNotEmpty)
+          message
+        else
+          _recovering ? '正在恢复本机显示布局…' : '请接好原来的显示器后重新检测。',
+      ].join(),
+    );
+  }
+
   Widget _buildVddCard(BuildContext context, YqVddState vdd) {
     final p = YqTheme.paletteOf(context);
     final backendLabel = vdd.backend.trim().isNotEmpty
@@ -834,21 +957,39 @@ class SettingsScreenState extends State<SettingsScreen> {
               message: msg,
             ),
           ],
+          if (_recovery case final result?) ...[
+            const SizedBox(height: 12),
+            _displayRecoveryBanner(result),
+          ],
           const SizedBox(height: 14),
           Wrap(
             spacing: 10,
             runSpacing: 10,
             children: [
+              if (_canRecover)
+                FilledButton.icon(
+                  key: const Key('display_recovery_retry'),
+                  onPressed: _confirmDisplayRecovery,
+                  icon: const Icon(Icons.restore_rounded, size: 17),
+                  label: const Text('恢复显示布局'),
+                ),
               OutlinedButton.icon(
                 key: const Key('vdd_refresh_btn'),
-                onPressed: vdd.busy ? null : () => widget.bridge.vddRefresh(),
+                onPressed: vdd.busy
+                    ? null
+                    : () {
+                        widget.bridge.vddRefresh();
+                        _readDisplayRecovery();
+                      },
                 icon: const Icon(Icons.refresh_rounded, size: 17),
                 label: const Text('重新检测'),
               ),
               if (!vdd.installed || vdd.busy)
                 FilledButton.icon(
                   key: const Key('vdd_install_btn'),
-                  onPressed: vdd.busy ? null : () => widget.bridge.vddInstall(),
+                  onPressed: vdd.busy || _recovering
+                      ? null
+                      : () => widget.bridge.vddInstall(),
                   icon: vdd.busy
                       ? _buildSpinner(p.textMuted)
                       : const Icon(
@@ -1827,6 +1968,21 @@ class SettingsScreenState extends State<SettingsScreen> {
                   },
                   message: state.networkStatus,
                 ),
+                if (state.networkStatusKind == YqNetworkStatusKind.error)
+                  TextButton.icon(
+                    key: const Key('registration_run_doctor'),
+                    icon: const Icon(Icons.network_check_rounded),
+                    label: Text(state.doctor.running ? '正在诊断…' : '运行网络诊断'),
+                    onPressed: state.doctor.running
+                        ? null
+                        : () {
+                            widget.bridge.runNetworkDoctor();
+                            final target = _doctorAnchor.currentContext;
+                            if (target != null) {
+                              Scrollable.ensureVisible(target, alignment: 0.08);
+                            }
+                          },
+                  ),
               ],
             ],
           ),
@@ -1893,7 +2049,14 @@ class SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 16),
         KeyedSubtree(key: _gnbAnchor, child: _buildGnbCard(context, state)),
         const SizedBox(height: 16),
-        _buildNetworkDoctorCard(context, state.doctor, state.connectionTrace),
+        KeyedSubtree(
+          key: _doctorAnchor,
+          child: _buildNetworkDoctorCard(
+            context,
+            state.doctor,
+            state.connectionTrace,
+          ),
+        ),
       ],
     );
   }

@@ -94,6 +94,43 @@ function Read-LocalPackage([string]$Dir) {
     return @{ Installer=$setup.FullName; Version=$version; Build=$build; Files=$manifest
         Hash=$installerHash; PortableHash=$portableHash }
 }
+
+function Get-LabGnbBaseline([string]$Build, [switch]$Previous) {
+    # Select once by the matched runner/installer version. Historical pins
+    # are only valid on the previous side of an upgrade.
+    if ($Previous) {
+        if ($Build -ceq '0.5.0+17') { return '17' }
+        if ($Build -cmatch '\A0\.5\.0\+(?:1[89]|2[0-3])\z') { return '18-23' }
+    }
+    if ([version]$Build.Replace('+','.') -lt [version]'0.5.0.24') {
+        throw "Unsupported GNB lab build $Build"
+    }
+}
+
+function Assert-LabGnbPayload($Package, [switch]$Previous) {
+    $baseline = Get-LabGnbBaseline $Package.Build -Previous:$Previous
+    $lockName = if ($baseline) { "gnb-win64-0.5.0-$baseline.json" } else { 'gnb-win64.json' }
+    $pins = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot $lockName) |
+        ConvertFrom-Json -AsHashtable).files
+    $names = @($Package.Files.Keys | Where-Object { $_ -like 'gnb/*' })
+    if ($pins.Count -ne 8 -or $names.Count -ne $pins.Count) {
+        throw "Unexpected GNB component count for $($Package.Build)"
+    }
+    foreach ($name in $pins.Keys) {
+        $path = "gnb/$name"
+        if ($path -cnotin $names -or $pins[$name] -cnotmatch '^[0-9A-F]{64}$' -or
+            $Package.Files[$path] -cne $pins[$name]) {
+            throw "Incorrect GNB component $name for $($Package.Build)"
+        }
+    }
+}
+
+function Read-LabPackage([string]$Dir, [switch]$Previous) {
+    $package = Read-LocalPackage $Dir
+    Assert-LabGnbPayload $package -Previous:$Previous
+    return $package
+}
+
 function Assert-InstalledPayload($Package, [string]$Dir) {
     foreach ($name in $Package.Files.Keys) {
         $path = Join-Path $Dir $name

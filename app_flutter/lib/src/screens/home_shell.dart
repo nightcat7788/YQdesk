@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import '../widgets/device_overview.dart';
 import '../widgets/dialogs.dart';
 import 'access_setup_screen.dart';
 import 'assist_screen.dart';
@@ -25,18 +27,29 @@ enum YqNavTab {
   final IconData icon;
 }
 
+// Keep only identity across the HomeShell -> StreamScreen -> HomeShell swap.
+// Always resolve the current row and permissions from the latest directory.
+typedef _DeviceIdentity = (String, String, bool, String, String);
+
+class HomeDeviceSelection {
+  _DeviceIdentity? _value;
+  bool get hasSelection => _value != null;
+}
+
 class HomeShell extends StatefulWidget {
   const HomeShell({
     super.key,
     required this.bridge,
     required this.themeMode,
     required this.onThemeModeChanged,
+    required this.deviceSelection,
     this.initialRepair,
   });
 
   final YqFfiBridge bridge;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
+  final HomeDeviceSelection deviceSelection;
   final YqRepairDestination? initialRepair;
 
   @override
@@ -48,6 +61,26 @@ class _HomeShellState extends State<HomeShell> {
   final _settingsKey = GlobalKey<SettingsScreenState>();
   YqSettingsSection _settingsSection = YqSettingsSection.general;
   bool _quickConnectOpen = false;
+  DeviceListIndex? _directory;
+  bool _initialPageChosen = false;
+  _DeviceIdentity? get _selection => widget.deviceSelection._value;
+  set _selection(_DeviceIdentity? value) =>
+      widget.deviceSelection._value = value;
+
+  _DeviceIdentity _identity(YqDeviceItem d) {
+    final state = widget.bridge.state;
+    return (
+      state.serverUrl,
+      state.account.username,
+      state.account.loggedIn,
+      d.id,
+      d.effectiveTarget,
+    );
+  }
+
+  void _selectDevice(YqDeviceItem? device) {
+    _selectTab(YqNavTab.devices, device: device);
+  }
 
   @override
   void initState() {
@@ -65,6 +98,12 @@ class _HomeShellState extends State<HomeShell> {
             ? YqNavTab.gnb
             : YqNavTab.assist,
     };
+    if (repair != null) {
+      _selection = null;
+    } else if (_selection != null) {
+      _initialPageChosen = true;
+      _currentTab = YqNavTab.devices;
+    }
     if (_currentTab == YqNavTab.settings) {
       _settingsSection = YqSettingsSection.network;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -101,6 +140,7 @@ class _HomeShellState extends State<HomeShell> {
   bool _handleGlobalKeyEvent(KeyEvent event) {
     if (!mounted || _quickConnectOpen) return false;
     if (event is! KeyDownEvent) return false;
+    _initialPageChosen = true;
     if (event.logicalKey != LogicalKeyboardKey.keyK) return false;
     final primaryModifier =
         HardwareKeyboard.instance.isControlPressed ||
@@ -184,12 +224,19 @@ class _HomeShellState extends State<HomeShell> {
     return discard == true;
   }
 
-  Future<void> _selectTab(YqNavTab tab) async {
-    if (tab != _currentTab && _currentTab == YqNavTab.settings) {
+  Future<void> _selectTab(YqNavTab tab, {YqDeviceItem? device}) async {
+    _initialPageChosen = true;
+    // Capture the account and endpoint before a settings dialog can outlive them.
+    final selection = device == null ? null : _identity(device);
+    final switching = tab != _currentTab;
+    if (switching && _currentTab == YqNavTab.settings) {
       if (!await _confirmLeaveSettings() || !mounted) return;
     }
-    setState(() => _currentTab = tab);
-    if (tab == YqNavTab.devices || tab == YqNavTab.gnb) {
+    setState(() {
+      _currentTab = tab;
+      _selection = selection;
+    });
+    if ((tab == YqNavTab.devices && switching) || tab == YqNavTab.gnb) {
       widget.bridge.refresh();
     }
   }
@@ -237,6 +284,41 @@ class _HomeShellState extends State<HomeShell> {
     final online = widget.bridge.isNative && state.footerOnline;
     final status = widget.bridge.isNative ? state.footerStatus : '离线演示模式';
 
+    if (!isDesktop && _currentTab != YqNavTab.devices) {
+      _directory = null;
+    } else if (_directory?.matches(state) != true) {
+      _directory = DeviceListIndex(state);
+    }
+    final directory = _directory;
+    // The first account directory can arrive after the initial frame. Stop
+    // waiting as soon as the user starts working on the current page.
+    if (!_initialPageChosen) {
+      if (!isDesktop ||
+          widget.initialRepair != null ||
+          !state.account.loggedIn) {
+        _initialPageChosen = true;
+      } else {
+        final first = directory!.desktopRows
+            .where((d) => d.accountBound)
+            .firstOrNull;
+        if (first != null) {
+          _initialPageChosen = true;
+          _currentTab = YqNavTab.devices;
+          _selection = _identity(first);
+        }
+      }
+    }
+    final selected = _currentTab != YqNavTab.devices || _selection == null
+        ? null
+        : directory?.rows
+              .where(
+                (d) =>
+                    _identity(d) == _selection &&
+                    !directory.directory.isSelf(d),
+              )
+              .firstOrNull;
+    if (selected == null) _selection = null;
+
     final body = switch (_currentTab) {
       YqNavTab.assist => AssistScreen(bridge: widget.bridge),
       YqNavTab.gnb => GnbScreen(
@@ -247,6 +329,9 @@ class _HomeShellState extends State<HomeShell> {
       YqNavTab.devices => DevicesScreen(
         bridge: widget.bridge,
         onOpenNetworkSettings: _openNetworkSettings,
+        directory: directory,
+        selected: selected,
+        onSelectDevice: _selectDevice,
       ),
       YqNavTab.settings => SettingsScreen(
         key: _settingsKey,
@@ -307,21 +392,28 @@ class _HomeShellState extends State<HomeShell> {
     if (isDesktop) {
       return Scaffold(
         backgroundColor: p.canvasBg,
-        body: Row(
-          children: [
-            _DesktopSidebar(
-              key: const Key('desktop_sidebar'),
-              currentTab: _currentTab,
-              account: state.account,
-              themeMode: widget.themeMode,
-              footerOnline: online,
-              footerStatus: status,
-              onSelectTab: _selectTab,
-              onToggleTheme: _cycleThemeMode,
-              onAccountTap: _handleAccountAction,
-            ),
-            Expanded(child: canvasStack),
-          ],
+        body: Listener(
+          onPointerDown: (_) => _initialPageChosen = true,
+          onPointerSignal: (_) => _initialPageChosen = true,
+          child: Row(
+            children: [
+              _DesktopSidebar(
+                key: const Key('desktop_sidebar'),
+                currentTab: _currentTab,
+                directory: directory,
+                selected: selected,
+                onSelectDevice: _selectDevice,
+                account: state.account,
+                themeMode: widget.themeMode,
+                footerOnline: online,
+                footerStatus: status,
+                onSelectTab: _selectTab,
+                onToggleTheme: _cycleThemeMode,
+                onAccountTap: _handleAccountAction,
+              ),
+              Expanded(child: canvasStack),
+            ],
+          ),
         ),
       );
     }
@@ -424,6 +516,9 @@ class _DesktopSidebar extends StatelessWidget {
   const _DesktopSidebar({
     super.key,
     required this.currentTab,
+    required this.directory,
+    required this.selected,
+    required this.onSelectDevice,
     required this.account,
     required this.themeMode,
     required this.footerOnline,
@@ -434,6 +529,9 @@ class _DesktopSidebar extends StatelessWidget {
   });
 
   final YqNavTab currentTab;
+  final DeviceListIndex? directory;
+  final YqDeviceItem? selected;
+  final ValueChanged<YqDeviceItem?> onSelectDevice;
   final YqAccountState account;
   final ThemeMode themeMode;
   final bool footerOnline;
@@ -490,39 +588,37 @@ class _DesktopSidebar extends StatelessWidget {
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Row(
-                                children: [
-                                  const YqBrandMark(
-                                    key: Key('sidebar_brand_mark'),
-                                    size: 36,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      'YQdesk',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: p.textPrimary,
-                                        fontSize: 20,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: -0.4,
-                                      ),
-                                    ),
-                                  ),
-                                ],
+                              const Padding(
+                                padding: EdgeInsets.symmetric(vertical: 2),
+                                child: YqBrandLogo(
+                                  key: Key('sidebar_brand_mark'),
+                                ),
                               ),
                               const SizedBox(height: 22),
-                              ...YqNavTab.values.map(
-                                (tab) => Padding(
+                              for (final tab in const [
+                                YqNavTab.devices,
+                                YqNavTab.assist,
+                                YqNavTab.gnb,
+                                YqNavTab.settings,
+                              ]) ...[
+                                Padding(
                                   padding: const EdgeInsets.only(bottom: 6),
                                   child: _SidebarNavItem(
                                     tab: tab,
-                                    selected: tab == currentTab,
+                                    selected:
+                                        tab == currentTab && selected == null,
                                     onTap: () => onSelectTab(tab),
                                   ),
                                 ),
-                              ),
+                                if (tab == YqNavTab.devices &&
+                                    directory != null &&
+                                    directory!.rows.isNotEmpty)
+                                  DeviceSidebarList(
+                                    index: directory!,
+                                    selected: selected,
+                                    onSelect: onSelectDevice,
+                                  ),
+                              ],
                             ],
                           ),
                           Column(

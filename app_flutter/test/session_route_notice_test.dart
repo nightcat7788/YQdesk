@@ -39,21 +39,35 @@ void main() {
     final bridge = await _open(tester, live, size: const Size(1280, 780));
     final stage = find.byKey(const Key('touch_trackpad_layer'));
     final canvas = tester.widget(stage);
-    final metric = find.byKey(const Key('hud_ball_metric'));
-    final ball = tester.widget(metric);
-    bridge.setMockState(bridge.state.copyWith(session: live.copyWith(frameSeq: 99)));
+    final metric = find.byKey(const Key('session_monitor'));
+    final bar = tester.widget(metric);
+    bridge.setMockState(
+      bridge.state.copyWith(session: live.copyWith(frameSeq: 99)),
+    );
     await tester.pump();
     expect(tester.widget(stage), same(canvas));
-    expect(tester.widget(metric), same(ball));
+    expect(tester.widget(metric), same(bar));
     expect(find.byKey(_notice), findsOneWidget);
-    await tester.tap(find.byKey(const Key('hud_floating_ball')));
+    await tester.tap(find.byKey(const Key('session_controls')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('hud_menu_more')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('hud_net_details_toggle')));
     await tester.pumpAndSettle();
     expect(find.byKey(_notice), findsNothing);
     expect(find.byKey(const Key('hud_action_soft_keyboard')), findsNothing);
     expect(find.byKey(const Key('hud_latency_advice')), findsOneWidget);
-    expect(find.text('150 ms'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('hud_control_center')),
+        matching: find.text('150 ms'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: metric, matching: find.text('150 ms')),
+      findsOneWidget,
+    );
     bridge.setMockState(
       bridge.state.copyWith(
         session: live.copyWith(phase: YqSessionPhase.reconnecting),

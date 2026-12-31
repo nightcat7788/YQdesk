@@ -2,11 +2,20 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart'
+    show KeyEvent, KeyDownEvent, LogicalKeyboardKey;
 
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import 'display_readout.dart';
+import 'session_bar.dart';
+import 'session_trends.dart';
 import 'stream_viewport_controls.dart';
+
+part 'desktop_control_menu.dart';
 
 /// Shared by the expanded HUD, the mobile header and the reconnect banner.
 extension YqRouteStyle on YqSessionRoute {
@@ -40,16 +49,20 @@ extension _LiveNetwork on YqSessionState {
   }
 }
 
-/// Draggable magnetic floating ball + flat Level-1 control
-/// center + optional compact Network Details overlay rendered above the stream
-/// canvas.
+/// Windowed desktop session bar or compact floating controls.
 class YqStreamHud extends StatefulWidget {
   const YqStreamHud({
     super.key,
     required this.session,
+    this.desktopBarHeight = 0,
+    this.attemptId,
+    this.onSelectResolution,
+    this.displayRequest,
     required this.isFullscreen,
     this.isBorderless = false,
     this.viewportScale = 1.0,
+    this.nativePixels = false,
+    this.onSelectNativePixels,
     this.dropTarget = YqDropTarget.clipboard,
     required this.isFileDrawerOpen,
     this.isTerminalDrawerOpen = false,
@@ -61,6 +74,8 @@ class YqStreamHud extends StatefulWidget {
     this.isPortForwardDrawerOpen = false,
     this.activePortForwardCount = 0,
     required this.onSelectDisplay,
+    required this.onNextDisplay,
+    required this.onSessionShortcut,
     required this.onSelectQualityTier,
     this.onSelectColorMode,
     this.onSelectTargetFps,
@@ -83,6 +98,7 @@ class YqStreamHud extends StatefulWidget {
     required this.onSendShortcut,
     required this.onSendText,
     required this.onToggleFullscreen,
+    this.onDesktopPreview,
     this.onToggleBorderless,
     this.onSelectViewportScale,
     this.onSelectDropTarget,
@@ -93,9 +109,15 @@ class YqStreamHud extends StatefulWidget {
   });
 
   final YqSessionState session;
+  final double desktopBarHeight;
+  final Object? attemptId;
+  final void Function(int, int)? onSelectResolution;
+  final DisplayRequest? displayRequest;
   final bool isFullscreen;
   final bool isBorderless;
   final double viewportScale;
+  final bool nativePixels;
+  final VoidCallback? onSelectNativePixels;
   final YqDropTarget dropTarget;
   final bool isFileDrawerOpen;
   final bool isTerminalDrawerOpen;
@@ -107,6 +129,8 @@ class YqStreamHud extends StatefulWidget {
   final bool isPortForwardDrawerOpen;
   final int activePortForwardCount;
   final ValueChanged<Object> onSelectDisplay;
+  final VoidCallback onNextDisplay;
+  final bool Function(KeyEvent) onSessionShortcut;
   final ValueChanged<YqQualityTier> onSelectQualityTier;
   final ValueChanged<YqColorMode>? onSelectColorMode;
   final ValueChanged<int>? onSelectTargetFps;
@@ -126,9 +150,10 @@ class YqStreamHud extends StatefulWidget {
   final ValueChanged<bool> onToggleRemoteMute;
   final ValueChanged<bool> onToggleRelativeMouse;
   final ValueChanged<bool> onToggleClipboard;
-  final ValueChanged<String> onSendShortcut;
-  final ValueChanged<String> onSendText;
+  final Future<bool> Function(String) onSendShortcut;
+  final Future<bool> Function(String) onSendText;
   final VoidCallback onToggleFullscreen;
+  final VoidCallback? onDesktopPreview;
   final VoidCallback? onToggleBorderless;
   final ValueChanged<double>? onSelectViewportScale;
   final VoidCallback? onTriggerGnbHotUpgrade;
@@ -158,6 +183,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
   static const double _ballHeight = 38.0;
 
   bool _expanded = false;
+  SessionPane _pane = SessionPane.controls;
+  (SessionBarData, SessionPane?)? _lastBar;
+  DesktopSessionBar? _bar;
+  final _panelFocus = FocusNode(
+    debugLabel: 'DesktopSessionPanel',
+    skipTraversal: true,
+  );
   bool _showNetworkDetails = false;
   bool _showTextBar = false;
   bool _showShortcutsBar = false;
@@ -189,9 +221,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
   @override
   void didUpdateWidget(covariant YqStreamHud oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!oldWidget.session.relativeMouse &&
-        widget.session.relativeMouse &&
-        _expanded) {
+    final compacted =
+        oldWidget.desktopBarHeight > 0 && widget.desktopBarHeight == 0;
+    if ((compacted || widget.session.relativeMouse) && _expanded) {
+      _pane = SessionPane.controls;
+      if (!widget.session.relativeMouse) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_expanded) widget.onExpansionChanged?.call(false);
+        });
+      }
       _textFocusNode.unfocus();
       _expanded = false;
       _collapseEpoch++;
@@ -208,6 +246,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   @override
   void dispose() {
     _idleTimer?.cancel();
+    _panelFocus.dispose();
     _textFocusNode.removeListener(_handleTextFocus);
     _textFocusNode.dispose();
     _textController.dispose();
@@ -300,6 +339,21 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return '$fpsVal FPS · $rttVal';
   }
 
+  void _togglePane(SessionPane pane) {
+    if (_expanded && pane == _pane) {
+      _collapsePanel();
+      return;
+    }
+    _textFocusNode.unfocus();
+    _panelFocus.requestFocus();
+    setState(() {
+      _pane = pane;
+      _showTextBar = false;
+      _showShortcutsBar = false;
+    });
+    if (!_expanded) _expandPanel();
+  }
+
   void _expandPanel() {
     widget.onExpansionChanged?.call(true);
     _idleTimer?.cancel();
@@ -317,6 +371,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
     _textFocusNode.unfocus();
     setState(() {
       _expanded = false;
+      _pane = SessionPane.controls;
       _collapseEpoch++;
       _showTextBar = false;
       _showShortcutsBar = false;
@@ -327,148 +382,318 @@ class _YqStreamHudState extends State<YqStreamHud> {
     _scheduleIdleFade();
   }
 
-  void _submitText() {
+  Future<void> _submitText() async {
     final text = _textController.text;
     if (text.isEmpty) return;
-    widget.onSendText(text);
-    _textController.clear();
+    if (defaultTargetPlatform == TargetPlatform.macOS) _collapsePanel();
+    final sent = await widget.onSendText(text);
+    if (sent && mounted && _textController.text == text) {
+      _textController.clear();
+    }
+  }
+
+  Widget _buildDesktopBar(YqSessionState s, SessionPane? pane) {
+    final data = (
+      attemptId: widget.attemptId,
+      peerLabel: s.peerLabel,
+      live: s.phase == YqSessionPhase.connected,
+      desktopReadOnly: s.desktopReadOnly,
+      display: s.displays.where((d) => d.active).firstOrNull,
+      desktopSize: s.remoteDesktopSize,
+      sessionTime: s.sessionTime,
+      audioOn: s.audioOn,
+      rttMs: s.rttMs,
+      signal: s.signal,
+      fps: s.fps,
+      bitrateKbps: s.bitrateKbps,
+    );
+    if (_lastBar == (data, pane)) return _bar!;
+    _lastBar = (data, pane);
+    return _bar = DesktopSessionBar(
+      session: data,
+      active: pane,
+      onPane: _togglePane,
+      onDisconnect: () => widget.onRequestDisconnect(),
+      onToggleAudio:
+          defaultTargetPlatform == TargetPlatform.windows &&
+              s.phase == YqSessionPhase.connected
+          ? () => widget.onToggleAudio(!widget.session.audioOn)
+          : null,
+      onFullscreen: defaultTargetPlatform == TargetPlatform.macOS
+          ? null
+          : () => _openDesktopTool(widget.onToggleFullscreen),
+    );
+  }
+
+  void _openDesktopTool(VoidCallback action) {
+    if (_expanded &&
+        (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.macOS)) {
+      _collapsePanel();
+    }
+    action();
   }
 
   @override
   Widget build(BuildContext context) {
     final session = widget.session;
+    final barHeight = widget.desktopBarHeight;
+    final desktop = barHeight > 0;
+    final activePane = _expanded ? _pane : null;
+    final monitor = activePane == SessionPane.monitor;
+    return Focus(
+      focusNode: _panelFocus,
+      onKeyEvent: (_, event) {
+        if (desktop &&
+            _expanded &&
+            !_textFocusNode.hasFocus &&
+            widget.onSessionShortcut(event)) {
+          _collapsePanel();
+          return KeyEventResult.handled;
+        }
+        if (desktop &&
+            _expanded &&
+            event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.escape) {
+          _collapsePanel();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final viewport = Size(constraints.maxWidth, constraints.maxHeight);
+            final ballW = _effectiveBallWidth(session);
+            final defaultPos = Offset(
+              math.max(_edgeMargin, (viewport.width - ballW) / 2.0),
+              _edgeMargin,
+            );
+            final currentBall = _clampBall(
+              _ballPos ?? defaultPos,
+              viewport,
+              ballW,
+            );
 
-    return SafeArea(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-          final ballW = _effectiveBallWidth(session);
-          final defaultPos = Offset(
-            math.max(_edgeMargin, (viewport.width - ballW) / 2.0),
-            _edgeMargin,
-          );
-          final currentBall = _clampBall(
-            _ballPos ?? defaultPos,
-            viewport,
-            ballW,
-          );
+            final maxAllowedW = math.max(0.0, viewport.width - _edgeMargin * 2);
+            final panelW = math.min(540.0, maxAllowedW);
+            final basePanelH = switch (_selectedTab) {
+              _HudCategoryTab.all => panelW < 420.0 ? 735.0 : 560.0,
+              _HudCategoryTab.av => 295.0,
+              _HudCategoryTab.common => 200.0,
+              _HudCategoryTab.input => 260.0,
+              _HudCategoryTab.ops => 190.0,
+            };
+            final estimatedPanelH =
+                basePanelH +
+                (_showTextBar ? 56.0 : 0.0) +
+                (_showShortcutsBar ? 54.0 : 0.0);
+            final clampedEstH = math.min(
+              estimatedPanelH,
+              math.max(120.0, viewport.height - _edgeMargin * 2),
+            );
+            final maxPanelLeft = math.max(
+              _edgeMargin,
+              viewport.width - panelW - _edgeMargin,
+            );
+            final maxPanelTop = math.max(
+              _edgeMargin,
+              viewport.height - clampedEstH - _edgeMargin,
+            );
+            final panelLeft = desktop
+                ? maxPanelLeft
+                : (currentBall.dx + ballW / 2.0 - panelW / 2.0).clamp(
+                    _edgeMargin,
+                    maxPanelLeft,
+                  );
+            final panelTop = desktop
+                ? barHeight + 8
+                : currentBall.dy.clamp(_edgeMargin, maxPanelTop);
+            final availablePanelH = math.max(
+              0.0,
+              viewport.height - panelTop - _edgeMargin,
+            );
+            final bloomAlignment = desktop
+                ? Alignment.topRight
+                : _computeQuadrantAlignment(currentBall, viewport, ballW);
+            final disableAnimations =
+                MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 
-          final maxAllowedW = math.max(0.0, viewport.width - _edgeMargin * 2);
-          final panelW = math.min(540.0, maxAllowedW);
-          final basePanelH = switch (_selectedTab) {
-            _HudCategoryTab.all => panelW < 420.0 ? 735.0 : 560.0,
-            _HudCategoryTab.av => 295.0,
-            _HudCategoryTab.common => 200.0,
-            _HudCategoryTab.input => 260.0,
-            _HudCategoryTab.ops => 190.0,
-          };
-          final estimatedPanelH =
-              basePanelH +
-              (_showTextBar ? 56.0 : 0.0) +
-              (_showShortcutsBar ? 54.0 : 0.0);
-          final clampedEstH = math.min(
-            estimatedPanelH,
-            math.max(120.0, viewport.height - _edgeMargin * 2),
-          );
-          final maxPanelLeft = math.max(
-            _edgeMargin,
-            viewport.width - panelW - _edgeMargin,
-          );
-          final maxPanelTop = math.max(
-            _edgeMargin,
-            viewport.height - clampedEstH - _edgeMargin,
-          );
-          final panelLeft = (currentBall.dx + ballW / 2.0 - panelW / 2.0).clamp(
-            _edgeMargin,
-            maxPanelLeft,
-          );
-          final panelTop = currentBall.dy.clamp(_edgeMargin, maxPanelTop);
-          final availablePanelH = math.max(
-            0.0,
-            viewport.height - panelTop - _edgeMargin,
-          );
-          final bloomAlignment = _computeQuadrantAlignment(
-            currentBall,
-            viewport,
-            ballW,
-          );
-          final disableAnimations =
-              MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+            // Position Network Details card away from the ball when on the left.
+            final netCardOnRight = currentBall.dx < viewport.width * 0.35;
 
-          // Position Network Details card away from the ball when on the left.
-          final netCardOnRight = currentBall.dx < viewport.width * 0.35;
-
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              if (_showNetworkDetails && !_expanded)
-                Positioned(
-                  top: viewport.width < 760 ? 104 : _edgeMargin,
-                  left: netCardOnRight ? null : _edgeMargin,
-                  right: netCardOnRight ? _edgeMargin : null,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: maxAllowedW,
-                      maxHeight: math.max(0, viewport.height - 170),
-                    ),
-                    child: SingleChildScrollView(
-                      child: _buildNetworkDetails(session),
-                    ),
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                if (desktop) ...[
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: barHeight,
+                    child: _buildDesktopBar(session, activePane),
                   ),
-                ),
-              if (!_expanded)
-                AnimatedPositioned(
-                  key: const Key('hud_floating_ball_positioned'),
-                  duration: _isSnapping && !disableAnimations
-                      ? const Duration(milliseconds: 260)
-                      : Duration.zero,
-                  curve: Curves.easeOutBack,
-                  left: currentBall.dx,
-                  top: currentBall.dy,
-                  child: _buildFloatingBall(
-                    session,
-                    viewport,
-                    ballW,
-                    bloomAlignment: bloomAlignment,
-                    disableAnimations: disableAnimations,
-                  ),
-                )
-              else
-                Positioned(
-                  left: panelLeft,
-                  top: panelTop,
-                  width: panelW,
-                  child: TweenAnimationBuilder<double>(
-                    key: ValueKey<int>(_expandEpoch),
-                    tween: Tween<double>(begin: 0.0, end: 1.0),
-                    duration: disableAnimations
-                        ? Duration.zero
-                        : const Duration(milliseconds: 260),
-                    curve: Curves.easeOutBack,
-                    builder: (context, value, child) {
-                      final scale = 0.88 + 0.12 * value;
-                      final opacity = value.clamp(0.0, 1.0);
-                      return Opacity(
-                        opacity: opacity,
-                        child: Transform.scale(
-                          key: const Key('hud_control_center_bloom'),
-                          scale: scale,
-                          alignment: bloomAlignment,
-                          child: child,
+                  if (_expanded)
+                    Positioned.fill(
+                      top: barHeight,
+                      child: GestureDetector(
+                        onTap: _collapsePanel,
+                        behavior: HitTestBehavior.opaque,
+                        child: const ColoredBox(color: Color(0x33000000)),
+                      ),
+                    ),
+                  // Keep sampling across pane changes, including when minimized to the bar.
+                  Positioned(
+                    key: const Key('session_monitor_anchor'),
+                    top: panelTop,
+                    right: _edgeMargin,
+                    width: 396,
+                    child: SessionTrends(
+                      key: ValueKey(widget.attemptId),
+                      session: session,
+                      visible: monitor,
+                      panelBuilder: (chart) => ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: availablePanelH),
+                        child: SessionFlyout(
+                          key: const Key('session_monitor_panel'),
+                          icon: Icons.insights_rounded,
+                          title: '会话监控',
+                          onClose: _collapsePanel,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              if (session.phase == YqSessionPhase.connected)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 12),
+                                  child: Text(
+                                    [
+                                      session.resolvedLinkLabel,
+                                      '视频 ${session.currentVideoSize}',
+                                      session.qualityTier.label,
+                                    ].join('  ·  '),
+                                    style: TextStyle(
+                                      color: YqPalette.dark.textSecondary,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              chart,
+                            ],
+                          ),
                         ),
-                      );
-                    },
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(maxHeight: availablePanelH),
-                      child: SingleChildScrollView(
-                        child: _buildControlCenter(session),
                       ),
                     ),
                   ),
-                ),
-            ],
-          );
-        },
+                  if (activePane == SessionPane.displays)
+                    Positioned(
+                      left: _edgeMargin,
+                      top: panelTop,
+                      width: 400,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: availablePanelH),
+                        child: SessionFlyout(
+                          key: const Key('session_displays_panel'),
+                          icon: Icons.desktop_windows_outlined,
+                          title: '显示器与分辨率',
+                          onClose: _collapsePanel,
+                          child: SessionDisplaySettings(
+                            session: session,
+                            request: widget.displayRequest,
+                            onMonitor: () => _togglePane(SessionPane.monitor),
+                            onDisplay: widget.onSelectDisplay,
+                            onResolution: widget.onSelectResolution,
+                            onMode: widget.onSelectVirtualDisplayMode,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+                if (!desktop && _showNetworkDetails && !_expanded)
+                  Positioned(
+                    top: viewport.width < 760 ? 104 : _edgeMargin,
+                    left: netCardOnRight ? null : _edgeMargin,
+                    right: netCardOnRight ? _edgeMargin : null,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: maxAllowedW,
+                        maxHeight: math.max(0, viewport.height - 170),
+                      ),
+                      child: SingleChildScrollView(
+                        child: _buildNetworkDetails(session),
+                      ),
+                    ),
+                  ),
+                if (!_expanded && !desktop)
+                  AnimatedPositioned(
+                    key: const Key('hud_floating_ball_positioned'),
+                    duration: _isSnapping && !disableAnimations
+                        ? const Duration(milliseconds: 260)
+                        : Duration.zero,
+                    curve: Curves.easeOutBack,
+                    left: currentBall.dx,
+                    top: currentBall.dy,
+                    child: _buildFloatingBall(
+                      session,
+                      viewport,
+                      ballW,
+                      bloomAlignment: bloomAlignment,
+                      disableAnimations: disableAnimations,
+                    ),
+                  )
+                else if (desktop && activePane == SessionPane.controls)
+                  Positioned(
+                    top: panelTop,
+                    left: _edgeMargin,
+                    right: viewport.width >= 1040 ? 74 : 42,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: availablePanelH),
+                      child: _DesktopControlMenu(
+                        hud: widget,
+                        close: _collapsePanel,
+                        monitor: () => _togglePane(SessionPane.monitor),
+                        textFocus: _textFocusNode,
+                        textBar: (_) => _buildSendTextStrip(),
+                        shortcuts: (_) => _buildShortcutsStrip(),
+                      ),
+                    ),
+                  )
+                else if (activePane == SessionPane.controls)
+                  Positioned(
+                    left: panelLeft,
+                    top: panelTop,
+                    width: panelW,
+                    child: TweenAnimationBuilder<double>(
+                      key: ValueKey<int>(_expandEpoch),
+                      tween: Tween<double>(begin: 0.0, end: 1.0),
+                      duration: disableAnimations
+                          ? Duration.zero
+                          : const Duration(milliseconds: 260),
+                      curve: Curves.easeOutBack,
+                      builder: (context, value, child) {
+                        final scale = 0.88 + 0.12 * value;
+                        final opacity = value.clamp(0.0, 1.0);
+                        return Opacity(
+                          opacity: opacity,
+                          child: Transform.scale(
+                            key: const Key('hud_control_center_bloom'),
+                            scale: scale,
+                            alignment: bloomAlignment,
+                            child: child,
+                          ),
+                        );
+                      },
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: availablePanelH),
+                        child: SingleChildScrollView(
+                          child: _buildControlCenter(session),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -790,8 +1015,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
   Widget _buildControlCenter(YqSessionState session) {
     final activeTransfers = session.fileTransfer.activeTransferCount;
-    final privacyCanToggle = !session.readOnly && session.privacySupported;
-    final privacyTooltip = session.readOnly
+    final privacyCanToggle =
+        !session.desktopReadOnly && session.privacySupported;
+    final privacyTooltip = session.desktopReadOnly
         ? '仅观看模式下不可开启隐私屏'
         : (!session.privacySupported
               ? '远端设备暂不支持安全隐私屏'
@@ -895,11 +1121,11 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     const SizedBox(height: 4),
                     _buildOpsSection(session),
                   ],
-                  if (_showShortcutsBar && !session.readOnly) ...[
+                  if (_showShortcutsBar && !session.desktopReadOnly) ...[
                     const SizedBox(height: 8),
                     _buildShortcutsStrip(),
                   ],
-                  if (_showTextBar && !session.readOnly) ...[
+                  if (_showTextBar && !session.desktopReadOnly) ...[
                     const SizedBox(height: 8),
                     _buildSendTextStrip(),
                   ],
@@ -1064,7 +1290,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   const SizedBox(width: 5),
                   gnbIpChip,
                 ],
-                if (session.readOnly) ...[
+                if (session.desktopReadOnly) ...[
                   const SizedBox(width: 5),
                   const _HudBadge(label: '仅观看', color: YqTheme.primaryHover),
                 ],
@@ -1101,7 +1327,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         compact: compact,
                         onTap: widget.onTriggerGnbHotUpgrade!,
                       ),
-                    if (!session.readOnly &&
+                    if (!session.desktopReadOnly &&
                         widget.onToggleSoftKeyboard != null)
                       Semantics(
                         toggled: widget.softKeyboardOpen,
@@ -1129,6 +1355,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         () => _showNetworkDetails = !_showNetworkDetails,
                       ),
                     ),
+                    if (widget.onDesktopPreview != null)
+                      _TopIconBtn(
+                        key: const Key('hud_device_preview'),
+                        icon: Icons.preview_outlined,
+                        tooltip: '桌面预览',
+                        active: false,
+                        compact: compact,
+                        onTap: widget.onDesktopPreview!,
+                      ),
                     if (widget.onToggleBorderless != null && !compact)
                       _TopIconBtn(
                         key: const Key('hud_borderless_button'),
@@ -1138,22 +1373,27 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         tooltip: widget.isBorderless ? '恢复窗口标题栏' : '无边框沉浸窗口',
                         active: widget.isBorderless,
                         compact: compact,
-                        onTap: widget.onToggleBorderless!,
+                        onTap: () =>
+                            _openDesktopTool(widget.onToggleBorderless!),
                       ),
-                    _TopIconBtn(
-                      key: const Key('hud_fullscreen_button'),
-                      icon: widget.isFullscreen
-                          ? Icons.fullscreen_exit_rounded
-                          : Icons.fullscreen_rounded,
-                      tooltip: widget.isFullscreen ? '退出全屏' : '全屏模式',
-                      active: widget.isFullscreen,
-                      compact: compact,
-                      onTap: widget.onToggleFullscreen,
-                    ),
+                    if (defaultTargetPlatform != TargetPlatform.macOS)
+                      _TopIconBtn(
+                        key: const Key('hud_fullscreen_button'),
+                        icon: widget.isFullscreen
+                            ? Icons.fullscreen_exit_rounded
+                            : Icons.fullscreen_rounded,
+                        tooltip: widget.isFullscreen ? '退出全屏' : '全屏模式',
+                        active: widget.isFullscreen,
+                        compact: compact,
+                        onTap: () =>
+                            _openDesktopTool(widget.onToggleFullscreen),
+                      ),
                     _TopIconBtn(
                       key: const Key('hud_collapse_button'),
                       icon: Icons.close_fullscreen_rounded,
-                      tooltip: '收起为悬浮球',
+                      tooltip: widget.desktopBarHeight > 0
+                          ? '收起控制中心'
+                          : '收起为悬浮球',
                       active: false,
                       compact: compact,
                       onTap: _collapsePanel,
@@ -1171,7 +1411,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
   Widget _buildAvSection(YqSessionState session) {
     final hasMultiDisplay = session.displays.length > 1;
-    final resLabel = (session.width > 0 && session.height > 0)
+    final desktop =
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.macOS;
+    final resLabel = desktop
+        ? session.currentVideoSize
+        : (session.width > 0 && session.height > 0)
         ? '${session.width}×${session.height}'
         : (session.displays.isNotEmpty
               ? '${session.displays.first.width}×${session.displays.first.height}'
@@ -1297,13 +1542,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
               // v3 Phase 3 Virtual Display mode capsule (原屏 / 自适应 / 扩展副屏)
               Tooltip(
-                message: session.readOnly
+                message: session.desktopReadOnly
                     ? '仅观看模式下不可切换虚拟显示模式'
                     : (!session.virtualDisplaySupported
                           ? '远端设备暂不支持虚拟显示器协议'
                           : (session.remoteVddReady
                                 ? '远端虚拟显示器驱动已就绪：可切换原屏、自适应零黑边或无线扩展副屏'
-                                : '远端未检测到虚拟显示器驱动（自适应按物理安全模式匹配，扩展副屏将安全回退）')),
+                                : '远端虚拟显示驱动未就绪，请先调整本地缩放。')),
                 child: Container(
                   key: const Key('hud_vdisplay_switcher'),
                   padding: const EdgeInsets.all(2),
@@ -1321,7 +1566,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
                             label: mode.label,
                             selected: session.virtualDisplayMode == mode,
                             enabled:
-                                !session.readOnly &&
+                                session.phase == YqSessionPhase.connected &&
+                                !session.desktopReadOnly &&
                                 session.virtualDisplaySupported &&
                                 widget.onSelectVirtualDisplayMode != null,
                             onTap: () =>
@@ -1332,11 +1578,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   ),
                 ),
               ),
-
               // Stage 4A Color Mode (4:2:0 / 4:4:4真彩) & Target FPS (60/120/144 Hz)
               if (widget.onSelectColorMode != null)
                 Tooltip(
-                  message: session.readOnly
+                  message: session.desktopReadOnly
                       ? '仅观看模式下不可切换色彩采样'
                       : (session.colorSupported
                             ? '切换 YUV 4:2:0 与 4:4:4 真彩无损文字模式'
@@ -1358,7 +1603,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
                               label: mode.label,
                               selected: session.colorMode == mode,
                               enabled:
-                                  !session.readOnly && session.colorSupported,
+                                  !session.desktopReadOnly &&
+                                  session.colorSupported,
                               onTap: () => widget.onSelectColorMode!(mode),
                             ),
                           )
@@ -1369,7 +1615,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
               if (widget.onSelectTargetFps != null)
                 Tooltip(
-                  message: session.readOnly
+                  message: session.desktopReadOnly
                       ? '仅观看模式下不可切换目标帧率'
                       : (session.highFpsSupported
                             ? '设置远控目标刷新率档位'
@@ -1393,7 +1639,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
                                   session.targetFps == fps ||
                                   (session.targetFps == 0 && fps == 60),
                               enabled:
-                                  !session.readOnly && session.highFpsSupported,
+                                  !session.desktopReadOnly &&
+                                  session.highFpsSupported,
                               onTap: () => widget.onSelectTargetFps!(fps),
                             ),
                           )
@@ -1405,7 +1652,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   (MediaQuery.sizeOf(context).width >= 600.0 ||
                       _selectedTab == _HudCategoryTab.av))
                 Tooltip(
-                  message: '视口缩放镜（100%–300%，自动精准映射鼠标坐标）',
+                  message: widget.onSelectNativePixels == null
+                      ? '视口缩放镜（100%–300%，自动精准映射鼠标坐标）'
+                      : '原始像素 1:1 显示文字，可用方向按钮查看超出窗口的部分',
                   child: Container(
                     key: const Key('hud_zoom_row'),
                     padding: const EdgeInsets.all(2),
@@ -1414,63 +1663,83 @@ class _YqStreamHudState extends State<YqStreamHud> {
                       borderRadius: BorderRadius.circular(999),
                       border: Border.all(color: YqPalette.dark.border),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: kYqViewportZoomPresets
-                          .map((scale) {
-                            final pct = (scale * 100).round();
-                            final selected =
-                                (widget.viewportScale - scale).abs() < 0.05;
-                            return _QualityTierPill(
-                              key: Key('hud_zoom_$pct'),
-                              label: '$pct%',
-                              selected: selected,
+                    child: Wrap(
+                      children: [
+                        for (final scale in kYqViewportZoomPresets) ...[
+                          _QualityTierPill(
+                            key: Key('hud_zoom_${(scale * 100).round()}'),
+                            label:
+                                scale == 1 &&
+                                    widget.onSelectNativePixels != null
+                                ? '适应'
+                                : '${(scale * 100).round()}%',
+                            selected:
+                                !widget.nativePixels &&
+                                (widget.viewportScale - scale).abs() < 0.05,
+                            enabled: true,
+                            onTap: () => widget.onSelectViewportScale!(scale),
+                          ),
+                          if (scale == 1 && widget.onSelectNativePixels != null)
+                            _QualityTierPill(
+                              key: const Key('hud_zoom_native'),
+                              label: '原始 1:1',
+                              selected: widget.nativePixels,
                               enabled: true,
-                              onTap: () => widget.onSelectViewportScale!(scale),
-                            );
-                          })
-                          .toList(growable: false),
+                              onTap: widget.onSelectNativePixels!,
+                            ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
             ],
           ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: _ActionTile(
-                  key: const Key('hud_action_audio'),
-                  icon: session.audioOn
-                      ? Icons.volume_up_rounded
-                      : Icons.volume_off_rounded,
-                  label: '远程声音',
-                  active: session.audioOn,
-                  compactHorizontal: true,
-                  tooltip: session.audioOn ? '关闭远端声音回传' : '开启远端声音回传',
-                  onTap: () => widget.onToggleAudio(!session.audioOn),
+          if (desktop) ...[
+            const SizedBox(height: 8),
+            DisplayReadout(
+              session: session,
+              request: widget.displayRequest,
+              dark: true,
+            ),
+          ],
+          if (defaultTargetPlatform != TargetPlatform.macOS) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: _ActionTile(
+                    key: const Key('hud_action_audio'),
+                    icon: session.audioOn
+                        ? Icons.volume_up_rounded
+                        : Icons.volume_off_rounded,
+                    label: '远程声音',
+                    active: session.audioOn,
+                    compactHorizontal: true,
+                    tooltip: session.audioOn ? '关闭远端声音回传' : '开启远端声音回传',
+                    onTap: () => widget.onToggleAudio(!session.audioOn),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _ActionTile(
-                  key: const Key('hud_action_remote_mute'),
-                  icon: session.remoteMuted
-                      ? Icons.music_off_rounded
-                      : Icons.surround_sound_rounded,
-                  label: '被控静音',
-                  active: session.remoteMuted,
-                  compactHorizontal: true,
-                  tooltip: session.readOnly
-                      ? '仅观看模式下不可控制被控端静音'
-                      : (session.remoteMuted ? '取消被控端扬声器静音' : '静音被控端物理扬声器'),
-                  onTap: session.readOnly
-                      ? null
-                      : () => widget.onToggleRemoteMute(!session.remoteMuted),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: _ActionTile(
+                    key: const Key('hud_action_remote_mute'),
+                    icon: session.remoteMuted
+                        ? Icons.music_off_rounded
+                        : Icons.surround_sound_rounded,
+                    label: '被控静音',
+                    active: session.remoteMuted,
+                    compactHorizontal: true,
+                    tooltip: session.readOnly
+                        ? '仅观看模式下不可控制被控端静音'
+                        : (session.remoteMuted ? '取消被控端扬声器静音' : '静音被控端物理扬声器'),
+                    onTap: session.readOnly
+                        ? null
+                        : () => widget.onToggleRemoteMute(!session.remoteMuted),
+                  ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ],
       ),
     );
@@ -1492,7 +1761,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         badgeKey: const Key('hud_action_files_badge'),
         compactHorizontal: compact,
         tooltip: '打开双向文件管理器与传输队列',
-        onTap: widget.onToggleFileDrawer,
+        onTap: () => _openDesktopTool(widget.onToggleFileDrawer),
       ),
       (compact) => _ActionTile(
         key: const Key('hud_action_privacy'),
@@ -1523,8 +1792,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
         label: '发送文本',
         active: _showTextBar,
         compactHorizontal: compact,
-        tooltip: session.readOnly ? '仅观看模式下不可发送文本' : '直接向远端输入中文或密码文本',
-        onTap: session.readOnly
+        tooltip: session.desktopReadOnly ? '仅观看模式下不可发送文本' : '直接向远端输入中文或密码文本',
+        onTap: session.desktopReadOnly
             ? null
             : () => setState(() {
                 _showTextBar = !_showTextBar;
@@ -1570,8 +1839,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
         label: '系统热键',
         active: _showShortcutsBar,
         compactHorizontal: compact,
-        tooltip: session.readOnly ? '仅观看模式下不可发送系统热键' : '一键发送系统组合键',
-        onTap: session.readOnly
+        tooltip: session.desktopReadOnly ? '仅观看模式下不可发送系统热键' : '一键发送系统组合键',
+        onTap: session.desktopReadOnly
             ? null
             : () => setState(() => _showShortcutsBar = !_showShortcutsBar),
       ),
@@ -1582,10 +1851,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
         active: widget.isKeybarOpen,
         activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
-        tooltip: session.readOnly ? '仅观看模式下不可使用虚拟按键条' : '展开/收起底部悬浮修饰键与功能键条',
-        onTap: (session.readOnly || widget.onToggleVirtualKeybar == null)
+        tooltip: session.desktopReadOnly
+            ? '仅观看模式下不可使用虚拟按键条'
+            : '展开/收起底部悬浮修饰键与功能键条',
+        onTap: (session.desktopReadOnly || widget.onToggleVirtualKeybar == null)
             ? null
-            : widget.onToggleVirtualKeybar,
+            : () => _openDesktopTool(widget.onToggleVirtualKeybar!),
       ),
       (compact) => _ActionTile(
         key: const Key('hud_action_touch_mode'),
@@ -1612,33 +1883,34 @@ class _YqStreamHudState extends State<YqStreamHud> {
         active: session.macKeySwap,
         activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
-        tooltip: session.readOnly
+        tooltip: session.desktopReadOnly
             ? '仅观看模式下不可切换键位映射'
             : '跨系统键位映射：互换 Ctrl 与 Win/Cmd',
-        onTap: (session.readOnly || widget.onToggleMacKeySwap == null)
+        onTap: (session.desktopReadOnly || widget.onToggleMacKeySwap == null)
             ? null
             : () => widget.onToggleMacKeySwap!(!session.macKeySwap),
       ),
-      (compact) => _ActionTile(
-        key: const Key('hud_action_game_mouse'),
-        icon: Icons.sports_esports_rounded,
-        label: '游戏鼠标',
-        active: session.relativeMouse,
-        activeAccent: const Color(0xFFD1AB73),
-        compactHorizontal: compact,
-        tooltip: session.readOnly
-            ? '仅观看模式下不可启用游戏鼠标'
-            : '相对位移鼠标锁定（按 Ctrl+Alt+M 秒速解锁）',
-        onTap: session.readOnly
-            ? null
-            : () {
-                final nextEnabled = !session.relativeMouse;
-                if (nextEnabled) {
-                  _collapsePanel();
-                }
-                widget.onToggleRelativeMouse(nextEnabled);
-              },
-      ),
+      if (defaultTargetPlatform != TargetPlatform.macOS)
+        (compact) => _ActionTile(
+          key: const Key('hud_action_game_mouse'),
+          icon: Icons.sports_esports_rounded,
+          label: '游戏鼠标',
+          active: session.relativeMouse,
+          activeAccent: const Color(0xFFD1AB73),
+          compactHorizontal: compact,
+          tooltip: session.desktopReadOnly
+              ? '仅观看模式下不可启用游戏鼠标'
+              : '相对位移鼠标锁定（按 Ctrl+Alt+M 秒速解锁）',
+          onTap: session.desktopReadOnly
+              ? null
+              : () {
+                  final nextEnabled = !session.relativeMouse;
+                  if (nextEnabled) {
+                    _collapsePanel();
+                  }
+                  widget.onToggleRelativeMouse(nextEnabled);
+                },
+        ),
       (compact) => _ActionTile(
         key: const Key('hud_action_gamepad'),
         icon: Icons.gamepad_rounded,
@@ -1646,17 +1918,17 @@ class _YqStreamHudState extends State<YqStreamHud> {
         active: widget.isGamepadOpen || session.gamepadEnabled,
         activeAccent: YqTheme.emerald,
         compactHorizontal: compact,
-        tooltip: session.readOnly
+        tooltip: session.desktopReadOnly
             ? '仅观看模式下不可使用手柄透传'
             : (!session.gamepadSupported
                   ? '远端暂不支持 XInput 手柄'
                   : '打开虚拟 Xbox 手柄浮层与透传控制'),
         onTap:
-            (session.readOnly ||
+            (session.desktopReadOnly ||
                 !session.gamepadSupported ||
                 widget.onToggleGamepadOverlay == null)
             ? null
-            : widget.onToggleGamepadOverlay,
+            : () => _openDesktopTool(widget.onToggleGamepadOverlay!),
       ),
       (compact) => _ActionTile(
         key: const Key('hud_action_keymap'),
@@ -1665,12 +1937,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
         active: widget.isKeymapOpen,
         activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
-        tooltip: session.readOnly
+        tooltip: session.desktopReadOnly
             ? '仅观看模式下不可使用云键位映射'
             : '开启 FPS / MOBA / 办公云端键位映射浮层',
-        onTap: (session.readOnly || widget.onToggleKeymapOverlay == null)
+        onTap: (session.desktopReadOnly || widget.onToggleKeymapOverlay == null)
             ? null
-            : widget.onToggleKeymapOverlay,
+            : () => _openDesktopTool(widget.onToggleKeymapOverlay!),
       ),
       (compact) => _ActionTile(
         key: const Key('hud_action_macro'),
@@ -1679,10 +1951,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
         active: false,
         activeAccent: const Color(0xFFD48D91),
         compactHorizontal: compact,
-        tooltip: session.readOnly ? '仅观看模式下不可录制或执行快捷键宏' : '录制、管理并一键回放多键组合宏',
-        onTap: (session.readOnly || widget.onOpenMacroRecorder == null)
+        tooltip: session.desktopReadOnly
+            ? '仅观看模式下不可录制或执行快捷键宏'
+            : '录制、管理并一键回放多键组合宏',
+        onTap: (session.desktopReadOnly || widget.onOpenMacroRecorder == null)
             ? null
-            : widget.onOpenMacroRecorder,
+            : () => _openDesktopTool(widget.onOpenMacroRecorder!),
       ),
     ];
 
@@ -1706,7 +1980,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 !session.terminalSupported ||
                 widget.onToggleTerminalDrawer == null)
             ? null
-            : widget.onToggleTerminalDrawer,
+            : () => _openDesktopTool(widget.onToggleTerminalDrawer!),
       ),
       (compact) => _ActionTile(
         key: const Key('hud_action_port_forward'),
@@ -1726,7 +2000,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 !session.portForwardSupported ||
                 widget.onTogglePortForwardDrawer == null)
             ? null
-            : widget.onTogglePortForwardDrawer,
+            : () => _openDesktopTool(widget.onTogglePortForwardDrawer!),
       ),
       (compact) => _ActionTile(
         key: const Key('hud_action_wol'),
@@ -1806,7 +2080,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   fontWeight: FontWeight.w600,
                 ),
                 label: Text(entry.$2),
-                onPressed: () => widget.onSendShortcut(entry.$1),
+                onPressed: () {
+                  if (defaultTargetPlatform == TargetPlatform.macOS) {
+                    _collapsePanel();
+                  }
+                  widget.onSendShortcut(entry.$1);
+                },
               ),
             )
             .toList(growable: false),

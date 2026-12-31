@@ -230,7 +230,7 @@ void main() {
   });
 
   testWidgets(
-    'YqBrandMark renders assets/brand/yqdesk_icon.png cleanly and YqSectionCard renders 1px specular highlight in Light & Dark themes',
+    'Brand tile, horizontal logo and card highlight follow light and dark themes',
     (WidgetTester tester) async {
       for (final theme in [YqTheme.light(), YqTheme.dark()]) {
         await tester.pumpWidget(
@@ -241,7 +241,13 @@ void main() {
                 child: YqSectionCard(
                   title: 'Liquid Glass Card',
                   subtitle: 'Precision Industrial Surface',
-                  child: YqBrandMark(key: Key('test_brand_mark'), size: 42),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      YqBrandMark(key: Key('test_brand_mark'), size: 42),
+                      YqBrandLogo(),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -261,11 +267,22 @@ void main() {
         expect(imgFinder, findsOneWidget);
         final img = tester.widget<Image>(imgFinder);
         expect(img.image, isA<AssetImage>());
-        expect(
-          (img.image as AssetImage).assetName,
-          'assets/brand/yqdesk_icon.png',
-        );
+        final suffix = theme.brightness == Brightness.dark ? '_dark' : '';
+        final tileAsset = 'assets/brand/yqdesk_icon$suffix.png';
+        final logoAsset = 'assets/brand/yqdesk_logo$suffix.png';
+        expect((img.image as AssetImage).assetName, tileAsset);
         expect(img.errorBuilder, isNotNull);
+        final logo = tester.widget<Image>(
+          find.descendant(
+            of: find.byType(YqBrandLogo),
+            matching: find.byType(Image),
+          ),
+        );
+        expect(logo.semanticLabel, 'YQdesk');
+        expect((logo.image as AssetImage).assetName, logoAsset);
+        for (final asset in [tileAsset, logoAsset]) {
+          expect((await rootBundle.load(asset)).lengthInBytes, greaterThan(0));
+        }
 
         expect(
           find.byKey(const Key('section_card_specular_highlight')),

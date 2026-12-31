@@ -6,6 +6,8 @@ import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 import 'package:yqdesk_flutter/src/widgets/stream_viewport_controls.dart';
 
+import 'support/desktop_texture.dart';
+
 YqState _connectedState({
   YqQualityTier qualityTier = YqQualityTier.hd,
   List<YqDisplayInfo> displays = const [
@@ -32,6 +34,7 @@ YqState _connectedState({
     deviceId: '482910635',
     session: YqSessionState(
       phase: YqSessionPhase.connected,
+      frameSeq: 1,
       peerLabel: '工作站 (619 204 831)',
       signal: YqSignalLevel.good,
       width: 1920,
@@ -49,6 +52,7 @@ YqState _connectedState({
 }
 
 void main() {
+  setUp(mockDesktopTexture);
   test('computeZoomedVideoRect maps 200% zoom and clamps pan accurately', () {
     const base = Rect.fromLTWH(0, 100, 1280, 720);
     expect(computeZoomedVideoRect(base, 1.0, const Offset(50, 50)), base);

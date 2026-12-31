@@ -1134,6 +1134,7 @@ Future<YqCommandResult?> requestDeviceConnection(
   DeviceAccess access, {
   bool alwaysPrompt = false,
   bool viaGnb = false,
+  bool preview = false,
   bool headlessTerminal = false,
   bool headlessFiles = false,
   String permission = 'control',
@@ -1149,7 +1150,8 @@ Future<YqCommandResult?> requestDeviceConnection(
     return bridge.connect(
       target: access.target,
       code: code,
-      permission: permission,
+      permission: preview ? 'view' : permission,
+      preview: preview,
       headlessTerminal: headlessTerminal,
       headlessFiles: headlessFiles,
     );
@@ -1162,7 +1164,8 @@ Future<YqCommandResult?> requestDeviceConnection(
     builder: (_) => YqPasswordConnectDialog(
       device: access.device,
       lanMode: access.lan,
-      initialPermission: permission,
+      initialPermission: preview ? 'view' : permission,
+      preview: preview,
       headlessTerminal: headlessTerminal,
       headlessFiles: headlessFiles,
       onConnect: submit,
@@ -1183,6 +1186,7 @@ class YqPasswordConnectDialog extends StatefulWidget {
     this.headlessTerminal = false,
     this.headlessFiles = false,
     this.allowDirect = false,
+    this.preview = false,
     this.initialPermission = 'control',
   });
 
@@ -1192,6 +1196,7 @@ class YqPasswordConnectDialog extends StatefulWidget {
   final bool headlessTerminal;
   final bool headlessFiles;
   final bool allowDirect;
+  final bool preview;
   final String initialPermission;
 
   @override
@@ -1201,7 +1206,9 @@ class YqPasswordConnectDialog extends StatefulWidget {
 
 class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
   final TextEditingController _codeController = TextEditingController();
-  late String _permission = widget.initialPermission;
+  late String _permission = widget.preview || DeviceAccess.macViewOnly
+      ? 'view'
+      : widget.initialPermission;
   late bool _showCode;
   String _errorMessage = '';
 
@@ -1399,7 +1406,15 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
                   ),
                 ),
               ),
-              if (!widget.headlessTerminal && !widget.headlessFiles) ...[
+              if (widget.preview) ...[
+                const SizedBox(height: 12),
+                const Text('桌面预览仅请求观看权限。'),
+              ] else if (DeviceAccess.macViewOnly &&
+                  !widget.headlessTerminal &&
+                  !widget.headlessFiles) ...[
+                const SizedBox(height: 12),
+                const Text('Mac 主控当前仅支持观看。'),
+              ] else if (!widget.headlessTerminal && !widget.headlessFiles) ...[
                 const SizedBox(height: 12),
                 YqSegmentedPills<String>(
                   expand: true,

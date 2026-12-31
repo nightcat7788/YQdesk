@@ -360,7 +360,7 @@ class _YqQrConnectDialogState extends State<YqQrConnectDialog> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '手机扫码网页直连',
+                      '扫码获取设备号',
                       style: TextStyle(
                         color: p.textPrimary,
                         fontSize: 16,
@@ -405,7 +405,7 @@ class _YqQrConnectDialogState extends State<YqQrConnectDialog> {
                     border: Border.all(color: p.border),
                   ),
                   child: Text(
-                    '当前服务器链接超过二维码最大容量（${YqQrMatrix.maxUtf8Bytes} 字节），请直接复制下方直连链接在手机浏览器打开。',
+                    '当前服务器链接超过二维码最大容量（${YqQrMatrix.maxUtf8Bytes} 字节），请直接复制下方设备号链接。',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       color: p.textSecondary,
@@ -427,7 +427,7 @@ class _YqQrConnectDialogState extends State<YqQrConnectDialog> {
               ),
               const SizedBox(height: 6),
               Text(
-                '使用手机或浏览器扫码直达网页门户，将自动填入本机设备 ID；为防偷窥，二维码不含连接验证码。',
+                '扫码后复制设备号，在 YQdesk 客户端连接。二维码不含验证码。',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: p.textSecondary,
@@ -438,7 +438,10 @@ class _YqQrConnectDialogState extends State<YqQrConnectDialog> {
               const SizedBox(height: 10),
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
+                ),
                 decoration: BoxDecoration(
                   color: p.cardSubtleBg,
                   borderRadius: BorderRadius.circular(8),
@@ -467,7 +470,7 @@ class _YqQrConnectDialogState extends State<YqQrConnectDialog> {
                     _copied ? Icons.check_rounded : Icons.copy_rounded,
                     size: 16,
                   ),
-                  label: Text(_copied ? '已复制扫码直连链接' : '复制扫码直连链接'),
+                  label: Text(_copied ? '已复制设备号链接' : '复制设备号链接'),
                 ),
               ),
             ],

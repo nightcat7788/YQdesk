@@ -1,9 +1,11 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-preview="off">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>YQdesk · 免安装网页远控工作台</title>
+  <title>YQdesk · 设备目录</title>
+  <link rel="icon" type="image/svg+xml" sizes="any"
+        href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%3E%3Crect%20width='16'%20height='16'%20rx='3.5'%20fill='%23F6F9FD'/%3E%3Cg%20transform='translate(1%201)%20scale(.875)'%3E%3Cpath%20fill='%23346FBB'%20fill-rule='evenodd'%20d='M9.7%202H8Q6%202%205.3%203H3Q2%203%202%204V9Q2%2010%203%2010H8.4Q8.4%2012%206%2012H3Q0%2012%200%209V4Q0%201%203%201H7.5Q9%201%209.7%202Z'/%3E%3Cpath%20fill='%23147C78'%20fill-rule='evenodd'%20d='M5%209V6Q5%203%208%203H13Q16%203%2016%206V12Q16%2012.6%2015.7%2013.1L13.7%2011.1L15%2010L10.4%208.5L11.7%2013.2L12.65%2012L14.9%2014.3Q14%2015%2013%2015H8Q6%2015%205.5%2013H6Q9.2%2013%209.2%2010V7.3H14V6Q14%205%2013%205H8Q7%205%207%206V9Z'/%3E%3C/g%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #111214;
@@ -18,19 +20,19 @@
       --glass-strong: rgba(20, 21, 24, 0.94);
       --border: #2a2c32;
       --border-strong: #3f424b;
-      --border-hi: rgba(234, 88, 12, 0.56);
-      --accent: #ea580c;
-      --accent-hover: #f97316;
-      --accent-dark: #c2410c;
-      --primary: #ea580c;
-      --primary-hi: #f97316;
+      --border-hi: rgba(101, 141, 192, 0.56);
+      --accent: #385982;
+      --accent-hover: #466995;
+      --accent-dark: #304e70;
+      --primary: #385982;
+      --primary-hi: #466995;
       --ok: #10b981;
       --ok-hi: #34d399;
       --warn: #f59e0b;
       --danger: #ef4444;
       --text: #f4f4f5;
       --text-secondary: #a1a1aa;
-      --muted: #71717a;
+      --muted: #989fab;
       --mono: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
       --radius: 16px;
       --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 16px 40px rgba(0, 0, 0, 0.44);
@@ -39,8 +41,8 @@
     html, body {
       height: 100%;
       background:
-        radial-gradient(960px 500px at 14% -10%, rgba(234, 88, 12, 0.09), transparent 62%),
-        radial-gradient(760px 420px at 88% -8%, rgba(249, 115, 22, 0.045), transparent 58%),
+        radial-gradient(960px 500px at 14% -10%, rgba(101, 141, 192, 0.09), transparent 62%),
+        radial-gradient(760px 420px at 88% -8%, rgba(108, 146, 191, 0.045), transparent 58%),
         linear-gradient(180deg, var(--bg-1) 0%, var(--bg) 420px),
         var(--bg);
       background-attachment: fixed;
@@ -115,19 +117,7 @@
       font-size: 15.5px;
     }
     .brand-mark {
-      width: 32px;
-      height: 32px;
-      border-radius: 9px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
       flex-shrink: 0;
-      filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.45));
-    }
-    .brand-mark svg {
-      width: 32px;
-      height: 32px;
-      display: block;
     }
     .pill {
       display: inline-flex;
@@ -153,8 +143,8 @@
       background: rgba(43, 25, 14, 0.78);
     }
     .pill.view-badge {
-      color: #fdba74;
-      border-color: rgba(234, 88, 12, 0.48);
+      color: #bfd6f1;
+      border-color: rgba(101, 141, 192, 0.48);
       background: rgba(43, 25, 14, 0.82);
     }
     .dot {
@@ -212,13 +202,13 @@
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary {
       background: linear-gradient(180deg, var(--accent-hover) 0%, var(--accent) 100%);
-      border-color: rgba(251, 146, 60, 0.48);
+      border-color: rgba(133, 167, 209, 0.48);
       color: #ffffff;
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 4px 12px rgba(0, 0, 0, 0.46);
     }
     .btn-primary:hover:not(:disabled) {
-      background: linear-gradient(180deg, #fb923c 0%, var(--accent-hover) 100%);
-      border-color: rgba(253, 186, 116, 0.68);
+      background: linear-gradient(180deg, #4d719c 0%, var(--accent-hover) 100%);
+      border-color: rgba(166, 196, 232, 0.68);
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 16px rgba(0, 0, 0, 0.54);
     }
     .btn-danger {
@@ -268,7 +258,7 @@
     }
     .input:focus, .select:focus {
       border-color: var(--accent-hover);
-      box-shadow: 0 0 0 3px rgba(234, 88, 12, 0.18), inset 0 2px 4px rgba(0, 0, 0, 0.36);
+      box-shadow: 0 0 0 3px rgba(101, 141, 192, 0.18), inset 0 2px 4px rgba(0, 0, 0, 0.36);
     }
 
     /* Portal Dashboard Bento Layout */
@@ -288,7 +278,7 @@
     .banner {
       padding: 12px 16px;
       border-radius: 12px;
-      border: 1px solid rgba(249, 115, 22, 0.42);
+      border: 1px solid rgba(108, 146, 191, 0.42);
       background: rgba(38, 24, 14, 0.86);
       -webkit-backdrop-filter: blur(14px);
       backdrop-filter: blur(14px);
@@ -304,12 +294,12 @@
     }
     .grid-2 {
       display: grid;
-      grid-template-columns: 396px 1fr;
+      grid-template-columns: 360px minmax(0, 1fr);
       gap: 18px;
       align-items: stretch;
     }
     @media (max-width: 920px) {
-      .grid-2 { grid-template-columns: 1fr; }
+      .grid-2 { grid-template-columns: minmax(0, 1fr); }
     }
     .card {
       background: linear-gradient(180deg, rgba(31, 33, 38, 0.94) 0%, var(--card) 100%);
@@ -344,7 +334,7 @@
     }
     .device-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
       gap: 12px;
     }
     .dev-card {
@@ -539,7 +529,7 @@
       padding: 6px 12px;
       border-radius: 10px;
       background: rgba(23, 24, 27, 0.94);
-      border: 1px solid #ea580c;
+      border: 1px solid #385982;
       color: #f4f4f5;
       font-size: 13px;
       font-weight: 600;
@@ -558,7 +548,7 @@
       padding: 8px 14px;
       border-radius: 12px;
       background: rgba(23, 24, 27, 0.95);
-      border: 1px solid rgba(234, 88, 12, 0.72);
+      border: 1px solid rgba(101, 141, 192, 0.72);
       color: #f4f4f5;
       font-size: 12.5px;
       box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
@@ -577,65 +567,36 @@
         display: flex;
       }
     }
+    .card, .field, .hud-group, .dev-head > div, .brand { min-width: 0; overflow-wrap: anywhere; }
+    .brand { flex-wrap: wrap; }
+    .portal-wrap :is(input, select, button), .topbar button { max-width: 100%; min-height: 40px; }
+    :focus-visible { outline: 3px solid #a9ccff; outline-offset: 3px; }
+    .portal-wrap :focus { scroll-margin-block: 9rem; }
+    .dev-card { content-visibility: auto; contain-intrinsic-block-size: auto 116px; }
+    .grid-2 { align-items: start; }
+    #qrId { font-size: 1.3rem; letter-spacing: .05em; }
+    @media (max-width: 640px) {
+      .card { padding: 16px; }
+      .topbar { position: static; }
+      .portal-wrap :is(input, select, button), .topbar button { min-height: 44px; font-size: 16px !important; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .btn, .dev-card { transition: none; }
+      .btn:active:not(:disabled) { transform: none; }
+    }
   </style>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 36 36" width="32" height="32" fill="none">
-          <defs>
-            <linearGradient id="nbGlassBase" x1="4" y1="2" x2="32" y2="34" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#23252b" />
-              <stop offset="52%" stop-color="#17181b" />
-              <stop offset="100%" stop-color="#111214" />
-            </linearGradient>
-            <radialGradient id="nbGlassSheen" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(10 6) rotate(48) scale(22 18)">
-              <stop offset="0%" stop-color="#f97316" stop-opacity="0.22" />
-              <stop offset="100%" stop-color="#111214" stop-opacity="0" />
-            </radialGradient>
-            <linearGradient id="nbGlassRim" x1="6" y1="1.5" x2="30" y2="34.5" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
-              <stop offset="45%" stop-color="#ea580c" stop-opacity="0.34" />
-              <stop offset="100%" stop-color="#2a2c32" stop-opacity="0.92" />
-            </linearGradient>
-            <linearGradient id="nbRearScreen" x1="6.5" y1="8.2" x2="20.7" y2="18.4" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#f97316" stop-opacity="0.16" />
-              <stop offset="100%" stop-color="#1b1c20" stop-opacity="0.45" />
-            </linearGradient>
-            <linearGradient id="nbRearStroke" x1="6.5" y1="8.2" x2="20.7" y2="18.4" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#fdba74" stop-opacity="0.62" />
-              <stop offset="100%" stop-color="#52525b" stop-opacity="0.42" />
-            </linearGradient>
-            <linearGradient id="nbFrontScreen" x1="15.3" y1="16.8" x2="29.5" y2="27" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#23252b" stop-opacity="0.94" />
-              <stop offset="100%" stop-color="#141518" stop-opacity="0.96" />
-            </linearGradient>
-            <linearGradient id="nbFrontStroke" x1="15.3" y1="16.8" x2="29.5" y2="27" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#fb923c" stop-opacity="0.72" />
-              <stop offset="100%" stop-color="#3f424b" stop-opacity="0.68" />
-            </linearGradient>
-            <linearGradient id="nbLaserArc" x1="11.2" y1="14.6" x2="24.8" y2="20.8" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#fb923c" />
-              <stop offset="52%" stop-color="#ea580c" />
-              <stop offset="100%" stop-color="#10b981" />
-            </linearGradient>
-          </defs>
-          <path d="M18 1.2C31.1 1.2 34.8 4.9 34.8 18C34.8 31.1 31.1 34.8 18 34.8C4.9 34.8 1.2 31.1 1.2 18C1.2 4.9 4.9 1.2 18 1.2Z" fill="url(#nbGlassBase)" />
-          <path d="M18 1.2C31.1 1.2 34.8 4.9 34.8 18C34.8 31.1 31.1 34.8 18 34.8C4.9 34.8 1.2 31.1 1.2 18C1.2 4.9 4.9 1.2 18 1.2Z" fill="url(#nbGlassSheen)" stroke="url(#nbGlassRim)" stroke-width="1.15" />
-          <rect x="6.5" y="8.4" width="14" height="10" rx="2.3" fill="url(#nbRearScreen)" stroke="url(#nbRearStroke)" stroke-width="1.15" />
-          <line x1="8.9" y1="10.6" x2="14.2" y2="10.6" stroke="#fdba74" stroke-opacity="0.48" stroke-width="1" stroke-linecap="round" />
-          <rect x="15.5" y="17" width="14" height="10" rx="2.3" fill="url(#nbFrontScreen)" stroke="url(#nbFrontStroke)" stroke-width="1.2" />
-          <line x1="17.9" y1="19.2" x2="23.4" y2="19.2" stroke="#f4f4f5" stroke-opacity="0.38" stroke-width="1" stroke-linecap="round" />
-          <path d="M11.2 14.6C13.2 6.3 25.6 7.1 24.4 20.8" stroke="url(#nbLaserArc)" stroke-width="3.6" stroke-opacity="0.24" stroke-linecap="round" />
-          <path d="M11.2 14.6C13.2 6.3 25.6 7.1 24.4 20.8" stroke="url(#nbLaserArc)" stroke-width="1.85" stroke-linecap="round" />
-          <circle cx="11.2" cy="14.6" r="1.85" fill="#f97316" />
-          <circle cx="11.2" cy="14.6" r="0.78" fill="#fff7ed" />
-          <circle cx="24.4" cy="20.8" r="1.95" fill="#10b981" />
-          <circle cx="24.4" cy="20.8" r="0.82" fill="#ecfdf5" />
-        </svg>
-      </span>
-      <span id="topTitle">YQdesk 网页远控工作台</span>
+      <svg class="brand-mark" aria-hidden="true" viewBox="0 0 256 256" width="32" height="32">
+        <rect x="0" y="0" width="256" height="256" rx="56" fill="#162537"/>
+        <g transform="translate(29.45 41.5) scale(1.35)">
+          <path fill="#8CBCFA" fill-rule="evenodd" d="M89 16A24 24 0 0 0 66.37 0H25A25 25 0 0 0 0 25V75A25 25 0 0 0 25 100H62A21 21 0 0 0 83 79H30A9 9 0 0 1 21 70V30A9 9 0 0 1 30 21H57.875A31 31 0 0 1 75 16Z"/>
+          <path fill="#62D4C5" fill-rule="evenodd" d="M50 73V47A25 25 0 0 1 75 22H121A25 25 0 0 1 146 47V103A25 25 0 0 1 143.9 113.05L123.4 92.55L133 86L96 75L107 112L114.1 103L134.9 123.8A25 25 0 0 1 121 128H76A25 25 0 0 1 51.18 106H62A27 27 0 0 0 89 79V63H125V52A9 9 0 0 0 116 43H80A9 9 0 0 0 71 52V73Z"/>
+        </g>
+      </svg>
+      <span id="topTitle">YQdesk 设备目录</span>
       <span id="shareReadOnlyBadge" class="pill view-badge hidden">仅观看演示</span>
       <span id="shareCountdownPill" class="pill warn hidden">剩余 <span id="shareCountdownText" class="countdown mono-tabular">15:00</span></span>
     </div>
@@ -652,15 +613,19 @@
       当前浏览器上下文未开放原生 <strong>WebCodecs (VideoDecoder)</strong> 硬件解码接口。请通过
       <strong>HTTPS</strong> 域名或本机 <strong>http://localhost / 127.0.0.1</strong> 访问以开启超低延迟画面渲染（非安全 HTTP 下仍可使用“轻量终端”模式）。
     </div>
-    <div id="portalErrorBanner" class="banner error hidden"></div>
+    <div id="portalErrorBanner" role="alert" class="banner error hidden"></div>
 
     <div class="grid-2">
-      <!-- Left: Device ID + Verification Code Direct Connect -->
-      <section class="card">
-        <div>
-          <h2 class="card-title">设备 ID 快速远控</h2>
-          <p class="card-sub">免安装客户端，输入被控端 9 位设备 ID 与验证码即可在浏览器内直连。</p>
-        </div>
+      <section class="card" id="clientGuide">
+        <h2 class="card-title">用客户端连接</h2>
+        <p class="card-sub" id="routeHint">在 YQdesk 输入对方的 9 位设备号。同一局域网优先直连，异地连接请选择「GNB 跨网」。两条线路均不可用时会提示原因。</p>
+        <strong id="qrId" class="mono-tabular hidden"></strong>
+        <button id="copyQrId" type="button" class="btn btn-primary hidden">复制设备号</button>
+        <div id="copyStatus" role="status" class="card-sub"></div>
+      </section>
+      <section class="card hidden" id="previewPanel">
+        <h2 class="card-title">本机预览</h2>
+        <p class="card-sub">仅可预览本机回环地址上的设备。连接其他设备请使用 YQdesk 客户端。</p>
         <form id="quickConnectForm" class="field" style="gap: 13px;">
           <div class="field">
             <label for="quickShortId">远程设备 ID（9 位数字）</label>
@@ -668,7 +633,7 @@
           </div>
           <div class="field">
             <label for="quickCode">连接验证码 / 访问密码</label>
-            <input id="quickCode" class="input mono-tabular" type="password" autocomplete="off" placeholder="输入被控端临时验证码" />
+            <input id="quickCode" class="input mono-tabular" type="password" autocomplete="one-time-code" placeholder="输入被控端临时验证码" />
           </div>
           <div class="field">
             <label for="quickMode">连接模式</label>
@@ -678,7 +643,9 @@
               <option value="terminal">轻量终端（免画面低带宽运维）</option>
             </select>
           </div>
-          <button id="btnQuickConnect" class="btn btn-primary" type="submit" style="margin-top: 4px;">立即连接远程设备</button>
+          <div id="connectStatus" role="status" class="card-sub"></div>
+          <button id="cancelConnect" class="btn hidden" type="button">取消连接</button>
+          <button id="btnQuickConnect" class="btn btn-primary" type="submit" style="margin-top: 4px;">开始本机预览</button>
         </form>
       </section>
 
@@ -686,11 +653,11 @@
       <section class="card">
         <div class="wall-toolbar">
           <div>
-            <h2 class="card-title">账号设备墙</h2>
-            <p class="card-sub">登录自建目录账号，集中查看名下设备在线状态并一键发起网页远控。</p>
+            <h2 class="card-title">我的设备</h2>
+            <p class="card-sub">登录后可查看在线状态，复制设备号到 YQdesk 客户端连接。</p>
           </div>
           <div id="wallControls" class="hud-group hidden">
-            <input id="deviceSearchInput" class="input" type="search" placeholder="搜索设备名或 ID…" style="width: 190px; padding: 6px 11px; font-size: 13px;" />
+            <input id="deviceSearchInput" class="input" type="search" aria-label="搜索设备名或设备号" placeholder="搜索设备名或 ID…" style="width: 190px; padding: 6px 11px; font-size: 13px;" />
             <button id="btnRefreshDevices" class="btn btn-sm" type="button">刷新列表</button>
           </div>
         </div>
@@ -704,11 +671,11 @@
             <label for="loginPassword">账号密码</label>
             <input id="loginPassword" class="input" type="password" autocomplete="current-password" placeholder="输入密码" required />
           </div>
-          <button id="btnAccountLogin" class="btn btn-primary" type="submit">登录并拉取设备墙</button>
+          <button id="btnAccountLogin" class="btn btn-primary" type="submit">登录并查看设备</button>
         </form>
 
         <div id="deviceWallBox" class="hidden" style="display: flex; flex-direction: column; gap: 12px;">
-          <div id="deviceWallEmpty" class="card-sub hidden">当前账号下暂无已绑定设备。</div>
+          <div id="deviceWallEmpty" role="status" class="card-sub hidden">当前账号下暂无已绑定设备。</div>
           <div id="deviceGrid" class="device-grid"></div>
         </div>
       </section>
@@ -740,7 +707,6 @@
         </select>
         <button id="btnToggleAudio" class="btn btn-sm" type="button">声音: 关</button>
         <button id="btnSyncClipboard" class="btn btn-sm" type="button">同步剪贴板</button>
-        <button id="btnWebRtcUpgrade" class="btn btn-sm hidden" type="button">P2P 加速</button>
         <button id="btnSendTextPrompt" class="btn btn-sm" type="button">中文/文本</button>
         <button id="btnToggleTerminal" class="btn btn-sm" type="button">轻量终端</button>
         <button id="btnFullscreen" class="btn btn-sm" type="button">全屏</button>
@@ -830,6 +796,8 @@
         MetaLeft: [0x5B, true], MetaRight: [0x5C, true], ContextMenu: [0x5D, true]
       };
 
+      const localPreview = !new URLSearchParams(location.search).has('id') && document.documentElement.dataset.preview === 'local'
+        && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
       const hasWebCodecs = typeof window.VideoDecoder === 'function';
       const shareMatch = window.location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)\/?$/);
       const guestShareToken = shareMatch ? shareMatch[1] : null;
@@ -842,7 +810,7 @@
       let accountUser = sessionStorage.getItem('yq_web_account_user') || '';
       let cachedDevices = [];
 
-      let activeSession = null; // { id, secret, readOnly, isShare, expiresUnixMs, abortCtrl, decoder, decoderCodec, rttMs, width, height, fpsCount, fps, termOpen, audioOn, webrtcSupported, pc, dc }
+      let activeSession = null; // { id, secret, readOnly, isShare, expiresUnixMs, abortCtrl, decoder, decoderCodec, rttMs, width, height, fpsCount, fps, termOpen, audioOn }
       let countdownTimer = null;
       let pendingMove = null;
       let moveRafId = 0;
@@ -946,66 +914,12 @@
         }
       }
 
-      async function initiateWebRtcUpgrade() {
-        if (!activeSession || activeSession.readOnly || typeof window.RTCPeerConnection !== 'function') {
-          showWebToast('当前浏览器或会话不支持 WebRTC P2P 升级，继续使用低延迟 WebCodecs 通道');
-          return;
-        }
-        const sess = activeSession;
-        const btn = el('btnWebRtcUpgrade');
-        btn.disabled = true;
-        btn.textContent = 'P2P 探测中…';
-        try {
-          if (sess.pc) { try { sess.pc.close(); } catch (_) {} }
-          const pc = new RTCPeerConnection({
-            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-          });
-          sess.pc = pc;
-          const dc = pc.createDataChannel('yq-media', { ordered: false, maxRetransmits: 0 });
-          sess.dc = dc;
-          dc.onopen = () => {
-            btn.textContent = 'WebRTC P2P';
-            btn.disabled = false;
-            showWebToast('WebRTC P2P 直连通道已激活');
-          };
-          pc.onicecandidate = (ev) => {
-            if (ev.candidate && activeSession === sess) {
-              sendAction({ type: 'webrtc_signal', kind: 'ice', payload: JSON.stringify(ev.candidate) });
-            }
-          };
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          sendAction({ type: 'webrtc_signal', kind: 'offer', payload: offer.sdp || '' });
-        } catch (_) {
-          btn.disabled = false;
-          btn.textContent = 'P2P 加速';
-          showWebToast('WebRTC 初始化失败，已保持加密网关直通流');
-        }
-      }
-
-      async function handleRemoteWebRtcSignal(sess, meta) {
-        const btn = el('btnWebRtcUpgrade');
-        if (meta.kind === 'fallback') {
-          if (sess.pc) { try { sess.pc.close(); } catch (_) {} sess.pc = null; }
-          btn.disabled = false;
-          btn.textContent = 'WebCodecs 直通';
-          showWebToast('对端当前使用加密 QUIC/WebCodecs 直通通道，无需切换');
-          return;
-        }
-        if (!sess.pc) return;
-        try {
-          if (meta.kind === 'answer' && meta.payload) {
-            await sess.pc.setRemoteDescription({ type: 'answer', sdp: meta.payload });
-          } else if (meta.kind === 'ice' && meta.payload) {
-            await sess.pc.addIceCandidate(JSON.parse(meta.payload));
-          }
-        } catch (_) {}
-      }
-
       // Update WebCodecs status pill
       const codecPill = el('webcodecsPill');
-      if (hasWebCodecs) {
-        codecPill.textContent = 'WebCodecs 硬解就绪';
+      if (!localPreview) {
+        codecPill.classList.add('hidden');
+      } else if (hasWebCodecs) {
+        codecPill.textContent = '浏览器可解码';
         codecPill.className = 'pill ok';
       } else {
         codecPill.textContent = 'WebCodecs 需 HTTPS / localhost';
@@ -1064,9 +978,23 @@
         }
       }
 
+      let deviceCards = new Map();
+      let pendingConnect = null;
+      let devicesRevision = 0;
+
+      async function copyDeviceId(id) {
+        try {
+          await navigator.clipboard.writeText(id);
+          el('copyStatus').textContent = '已复制 ' + formatShortId(id) + '，请在客户端粘贴。';
+        } catch (_) {
+          el('copyStatus').textContent = '浏览器未允许复制，请手动输入 ' + formatShortId(id) + '。';
+        }
+      }
+
       function renderDeviceWall() {
         const grid = el('deviceGrid');
-        grid.replaceChildren();
+        const next = new Map();
+        const focused = grid.contains(document.activeElement) ? document.activeElement : null;
         const q = (el('deviceSearchInput').value || '').trim().toLowerCase();
         const filtered = cachedDevices.filter((d) => {
           if (!q) return true;
@@ -1075,9 +1003,16 @@
                  String(d.short_id || '').toLowerCase().includes(q) ||
                  String(d.hostname || '').toLowerCase().includes(q);
         });
+        el('deviceWallEmpty').textContent = q ? '没有匹配的设备，请更换关键词。' : '当前账号下暂无已绑定设备。';
         el('deviceWallEmpty').classList.toggle('hidden', filtered.length > 0);
 
         for (const dev of filtered) {
+          const key = JSON.stringify([dev.short_id, dev.alias, dev.name, dev.hostname, dev.platform, dev.online, dev.public_key]);
+          if (next.has(key)) continue;
+          if (deviceCards.has(key)) {
+            next.set(key, deviceCards.get(key));
+            continue;
+          }
           const card = document.createElement('div');
           card.className = 'dev-card';
 
@@ -1108,7 +1043,15 @@
 
           const actions = document.createElement('div');
           actions.className = 'dev-actions';
-          for (const [mode, label, primary] of [
+          if (!localPreview) {
+            const copy = document.createElement('button');
+            copy.type = 'button';
+            copy.className = 'btn btn-sm';
+            copy.textContent = '复制设备号';
+            copy.setAttribute('aria-label', '复制设备号 ' + formatShortId(dev.short_id));
+            copy.addEventListener('click', () => copyDeviceId(dev.short_id));
+            actions.appendChild(copy);
+          } else for (const [mode, label, primary] of [
             ['control', '网页远控', true],
             ['view', '仅观看', false],
             ['terminal', '轻量终端', false]
@@ -1116,7 +1059,9 @@
             const b = document.createElement('button');
             b.type = 'button';
             b.className = 'btn btn-sm' + (primary ? ' btn-primary' : '');
-            b.disabled = !dev.online;
+            b.dataset.online = String(Boolean(dev.online));
+            b.disabled = !dev.online || Boolean(pendingConnect);
+            b.setAttribute('aria-label', label + ' ' + formatShortId(dev.short_id));
             b.textContent = label;
             b.addEventListener('click', () => promptAndConnectDevice(dev, mode));
             actions.appendChild(b);
@@ -1124,24 +1069,41 @@
 
           card.appendChild(head);
           card.appendChild(actions);
-          grid.appendChild(card);
+          next.set(key, card);
+        }
+        // Preserve the actual focused button on unchanged refreshes. Detach only
+        // removed rows and don't retain hidden accounts or obsolete targets.
+        for (const [key, node] of deviceCards) if (!next.has(key)) node.remove();
+        let cursor = grid.firstElementChild;
+        for (const card of next.values()) {
+          if (card !== cursor) grid.insertBefore(card, cursor);
+          cursor = card.nextElementSibling;
+        }
+        deviceCards = next;
+        if (focused && document.activeElement !== focused) {
+          (focused.isConnected ? focused : el('deviceSearchInput')).focus({ preventScroll: true });
         }
       }
 
-      async function promptAndConnectDevice(dev, mode) {
-        const displayName = dev.alias || dev.name || dev.hostname || dev.short_id;
-        const code = window.prompt('请输入设备「' + displayName + '」的连接验证码或访问密码（若被控端为免密询问可留空）：', '');
-        if (code === null) return;
-        await startNormalWebSession(dev.short_id, code, mode);
+      function promptAndConnectDevice(dev, mode) {
+        if (!localPreview || pendingConnect || activeSession || !dev.online) return;
+        el('quickShortId').value = formatShortId(dev.short_id);
+        el('quickMode').value = mode;
+        el('quickCode').value = '';
+        el('connectStatus').textContent = '已选择 ' + (dev.alias || dev.name || formatShortId(dev.short_id));
+        el('quickCode').focus();
       }
 
       async function fetchAccountDevices() {
         if (!accountToken) return;
+        const revision = ++devicesRevision;
         try {
           const resp = await fetch('/api/v1/account/devices', {
             headers: { 'X-YQ-Account': accountToken }
           });
+          if (revision !== devicesRevision) return;
           if (resp.status === 401) {
+            resetAccountView();
             accountToken = '';
             accountUser = '';
             sessionStorage.removeItem('yq_web_account_token');
@@ -1152,10 +1114,11 @@
           }
           if (!resp.ok) throw new Error('拉取设备列表失败 (' + resp.status + ')');
           const data = await resp.json();
+          if (revision !== devicesRevision) return;
           cachedDevices = Array.isArray(data.devices) ? data.devices : [];
           renderDeviceWall();
         } catch (err) {
-          showPortalError(err.message || '网络请求失败');
+          if (revision === devicesRevision) showPortalError(err.message || '网络请求失败');
         }
       }
 
@@ -1200,14 +1163,21 @@
         }
         accountToken = '';
         accountUser = '';
-        cachedDevices = [];
+        resetAccountView();
         sessionStorage.removeItem('yq_web_account_token');
         sessionStorage.removeItem('yq_web_account_user');
         syncAccountUi();
       });
 
       el('btnRefreshDevices').addEventListener('click', fetchAccountDevices);
-      el('deviceSearchInput').addEventListener('input', renderDeviceWall);
+      el('deviceSearchInput').addEventListener('input', (ev) => {
+        if (!ev.isComposing) renderDeviceWall();
+      });
+      el('deviceSearchInput').addEventListener('compositionend', renderDeviceWall);
+      el('quickShortId').addEventListener('input', () => {
+        el('quickCode').value = '';
+        el('connectStatus').textContent = '';
+      });
 
       el('quickConnectForm').addEventListener('submit', async (ev) => {
         ev.preventDefault();
@@ -1218,31 +1188,84 @@
       });
 
       // ---------------- Session Setup & Binary Stream ----------------
+      function setConnecting(attempt) {
+        pendingConnect = attempt;
+        const busy = Boolean(attempt);
+        for (const id of ['btnQuickConnect', 'quickShortId', 'quickMode', 'quickCode']) el(id).disabled = busy;
+        for (const btn of el('deviceGrid').querySelectorAll('[data-online]')) {
+          btn.disabled = busy || btn.dataset.online !== 'true';
+        }
+        el('connectStatus').textContent = busy ? '正在连接 ' + formatShortId(attempt.shortId) + '…' : '';
+        el('cancelConnect').classList.toggle('hidden', !busy);
+        if (busy) el('cancelConnect').focus();
+      }
+
+      function resetAccountView() {
+        devicesRevision++;
+        setConnecting(null);
+        cachedDevices = [];
+        el('deviceSearchInput').value = '';
+        el('quickCode').value = '';
+        el('quickShortId').value = '';
+        el('copyStatus').textContent = '';
+        renderDeviceWall();
+        if (activeSession) returnToPortal();
+      }
+
+      el('cancelConnect').addEventListener('click', () => {
+        setConnecting(null);
+        el('quickCode').focus();
+      });
+
+      function closeLateSession(data) {
+        if (!data.sessionId || !data.sessionSecret) return;
+        fetch('/api/v1/web/sessions/' + encodeURIComponent(data.sessionId) + '/close', {
+          method: 'POST', headers: { Authorization: 'Bearer ' + data.sessionSecret }, keepalive: true
+        }).catch(() => {});
+      }
+
       async function startNormalWebSession(shortId, code, mode) {
+        if (!localPreview || guestShareToken || pendingConnect || activeSession) return;
+        if (!/^\d{9}$/.test(shortId)) {
+          showPortalError('请输入 9 位数字设备号');
+          el('quickShortId').focus();
+          return;
+        }
+        const attempt = { shortId };
+        setConnecting(attempt);
         showPortalError('');
-        const btn = el('btnQuickConnect');
-        btn.disabled = true;
+        el('quickCode').value = '';
         try {
           const headers = { 'Content-Type': 'application/json' };
           if (accountToken) headers['X-YQ-Account'] = accountToken;
           const resp = await fetch('/api/v1/web/sessions', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ shortId, code, mode })
+            method: 'POST', headers, body: JSON.stringify({ shortId, code, mode })
           });
           const data = await resp.json().catch(() => ({}));
-          if (!resp.ok) {
-            throw new Error(data.error || ('建立远控会话失败 (' + resp.status + ')'));
+          if (!resp.ok || !data.sessionId || !data.sessionSecret) {
+            throw new Error(data.error || ('建立会话失败 (' + resp.status + ')'));
+          }
+          // A canceled POST can still create a server session. Consume the
+          // response so its bearer can close it, never reopen a stale view.
+          if (pendingConnect !== attempt) {
+            closeLateSession(data);
+            return;
           }
           enterWorkspace(data);
         } catch (err) {
-          showPortalError(err.message || '连接失败');
+          if (pendingConnect === attempt) showPortalError(err.message || '连接失败');
         } finally {
-          btn.disabled = false;
+          if (pendingConnect === attempt) {
+            setConnecting(null);
+            if (!activeSession) el('quickCode').focus();
+          }
         }
       }
 
       async function bootstrapGuestShare(token) {
+        if (!localPreview || pendingConnect || activeSession) return;
+        const attempt = { shortId: '本机演示' };
+        setConnecting(attempt);
         el('portalView').classList.add('hidden');
         el('workspaceView').classList.remove('hidden');
         el('shareReadOnlyBadge').classList.remove('hidden');
@@ -1251,11 +1274,13 @@
 
         try {
           const infoResp = await fetch('/api/v1/share/' + encodeURIComponent(token));
+          if (pendingConnect !== attempt) return;
           if (!infoResp.ok) {
             setOverlay(true, '分享链接不可用', '该 15 分钟分享链接不存在、已过期或已被主持人撤回。', false);
             return;
           }
           const info = await infoResp.json();
+          if (pendingConnect !== attempt) return;
           el('topTitle').textContent = (info.deviceName || '远程设备') + ' · 实时屏幕分享';
           el('peerNameLabel').textContent = info.deviceName || ('设备 ' + formatShortId(info.shortId));
           startCountdown(info.expiresUnixMs);
@@ -1264,13 +1289,19 @@
             method: 'POST'
           });
           const sessData = await sessResp.json().catch(() => ({}));
+          if (pendingConnect !== attempt) {
+            if (sessResp.ok) closeLateSession(sessData);
+            return;
+          }
           if (!sessResp.ok) {
             setOverlay(true, '无法接入分享画面', sessData.error || '被分享的设备当前不在线或分享已结束。', false);
             return;
           }
           enterWorkspace(sessData);
         } catch (err) {
-          setOverlay(true, '连接中断', err.message || '无法连接分享服务器', false);
+          if (pendingConnect === attempt) setOverlay(true, '连接中断', err.message || '无法连接分享服务器', false);
+        } finally {
+          if (pendingConnect === attempt) setConnecting(null);
         }
       }
 
@@ -1333,7 +1364,7 @@
 
         el('peerNameLabel').textContent = reply.deviceName || ('设备 ' + formatShortId(reply.shortId));
         const badge = el('sessionModeBadge');
-        badge.textContent = readOnly ? '仅观看模式' : (reply.headlessTerminal ? '轻量终端' : '远控控制中');
+        badge.textContent = '本机预览 · ' + (readOnly ? '仅观看' : (reply.headlessTerminal ? '终端' : '控制中'));
         badge.className = readOnly ? 'pill view-badge' : 'pill ok';
 
         if (reply.width > 0 && reply.height > 0) {
@@ -1541,24 +1572,13 @@
               if (Array.isArray(meta.displays)) {
                 renderDisplayOptions(sess, meta.displays);
               }
-              if (meta.webrtcSupported && !sess.readOnly && typeof window.RTCPeerConnection === 'function') {
-                sess.webrtcSupported = true;
-                el('btnWebRtcUpgrade').classList.remove('hidden');
-              }
               el('mobileTouchBar').classList.toggle('hidden', Boolean(sess.readOnly));
-            } else if (meta.type === 'capabilities') {
-              if (meta.webrtcSupported && !sess.readOnly && typeof window.RTCPeerConnection === 'function') {
-                sess.webrtcSupported = true;
-                el('btnWebRtcUpgrade').classList.remove('hidden');
-              }
             } else if (meta.type === 'audio') {
               sess.audioOn = Boolean(meta.enabled);
               updateAudioButtonUi(sess.audioOn);
               if (!sess.audioOn && meta.reason) {
                 showWebToast('远端声音不可用：' + meta.reason);
               }
-            } else if (meta.type === 'webrtc_signal') {
-              handleRemoteWebRtcSignal(sess, meta);
             } else if (meta.type === 'displays' && Array.isArray(meta.displays)) {
               renderDisplayOptions(sess, meta.displays);
             } else if (meta.type === 'stats') {
@@ -1656,11 +1676,7 @@
         if (s.decoder && s.decoder.state !== 'closed') {
           try { s.decoder.close(); } catch (_) {}
         }
-        if (s.pc) {
-          try { s.pc.close(); } catch (_) {}
-        }
         updateAudioButtonUi(false);
-        el('btnWebRtcUpgrade').classList.add('hidden');
         el('mobileTouchBar').classList.add('hidden');
         el('imePreeditPill').classList.add('hidden');
         if (notifyServer) {
@@ -1884,7 +1900,6 @@
 
       el('btnToggleAudio').addEventListener('click', toggleWebAudio);
       el('btnSyncClipboard').addEventListener('click', pushLocalClipboardToRemote);
-      el('btnWebRtcUpgrade').addEventListener('click', initiateWebRtcUpgrade);
       el('btnWebToastCopy').addEventListener('click', () => {
         if (pendingClipboardCopy && navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(pendingClipboardCopy).catch(() => {});
@@ -1975,6 +1990,7 @@
 
       el('btnDisconnect').addEventListener('click', () => {
         if (guestShareToken) {
+          setConnecting(null);
           endSessionLocal('您已离开屏幕分享演示');
         } else {
           returnToPortal();
@@ -1982,21 +1998,25 @@
       });
 
       el('btnOverlayBack').addEventListener('click', returnToPortal);
-      window.addEventListener('beforeunload', () => cleanupActiveSession(true));
+      window.addEventListener('pagehide', () => {
+        setConnecting(null);
+        cleanupActiveSession(true);
+      });
 
-      // Boot entrypoint (including QR quick-connect ?id=<digits>&mode=<mode> prefill)
-      if (guestShareToken) {
+      const qrId = (new URLSearchParams(location.search).get('id') || '').replace(/\s/g, '');
+      if (/^\d{9}$/.test(qrId)) {
+        el('qrId').textContent = formatShortId(qrId);
+        el('qrId').classList.remove('hidden');
+        el('copyQrId').classList.remove('hidden');
+        el('copyQrId').addEventListener('click', () => copyDeviceId(qrId));
+      }
+      if (localPreview && guestShareToken) {
         bootstrapGuestShare(guestShareToken);
       } else {
-        const params = new URLSearchParams(window.location.search);
-        const qrId = (params.get('id') || '').replace(/\D/g, '');
-        if (qrId.length === 9) {
-          el('quickShortId').value = formatShortId(qrId);
-          const qMode = params.get('mode');
-          if (qMode && ['control', 'view', 'terminal'].includes(qMode)) {
-            el('quickMode').value = qMode;
-          }
-          el('quickCode').focus();
+        if (guestShareToken) showPortalError('此网页无法验证观看线路。请联系对方，使用客户端的仅观看模式。');
+        if (localPreview && !qrId) {
+          el('previewPanel').classList.remove('hidden');
+          el('clientGuide').classList.add('hidden');
         }
         syncAccountUi();
         if (accountToken) fetchAccountDevices();

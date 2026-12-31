@@ -270,6 +270,20 @@ void YqVideoTextureBridge::HandleMethodCall(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const std::string& method = call.method_name();
 
+  if (method == "markHomeFrame") {
+    if (window_handle_ &&
+        ::GetEnvironmentVariableW(L"YQDESK_STARTUP_TIMINGS", nullptr, 0) &&
+        !::GetPropW(window_handle_, L"YQdesk.HomeFrameTicks")) {
+      LARGE_INTEGER ticks{};
+      if (::QueryPerformanceCounter(&ticks)) {
+        ::SetPropW(window_handle_, L"YQdesk.HomeFrameTicks",
+                   reinterpret_cast<HANDLE>(ticks.QuadPart));
+      }
+    }
+    result->Success();
+    return;
+  }
+
   if (method == "ensureTexture") {
     const int64_t texture_id = EnsureTextureRegistered();
     if (texture_id < 0) {

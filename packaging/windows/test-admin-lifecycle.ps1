@@ -211,14 +211,10 @@ function Invoke-LabLifecycle {
     $blockers = @(Get-LabCommonBlockers)
     if ($Phase -in 'Install','Preflight') { $blockers += @(Get-LabBlockers) }
     if ($Phase -ne 'Preflight') { Assert-LabTarget $TestMachine $env:COMPUTERNAME $blockers }
-    $current = Read-LocalPackage $OutputDir
-    $previous = Read-LocalPackage $PreviousDir
+    $current = Read-LabPackage $OutputDir
+    $previous = Read-LabPackage $PreviousDir -Previous
     Assert-UpgradePair $previous $current
-    $pins = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gnb-win64.json') -Raw | ConvertFrom-Json -AsHashtable
     foreach ($package in $current, $previous) {
-        foreach ($name in $pins.files.Keys) {
-            if ($package.Files["gnb/$name"] -cne $pins.files[$name]) { throw "Incorrect component $name" }
-        }
         foreach ($name in 'yq-service.exe','yq-cli.exe','yq_ffi.dll') {
             if (!$package.Files.ContainsKey($name)) { throw "Missing $name" }
         }

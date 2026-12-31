@@ -59,6 +59,50 @@ Future<YqFfiBridge> open(
 }
 
 void main() {
+  testWidgets(
+    'changing team address clears and masks a displayed registration code',
+    (tester) async {
+      final bridge = await open(tester);
+      await tap(tester, find.text('团队自建'));
+      final field = key('setup_registration');
+      await tester.enterText(key('setup_server_url'), 'https://team.example');
+      await tester.enterText(field, 'EXAMPLE');
+      expect(tester.widget<TextField>(field).obscureText, isTrue);
+      await tap(tester, key('setup_toggle_registration'));
+      expect(tester.widget<TextField>(field).obscureText, isFalse);
+      await tester.enterText(key('setup_server_url'), 'https://other.example');
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).obscureText, isTrue);
+      expect(value(tester, 'setup_registration'), isEmpty);
+      expect(bridge.state.needsAccessSetup, isTrue);
+      expect(bridge.state.allowRemote, isFalse);
+    },
+  );
+
+  testWidgets('system palette follows brightness without losing setup edits', (
+    tester,
+  ) async {
+    tester.binding.platformDispatcher.platformBrightnessTestValue =
+        Brightness.light;
+    addTearDown(
+      tester.binding.platformDispatcher.clearPlatformBrightnessTestValue,
+    );
+    final bridge = await open(
+      tester,
+      state: _newProfile.copyWith(themeMode: 'system'),
+    );
+    await tap(tester, find.text('团队自建'));
+    final field = key('setup_server_url');
+    await tester.enterText(field, 'https://team.example');
+    expect(Theme.of(tester.element(field)).brightness, Brightness.light);
+    tester.binding.platformDispatcher.platformBrightnessTestValue =
+        Brightness.dark;
+    await tester.pumpAndSettle();
+    expect(Theme.of(tester.element(field)).brightness, Brightness.dark);
+    expect(value(tester, 'setup_server_url'), 'https://team.example');
+    expect(bridge.state.needsAccessSetup, isTrue);
+  });
+
   test('build label stays aligned with the package manifest', () {
     final version = File('pubspec.yaml')
         .readAsLinesSync()

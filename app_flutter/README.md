@@ -17,7 +17,7 @@ app_flutter/
 │       ├── theme/yq_theme.dart           # 石板灰与雾白双主题、蓝灰主色及状态色、中文字体回退栈与等宽样式助手
 │       ├── screens/
 │       │   ├── home_shell.dart           # 响应式主框架（桌面悬浮胶囊侧导岛 Floating Capsule Rail + 顶部仪器状态栏 + 全局 Ctrl+K 速连快捷键 / 移动端底栏 + 一键三态主题切换）
-│       │   ├── assist_screen.dart        # 远程协助页（非对称 11:9 Bento 驾驶舱双主卡严格等高对齐、下沉式 ID 读数槽、智能粘贴拆分、15 分钟限时只读网页分享生成/复制/撤回胶囊、四态局域网发现与最近连接网格）
+│       │   ├── assist_screen.dart        # 远程协助页（非对称 11:9 Bento 驾驶舱双主卡严格等高对齐、下沉式 ID 读数槽、智能粘贴拆分、设备号二维码和本机只读预览、四态局域网发现与最近连接网格）
 │       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网与动态彩色标签筛选、硬件健康摘要、双高频按钮 +「⋯」更多菜单）
 │       │   ├── settings_screen.dart      # 二级设置页（本机信息含硬件健康状态 / 常规含 VDD 自动下载安装与 AI Agent Skill 集成 / 安全未保存提示 / 网络含五维「网络诊断」 / 关于）
 │       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、免画面后台文件双栏工作台、自适应虚拟屏/扩展副屏联动、原生中文 IME、键鼠捕获、远端锁鼠提示、拖拽挂载剪贴板与顶部四态同步胶囊）
@@ -94,6 +94,18 @@ app_flutter/
 
 ---
 
+## 我的设备与桌面预览
+
+0.5.0+26 的桌面侧栏常驻「我的设备」，最多显示 5 台远端设备。已登录且有绑定设备时，首页优先显示排序最靠前的远端绑定设备。手动开始操作后，后台发现的设备只更新列表。首次设置和连接修复仍优先显示。
+
+点击侧栏设备或桌面端设备卡片的名称即可打开概览。「全部设备」保留完整列表、检索和筛选。在概览按 Ctrl+F 可直接搜索完整列表。窄屏可从设备卡片的「⋯ → 设备概览」进入。
+
+- 选中设备时只显示本地绘制的默认封面。点击「桌面预览」才按现有授权流程请求只读连接。点击「进入桌面」则按原流程申请控制。
+- 收到首帧后显示实时画面。Windows 使用视频纹理的帧序号，Android 以 MediaCodec 向画面输出首帧为准。预览复用当前连接，不保存桌面截图。
+- 已进入远控时，从悬浮工具栏选择「桌面预览」可暂停本地键鼠输入。点击「显示远控窗口」回到原会话。只读会话仅提供「进入观看」，切换视图不会改变权限。
+
+---
+
 ## 设备彩色标签（Tags）分组与硬件健康摘要
 
 面向多设备运维场景提供轻量硬件健康画像与双主题柔和彩色标签分组过滤：
@@ -132,20 +144,16 @@ app_flutter/
 
 ---
 
-## 免安装 `WebCodecs` 浏览器远控工作台、15 分钟限时只读分享与公网安全防线
+## 0.5 网页设备目录与本机预览
 
-在自建 `yq-server` 单二进制内直接内嵌零客户端浏览器 `WebCodecs` 远控与轻量终端工作台，打通 `AssistScreen` 一键生成可随时撤回的 15 分钟只读屏幕分享链接（`/s/<share_token>`），并全面收口公网多租户安全防线：
+- 公网门户只提供设备查询与设备号复制。扫码链接仅携带设备号，连接验证码由对方另行提供。通过客户端连接，允许的线路为局域网直连和 GNB 跨网。
+- 仅当 HTTP 目录明确监听回环地址且未启用代理信任时，本机浏览器才可使用本机预览。服务端同时校验来源、请求头、设备身份和回环目标，禁用中继与 WebRTC 升级。页面通过同一个密码框确认目标，连接进行中可取消，过期响应会关闭对应会话。
+- Flutter 仅在目录为 http://127.0.0.1 且指向本机端口时提供只读预览入口。原有链接仍可撤回。只读会话禁止输入。公开部署需同时更新 yq-server 和客户端。
 
-- **`yq-server` 免安装 `WebCodecs` 浏览器远控工作台（`GET /`）**：
-  - **单二进制零构建依赖前端（`crates/yq-server/src/web/index.html`）**：支持账号登录拉取名下在线/离线设备墙、输入 9 位设备 ID + 验证码直连及内嵌轻量加密终端；前端采用浏览器原生 `WebCodecs` `VideoDecoder` 硬解 H.264 渲染至 `<canvas>`（非安全上下文自动展示清晰的 HTTPS / `localhost` 访问指引），配合 0ms CSS 硬件光标形态同步与 `requestAnimationFrame` 鼠标移动节流合并；HTML 响应附带 `CSP` / `X-Frame-Options: DENY` / `nosniff` / `no-store`，全篇采用 `createElement` + `textContent` 零 `innerHTML` 彻底阻断设备名与终端输出 XSS。
-  - **有界鉴权 QUIC-to-Web 网关（`crates/yq-server/src/web_portal.rs`）**：服务端托管临时 `iroh::Endpoint` + `ControllerSession`（全局 `Semaphore(32)` 并发会话上限、`45s` 空闲超时自动回收、每订阅者 `mpsc(32)` 有界队列背压丢 P 帧自动重请求关键帧）；`/api/v1/web/sessions/{sid}/{stream,action,ping,close}` 全路径强制校验 32 字节随机 `Bearer` 会话密钥（SHA-256 摘要常量时间比对，防止跨 `sid` 越权窥屏），经二进制分块流实时下推 H.264 视频帧、光标状态、分辨率变更与终端输出。
-- **15 分钟限时只读屏幕分享链接（`/s/<share_token>` 与 `AssistScreen` 一键生成/复制/撤回）**：
-  - **纯内存有界 `ShareRegistry`、`VIEW` 硬隔离与即时吊销（`crates/yq-server/src/share_api.rs`, `crates/yq-ffi/src/share_host.rs`）**：被控端经 Ed25519 `Signed` 签名请求 `POST /api/v1/share`（FFI `{"op": "share_create", "ttlSecs": 900}`，默认 `900s` = 15 分钟、上限 `3600s`）创建 24 字节随机 `share_token`（纯内存 `ShareRegistry` 上限 `4,096` 条，一次性 `temp_code` 手动 `Debug` 脱敏且**绝不落盘 SQLite**），返回 `<server_url>/s/<share_token>`；访客浏览器打开 `GET /s/<share_token>` 免安装免登录直看实时画面、`仅观看演示` 徽标与 `MM:SS` 倒计时，网关底层硬传 `permission::VIEW` 且不建立输入通道（`input = None`），`/action` 接口对分享/只读会话前置硬拒 `403 Forbidden`；被控端点击撤回（`POST /api/v1/share/revoke`，校验 `owner_device_id` 防跨设备越权撤回，FFI `{"op": "share_revoke"}`）、关闭“允许远程协助”、客户端退出或 TTL 到期时，立即经 `watch` 广播踢断全部在途访客流。
-  - **`AssistScreen` 本机限时网页分享交互**：本机被控卡片底部原位嵌入限时免安装网页分享区（映射 `YqState.share` / `YqShareLinkState`）：未激活时展示说明微字与「分享观看链接」按钮（`Key('assist_share_create_btn')`，`!allowRemote || share.busy` 自动禁用，未配置目录服务器时精确提示 `"请先在设置 › 网络配置目录服务器地址"`）；生效中渲染高亮胶囊卡片（`Key('assist_share_active_card')`），展示 `仅观看 · 剩余 X 分钟` 徽标、单行省略号 `shareUrl`、「复制链接」（`Key('assist_share_copy_btn')`，写入系统剪贴板并轻提示）与警示「撤回」（`Key('assist_share_revoke_btn')`），保持宽屏双主卡严格等高对齐与 `360x800` 窄屏零溢出。
 - **公网多租户安全防线收口（环回保护 / 流式帧上限 / IPv6 `/64` 限流与中继准入）**：
   - **端口转发默认环回保护与断连零泄漏（`crates/yq-core/src/tunnel/port_forward.rs`）**：被控端默认经 `tokio::net::lookup_host` 解析目标地址并强制校验候选地址非空且**全部** `SocketAddr::ip().is_loopback()`，随后直连已校验 `SocketAddr` 切片（彻底阻断 `169.254.169.254` 云元数据、内网网段探测与 DNS 重绑定 TOCTOU SSRF；保留显式策略入口 `run_controlled_port_forward_with_policy`），且活跃双向隧道绑定 `stop_rx.changed()` + `session.wait_closed()` 确保会话关闭立即断流零泄漏。
   - **视频帧与 `YUV 4:4:4` 流式有界内存保护（`protocol/frame.rs`, `media/{recv,yuv444}.rs`）**：多层联动拦截 `payload_len > 16 MiB`（`MAX_VIDEO_FRAME_BYTES`）与越界宽高（`1..=8192`），接收端以 `64 KiB`（`VIDEO_PAYLOAD_STREAM_INIT_CAP`）起步流式按块扩容杜绝 16B 伪造帧头触发一次性百兆内存预分配；`yuv444.rs` 在分配帧缓冲前校验最小字节数并以 `validate_dirty_rect` + `seen_tiles` 拦截越界与重复脏块。
-  - **IPv6 `/64` 前缀归一化限流与可选中继准入（`crates/yq-server/src/{auth,api,relay,main}.rs`）**：`RateLimitKey` 将 IPv4 按 `/32`、IPv4-mapped IPv6 还原 IPv4、原生 IPv6 按 `/64` 前缀归一化并施加 `<= 8,192` 条容量淘汰防 OOM，统一覆盖 `WrongCodeLimiter` 与 `/api/v1/lookup/{id}`、`/api/v1/devices/{id}` 每源限流；`yq-server` CLI 新增 `--restrict-relay`，开启后通过 `RestrictedRelayAccess` + RAII `EphemeralRelayKeyGuard` 仅放行已注册设备与活跃本机 Web 网关临时公钥接入内嵌中继。
+  - **IPv6 `/64` 前缀归一化限流与可选中继准入（`crates/yq-server/src/{auth,api,relay,main}.rs`）**：`RateLimitKey` 将 IPv4 按 `/32`、IPv4-mapped IPv6 还原 IPv4、原生 IPv6 按 `/64` 前缀归一化并施加 `<= 8,192` 条容量淘汰防 OOM，统一覆盖 `WrongCodeLimiter` 与 `/api/v1/lookup/{id}`、`/api/v1/devices/{id}` 每源限流；`yq-server` CLI 新增 `--restrict-relay`，开启后通过 `RestrictedRelayAccess` + RAII `EphemeralRelayKeyGuard` 校验已注册设备。0.5 的网页会话不使用该中继。
 
 ---
 

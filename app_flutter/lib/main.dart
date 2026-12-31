@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'src/bridge/yq_ffi_bridge.dart';
@@ -9,6 +12,7 @@ import 'src/theme/yq_theme.dart';
 import 'src/widgets/dialogs.dart';
 
 void main() {
+  YqFfiBridge.preloadWindowsImage();
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const YqDeskApp());
 }
@@ -24,7 +28,7 @@ class YqDeskApp extends StatefulWidget {
   final YqFfiBridge? bridge;
 
   /// A supplied bridge is caller-owned. A factory result is owned by the app.
-  final YqFfiBridge Function()? createBridge;
+  final FutureOr<YqFfiBridge> Function()? createBridge;
   final ThemeMode? initialThemeMode;
 
   @override
@@ -48,10 +52,14 @@ class _YqDeskAppState extends State<YqDeskApp> {
   late final YqFfiBridge _bridge;
   late final bool _ownsBridge;
   late ThemeMode _themeMode;
+  late final _lightTheme = YqTheme.light();
+  late final _darkTheme = YqTheme.dark();
   YqStartupFailure? _failure;
+  bool _ready = false;
   bool _retrying = false;
   bool _themeManuallySet = false;
   YqRepairDestination? _repair;
+  final _deviceSelection = HomeDeviceSelection();
   bool _lastSessionActive = false;
   bool _lastHasPrompt = false;
   bool _lastHasPinAlert = false;
@@ -61,21 +69,41 @@ class _YqDeskAppState extends State<YqDeskApp> {
     super.initState();
     _ownsBridge = widget.bridge == null;
     _themeMode = widget.initialThemeMode ?? ThemeMode.system;
-    _start();
+    unawaited(_start());
   }
 
-  void _start() {
+  Future<void> _start() async {
+    var deferred = false;
     try {
-      _bridge =
-          widget.bridge ?? widget.createBridge?.call() ?? YqFfiBridge.create();
+      final FutureOr<YqFfiBridge> pending =
+          widget.bridge ??
+          widget.createBridge?.call() ??
+          (Platform.isWindows
+              ? YqFfiBridge.createWindows(isActive: () => mounted)
+              : YqFfiBridge.create());
+      if (pending is Future<YqFfiBridge>) {
+        deferred = true;
+        final bridge = await pending;
+        if (!mounted) {
+          if (_ownsBridge) bridge.dispose();
+          return;
+        }
+        _bridge = bridge;
+      } else {
+        _bridge = pending;
+      }
+      _attachBridge();
     } on YqStartupFailure catch (failure) {
       _failure = failure;
-      return;
     } catch (_) {
       // Platform exceptions may include private paths and native arguments.
       _failure = YqStartupFailure.initializationFailed;
-      return;
+    } finally {
+      if (deferred && mounted && !_retrying) setState(() {});
     }
+  }
+
+  void _attachBridge() {
     _failure = null;
     _themeManuallySet = widget.initialThemeMode != null;
     _themeMode =
@@ -84,6 +112,14 @@ class _YqDeskAppState extends State<YqDeskApp> {
     _lastHasPrompt = _bridge.state.prompt != null;
     _lastHasPinAlert = _bridge.state.session.pinAlert != null;
     _bridge.addListener(_onBridgeChanged);
+    _ready = true;
+    if (Platform.isWindows &&
+        widget.bridge == null &&
+        widget.createBridge == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_bridge.videoTexture.markHomeFrame());
+      });
+    }
   }
 
   Future<void> _retry() async {
@@ -92,7 +128,8 @@ class _YqDeskAppState extends State<YqDeskApp> {
     // Paint the busy state before the synchronous FFI initialization.
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted) return;
-    _start();
+    await _start();
+    if (!mounted) return;
     setState(() => _retrying = false);
   }
 
@@ -113,7 +150,12 @@ class _YqDeskAppState extends State<YqDeskApp> {
 
     if (_lastSessionActive != isActive) {
       _lastSessionActive = isActive;
-      if (isActive) _repair = null;
+      if (isActive) {
+        _repair = null;
+      } else if (_bridge.startInDesktopPreview &&
+          !_deviceSelection.hasSelection) {
+        _repair ??= YqRepairDestination.devices;
+      }
       needsRebuild = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -145,7 +187,7 @@ class _YqDeskAppState extends State<YqDeskApp> {
 
   @override
   void dispose() {
-    if (_failure == null) {
+    if (_ready) {
       _bridge.removeListener(_onBridgeChanged);
       if (_ownsBridge) _bridge.dispose();
     }
@@ -154,21 +196,51 @@ class _YqDeskAppState extends State<YqDeskApp> {
 
   @override
   Widget build(BuildContext context) {
+    final dark =
+        _themeMode == ThemeMode.dark ||
+        (_themeMode == ThemeMode.system &&
+            MediaQuery.platformBrightnessOf(context) == Brightness.dark);
     final failure = _failure;
+    if (!_ready && failure == null) {
+      // Paint while mapping the DLL. Defer the navigator, theme generation,
+      // asset decode and setup controls until the access checks finish.
+      final palette = dark ? YqPalette.dark : YqPalette.light;
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: ColoredBox(
+          key: const Key('startup_pending'),
+          color: palette.canvasBg,
+          child: Center(
+            child: Text(
+              '正在启动 YQdesk…',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontFamily: YqTheme.uiFontFamily,
+                fontFamilyFallback: YqTheme.cjkFontFallback,
+                fontSize: 16,
+                color: palette.textPrimary,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     return MaterialApp(
       navigatorKey: _navigatorKey,
       title: 'YQdesk',
       debugShowCheckedModeBanner: false,
-      theme: YqTheme.light(),
-      darkTheme: YqTheme.dark(),
+      // Construct just the selected palette. System brightness changes
+      // rebuild this widget via MediaQuery and keep the navigator intact.
+      theme: dark ? _darkTheme : _lightTheme,
+      darkTheme: dark ? _darkTheme : null,
       themeMode: _themeMode,
-      home: failure == null
-          ? _buildHome()
-          : YqStartupErrorScreen(
+      home: failure != null
+          ? YqStartupErrorScreen(
               failure: failure,
               retrying: _retrying,
               onRetry: _retry,
-            ),
+            )
+          : _buildHome(),
     );
   }
 
@@ -186,6 +258,7 @@ class _YqDeskAppState extends State<YqDeskApp> {
           )
         : HomeShell(
             initialRepair: _repair,
+            deviceSelection: _deviceSelection,
             bridge: _bridge,
             themeMode: _themeMode,
             onThemeModeChanged: _handleThemeModeChanged,

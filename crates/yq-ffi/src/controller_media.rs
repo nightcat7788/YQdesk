@@ -1,72 +1,237 @@
-//! Windows video-receiver and audio-playback helpers extracted from
-//! `controller_host.rs` to keep every crate module comfortably below the
-//! 2,000-line ceiling.
+//! Shared desktop receiver lifecycle and Windows-specific video/audio helpers.
 
-#![cfg(windows)]
-
+#[cfg(any(windows, test))]
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
+#[cfg(windows)]
 use yq_core::audio::opus::OpusCodec;
-use yq_core::audio::recv::{AudioReceiverHandle, run_audio_receiver};
+use yq_core::audio::recv::AudioReceiverHandle;
+#[cfg(windows)]
+use yq_core::audio::recv::run_audio_receiver;
+#[cfg(windows)]
 use yq_core::clock::monotonic_ns;
-use yq_core::media::recv::{
-    ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_playback_receiver,
-};
+use yq_core::media::recv::ReceiverHandle;
+#[cfg(any(windows, test))]
+use yq_core::media::recv::{ReceiverConfig, run_playback_receiver};
+#[cfg(windows)]
 use yq_core::platform::{CodedFrame, Decoder, PlatformError, Presenter, VideoTexture};
+#[cfg(windows)]
 use yq_core::protocol::{AudioFormat, Codec, ControlMessage, FEATURE_AUDIO};
+#[cfg(windows)]
 use yq_core::transport::controller::ControllerSession;
+#[cfg(windows)]
 use yq_platform_windows::audio_playback::WasapiSink;
+#[cfg(windows)]
 use yq_platform_windows::flutter_present::FlutterDxgiPresenter;
+#[cfg(windows)]
 use yq_platform_windows::gpu::Gpu;
+#[cfg(windows)]
 use yq_platform_windows::media::controller_decoder_for;
 
-use crate::connection_trace::{FailureReason, MediaObserver, Stage};
-use crate::state::AppState;
+#[cfg(windows)]
+use crate::connection_trace::MediaObserver;
+use crate::connection_trace::{FailureReason, Stage};
+use crate::input_sink::LiveInputSink;
+use crate::state::{AppState, FrameStats, SessionSnapshot};
 use crate::video_surface::VideoSurfaceBridge;
 
 const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
+#[cfg(windows)]
 const AUDIO_REPLY_BOUND: Duration = Duration::from_secs(2);
 
+#[cfg(windows)]
 pub(crate) type StartedAudioReceiver = (
     AudioReceiverHandle,
     watch::Sender<bool>,
     watch::Sender<Option<u64>>,
 );
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn rebuild_windows_receiver(
-    gpu: &Gpu,
-    session: &Arc<ControllerSession>,
-    state: &Arc<AppState>,
-    codec: Codec,
-    width: u16,
-    height: u16,
-    receiver: &mut Option<ReceiverHandle>,
-    snapshot_rx: &mut Option<watch::Receiver<ReceiverSnapshot>>,
-) {
-    if let Some(old) = receiver.take() {
-        old.stop();
-        let _ = tokio::time::timeout(TEARDOWN_BOUND, old.join()).await;
+const RETRY_NOTICE: &str = "正在恢复画面…";
+const FAILURE_NOTICE: &str = "画面恢复失败，请重试画面或重新连接。";
+pub(crate) const SWITCH_TIMEOUT: &str = "切屏未确认，请重试画面或重新连接。";
+
+/// Hold input independently of video size while a new screen is being
+/// negotiated. A timeout can offer recovery, but cannot release input.
+#[derive(Default)]
+pub(crate) struct DisplayWait {
+    selected: Option<u8>,
+    virtual_requests: u32,
+    deadline: u64,
+}
+
+impl DisplayWait {
+    pub(crate) fn select(&mut self, id: u8, now: u64) {
+        self.selected = Some(id);
+        self.deadline = now.saturating_add(5_000_000_000);
     }
-    *snapshot_rx = None;
-    match build_windows_receiver(gpu, session, state, codec, width, height) {
-        Ok(new_recv) => {
-            *snapshot_rx = Some(new_recv.snapshot.clone());
-            *receiver = Some(new_recv);
+
+    pub(crate) fn resize(&mut self, now: u64) {
+        self.virtual_requests = self.virtual_requests.saturating_add(1);
+        self.deadline = now.saturating_add(5_000_000_000);
+    }
+
+    pub(crate) fn switched(&mut self, id: u8) {
+        if self.selected == Some(id) {
+            self.selected = None;
         }
-        Err(err) => {
-            state.trace_event(Stage::Unavailable, None, Some(FailureReason::DecodeFailed));
-            tracing::warn!(error = %err, width, height, ?codec, "重建主控端视频解码管线失败");
-        }
+    }
+
+    pub(crate) fn observed(&mut self) {
+        self.virtual_requests = self.virtual_requests.saturating_sub(1);
+    }
+
+    pub(crate) fn waiting(&self) -> bool {
+        self.selected.is_some() || self.virtual_requests > 0
+    }
+
+    pub(crate) fn timed_out(&self, now: u64) -> bool {
+        self.waiting() && now >= self.deadline
     }
 }
 
-struct BoxedDecoder(Box<dyn Decoder>, Option<MediaObserver>);
+impl FrameStats {
+    pub(crate) fn from_receiver(s: &yq_core::media::recv::ReceiverSnapshot) -> Self {
+        Self {
+            video_seq: s.latest_trace_ns,
+            capture_to_recv_p50_ns: s.capture_to_recv_p50_ns,
+            decode_p50_ns: s.decode_p50_ns,
+            render_p50_ns: s.render_p50_ns,
+            glass_to_glass_p50_ns: s.glass_to_glass_p50_ns,
+            capture_to_recv_samples: s.capture_to_recv_samples,
+            decode_samples: s.decode_samples,
+            render_samples: s.render_samples,
+            glass_to_glass_samples: s.glass_to_glass_samples,
+            ..Self::default()
+        }
+    }
 
+    pub(crate) fn clear_video(&mut self) {
+        *self = Self {
+            network_seq: self.network_seq,
+            ..Self::default()
+        };
+    }
+}
+
+/// A Windows sender can acknowledge an unpause *after* its first IDR has
+/// arrived. Only that first, prompt confirmation may reuse the receiver.
+#[derive(Default)]
+pub(crate) struct ResumeAck(Option<(u8, (u16, u16), u64)>);
+
+impl ResumeAck {
+    pub(crate) fn arm(&mut self, display: u8, size: (u16, u16), now_ns: u64) {
+        self.0 = Some((display, size, now_ns.saturating_add(3_000_000_000)));
+    }
+
+    pub(crate) fn consume(
+        &mut self,
+        display: u8,
+        size: (u16, u16),
+        now_ns: u64,
+        running: bool,
+    ) -> bool {
+        self.0.take().is_some_and(|(id, expected, deadline)| {
+            running && id == display && expected == size && now_ns <= deadline
+        })
+    }
+}
+
+/// Update first-frame readiness in the same snapshot as the display change.
+/// Keep the rest of the session (including active transfers) running.
+pub(crate) fn invalidate_desktop(session: &mut SessionSnapshot, input: &LiveInputSink) -> bool {
+    if session.headless_files || session.headless_terminal {
+        return false;
+    }
+    input.wait_for_frame(true);
+    #[cfg(target_os = "macos")]
+    {
+        // Revoke the old texture before publishing the new display selection.
+        crate::mac_controller::clear_active();
+        session.width = 0;
+        session.height = 0;
+    }
+    session.frame_seq = 0;
+    session.frame_stats.clear_video();
+    session.fps = 0;
+    session.bitrate_kbps = 0;
+    if session.notice == FAILURE_NOTICE {
+        session.notice = RETRY_NOTICE.to_owned();
+    }
+    true
+}
+
+pub(crate) fn report_video_failure(state: &AppState, err: &str) {
+    tracing::warn!(error = %err, "重建主控端视频解码管线失败");
+    state.update(|s| {
+        s.event(Stage::Unavailable, None, Some(FailureReason::DecodeFailed));
+        s.session.frame_seq = 0;
+        s.session.frame_stats.clear_video();
+        s.session.notice = FAILURE_NOTICE.to_owned();
+    });
+}
+
+pub(crate) fn accept_desktop_frame(
+    session: &mut SessionSnapshot,
+    input: &LiveInputSink,
+    (seq, width, height): (u64, u32, u32),
+) {
+    if session.phase == "connected"
+        && !session.headless_files
+        && !session.headless_terminal
+        && session.frame_seq == 0
+        && seq > 0
+        && width > 0
+        && height > 0
+    {
+        // A remote sender can restart at seq=0. Dart must distinguish a
+        // resumed desktop even if its poll missed the intervening zero.
+        #[cfg(target_os = "macos")]
+        let seq = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static RECEIPT: AtomicU64 = AtomicU64::new(1);
+            RECEIPT.fetch_add(1, Ordering::Relaxed).max(1)
+        };
+        session.frame_seq = seq;
+        if matches!(
+            session.notice.as_str(),
+            RETRY_NOTICE | FAILURE_NOTICE | SWITCH_TIMEOUT
+        ) {
+            session.notice.clear();
+        }
+        input.wait_for_frame(false);
+    }
+}
+
+/// Keep transfers and the terminal alive while discarding the video generation.
+pub(crate) async fn stop_desktop_receiver(receiver: &mut Option<ReceiverHandle>) {
+    let old = receiver.take();
+    if let Some(handle) = &old {
+        handle.stop();
+    }
+    VideoSurfaceBridge::global().clear_active();
+    if let Some(handle) = old {
+        let _ = tokio::time::timeout(TEARDOWN_BOUND, handle.join()).await;
+    }
+}
+
+pub(crate) async fn rebuild_desktop_receiver(
+    receiver: &mut Option<ReceiverHandle>,
+    build: impl FnOnce() -> Result<ReceiverHandle, String>,
+) -> Result<(), String> {
+    stop_desktop_receiver(receiver).await;
+    *receiver = Some(build()?);
+    Ok(())
+}
+
+#[cfg(windows)]
+struct BoxedDecoder(Box<dyn Decoder>, Option<MediaObserver>, u8);
+
+#[cfg(windows)]
 struct ObservedPresenter(FlutterDxgiPresenter, Option<MediaObserver>);
 
+#[cfg(windows)]
 impl Presenter for ObservedPresenter {
     fn present(&mut self, texture: &VideoTexture) -> Result<u64, PlatformError> {
         let submitted = self.0.present(texture)?;
@@ -81,7 +246,12 @@ impl Presenter for ObservedPresenter {
     }
 }
 
+#[cfg(windows)]
 impl Decoder for BoxedDecoder {
+    fn expected_display_id(&self) -> Option<u8> {
+        Some(self.2)
+    }
+
     fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
         self.0.decode(frame).inspect_err(|_| {
             if let Some(observer) = self.1.take() {
@@ -91,6 +261,7 @@ impl Decoder for BoxedDecoder {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn build_windows_receiver(
     gpu: &Gpu,
     session: &Arc<ControllerSession>,
@@ -98,6 +269,7 @@ pub(crate) fn build_windows_receiver(
     codec: Codec,
     width: u16,
     height: u16,
+    display_id: u8,
 ) -> Result<ReceiverHandle, String> {
     tracing::info!(?codec, width, height, "启动主控端视频解码管线");
     let decoder = controller_decoder_for(gpu, codec, width, height).map_err(|e| e.to_string())?;
@@ -106,7 +278,7 @@ pub(crate) fn build_windows_receiver(
         .map_err(|e| e.to_string())?;
     run_playback_receiver(
         Arc::clone(session),
-        BoxedDecoder(decoder, Some(MediaObserver::new(state))),
+        BoxedDecoder(decoder, Some(MediaObserver::new(state)), display_id),
         ObservedPresenter(presenter, Some(MediaObserver::new(state))),
         ReceiverConfig {
             expected_codec: Some(codec),
@@ -116,7 +288,7 @@ pub(crate) fn build_windows_receiver(
     .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn teardown_windows_session(
+pub(crate) async fn teardown_desktop_session(
     receiver: &mut Option<ReceiverHandle>,
     audio_handle: &mut Option<(AudioReceiverHandle, watch::Sender<bool>)>,
 ) {
@@ -130,6 +302,7 @@ pub(crate) async fn teardown_windows_session(
     }
 }
 
+#[cfg(windows)]
 pub(crate) async fn handle_audio_toggle_windows(
     session: &Arc<ControllerSession>,
     enabled: bool,
@@ -212,6 +385,7 @@ pub(crate) async fn handle_audio_toggle_windows(
     }
 }
 
+#[cfg(windows)]
 fn start_audio_receiver_windows(
     session: &Arc<ControllerSession>,
     format: AudioFormat,
@@ -230,4 +404,141 @@ fn start_audio_receiver_windows(
     )
     .map_err(|e| e.to_string())?;
     Ok((handle, en_tx, lat_tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yq_core::protocol::InputKind;
+    use yq_core::testutil::{FakeDecoder, FakePresenter, connected_pair};
+
+    #[test]
+    fn screen_wait_never_unlocks_on_wrong_display_timer_or_intermediate_report() {
+        let mut wait = DisplayWait::default();
+        wait.select(3, 10);
+        wait.switched(1);
+        wait.observed();
+        assert!(wait.waiting());
+        assert!(!wait.timed_out(5_000_000_009));
+        assert!(wait.timed_out(5_000_000_010));
+        assert!(wait.waiting());
+        wait.resize(100);
+        wait.resize(110);
+        wait.switched(3);
+        wait.observed();
+        assert!(wait.waiting());
+        wait.observed();
+        assert!(!wait.waiting());
+    }
+
+    #[tokio::test]
+    async fn failed_rebuild_keeps_the_session_and_blocks_input_until_retry_publishes() {
+        let (_remote, session) = connected_pair().await;
+        let build = || {
+            run_playback_receiver(
+                Arc::clone(&session),
+                FakeDecoder {
+                    delay: Duration::ZERO,
+                },
+                FakePresenter::default(),
+                ReceiverConfig::default(),
+            )
+            .map_err(|err| err.to_string())
+        };
+        let state = AppState::default();
+        let input = LiveInputSink::default();
+        let mut receiver = Some(build().unwrap());
+        state.update(|s| {
+            s.session.phase = "connected".into();
+            s.session.frame_seq = 71;
+            s.session.fps = 60;
+            s.session.file_supported = true;
+            assert!(invalidate_desktop(&mut s.session, &input));
+        });
+        let down = InputKind::KeyDown {
+            scan: 30,
+            extended: false,
+        };
+        assert!(!input.accepts(&down));
+        assert!(input.accepts(&InputKind::KeyUp {
+            scan: 30,
+            extended: false
+        }));
+        assert!(input.accepts(&InputKind::ReleaseAll));
+        assert_eq!(state.lock().session.frame_seq, 0);
+        assert_eq!(state.lock().session.fps, 0);
+        let err = rebuild_desktop_receiver(&mut receiver, || {
+            Err("simulated decoder initialization failure".into())
+        })
+        .await
+        .unwrap_err();
+        assert!(receiver.is_none());
+        report_video_failure(&state, &err);
+        assert_eq!(state.lock().session.phase, "connected");
+        assert_eq!(state.lock().session.notice, FAILURE_NOTICE);
+        assert!(state.lock().session.file_supported);
+        state.update(|s| {
+            assert!(invalidate_desktop(&mut s.session, &input));
+            assert_eq!(s.session.notice, RETRY_NOTICE);
+        });
+        rebuild_desktop_receiver(&mut receiver, build)
+            .await
+            .unwrap();
+        assert!(receiver.as_ref().unwrap().running());
+        state.update_hud(|s| {
+            accept_desktop_frame(&mut s.session, &input, (0, 1920, 1080));
+            assert_eq!(s.session.frame_seq, 0);
+            assert!(!input.accepts(&down));
+            accept_desktop_frame(&mut s.session, &input, (72, 1920, 1080));
+            #[cfg(windows)]
+            assert_eq!(s.session.frame_seq, 72);
+            #[cfg(target_os = "macos")]
+            assert_ne!(s.session.frame_seq, 0);
+            assert!(s.session.notice.is_empty());
+            // A synthetic receipt alone cannot open the native Mac input gate.
+            assert_eq!(input.accepts(&down), !cfg!(target_os = "macos"));
+        });
+        teardown_desktop_session(&mut receiver, &mut None).await;
+    }
+
+    #[test]
+    fn resume_confirmation_preserves_a_static_frame_only_once_on_the_same_receiver() {
+        let mut ack = ResumeAck::default();
+        let size = (1920, 1080);
+        for (id, dims, at, live, expected) in [
+            (2, size, 500, true, true),
+            (3, size, 500, true, false),
+            (2, (1280, 720), 500, true, false),
+            (2, size, 3_000_000_101, true, false),
+            (2, size, 500, false, false),
+        ] {
+            ack.arm(2, size, 100);
+            assert_eq!(ack.consume(id, dims, at, live), expected);
+            assert!(!ack.consume(2, size, at + 1, true));
+        }
+    }
+
+    #[test]
+    fn headless_sessions_defer_video_and_disconnected_sessions_ignore_late_frames() {
+        let input = LiveInputSink::default();
+        for (headless_files, headless_terminal) in [(true, false), (false, true)] {
+            let mut session = SessionSnapshot {
+                headless_files,
+                headless_terminal,
+                ..SessionSnapshot::default()
+            };
+            session.phase = "connected".into();
+            assert!(!invalidate_desktop(&mut session, &input));
+            accept_desktop_frame(&mut session, &input, (91, 800, 600));
+            assert_eq!(session.frame_seq, 0);
+        }
+        let mut session = SessionSnapshot {
+            phase: "reconnecting".into(),
+            ..SessionSnapshot::default()
+        };
+        assert!(invalidate_desktop(&mut session, &input));
+        accept_desktop_frame(&mut session, &input, (91, 800, 600));
+        assert_eq!(session.frame_seq, 0);
+        assert!(!input.accepts(&InputKind::MouseMove { x: 3, y: 4 }));
+    }
 }

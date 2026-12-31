@@ -438,6 +438,7 @@ mod tests {
     fn mark_service_stopped_flips_running_flag_in_tempdir() {
         let dir = tempfile::tempdir().unwrap();
         let initial = ServiceStatusFile {
+            bounded_gnb_probes: true,
             running: true,
             pid: 123,
             console_session_id: 1,

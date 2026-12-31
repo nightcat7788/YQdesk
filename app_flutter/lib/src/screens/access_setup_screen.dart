@@ -23,6 +23,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
   final _serverFocus = FocusNode();
   late _Directory _directory;
   bool _receive = false;
+  bool _showRegistration = false;
   String? _addressError;
   String? _saveError;
 
@@ -102,7 +103,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!wide) ...[_brand(p), const SizedBox(height: 22)],
+          if (!wide) ...[const YqBrandLogo(), const SizedBox(height: 22)],
           Text(
             '设置这台设备',
             style: TextStyle(
@@ -146,6 +147,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
                 MediaQuery.textScalerOf(context).scale(13) <= 17,
             onChanged: (value) => setState(() {
               _directory = value;
+              _showRegistration = false;
               _addressError = _saveError = null;
             }),
             options: const [
@@ -166,6 +168,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
               enableSuggestions: false,
               onChanged: (_) => setState(() {
                 _registration.clear();
+                _showRegistration = false;
                 _addressError = _saveError = null;
               }),
               decoration: InputDecoration(
@@ -180,15 +183,28 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
             TextField(
               key: const Key('setup_registration'),
               controller: _registration,
-              obscureText: true,
+              obscureText: !_showRegistration,
+              textInputAction: TextInputAction.next,
               autocorrect: false,
               enableSuggestions: false,
               onChanged: (_) {
                 if (_saveError != null) setState(() => _saveError = null);
               },
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: '团队注册码（可选）',
-                prefixIcon: Icon(Icons.key_rounded, size: 19),
+                prefixIcon: const Icon(Icons.key_rounded, size: 19),
+                suffixIcon: IconButton(
+                  key: const Key('setup_toggle_registration'),
+                  tooltip: _showRegistration ? '隐藏注册码' : '显示注册码',
+                  onPressed: () =>
+                      setState(() => _showRegistration = !_showRegistration),
+                  icon: Icon(
+                    _showRegistration
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                    size: 20,
+                  ),
+                ),
               ),
             ),
             const SizedBox(height: 10),
@@ -238,18 +254,10 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
             padding: EdgeInsets.all(inset),
             child: Container(
               constraints: BoxConstraints(maxWidth: wide ? 920 : 550),
-              clipBehavior: Clip.antiAlias,
               decoration: BoxDecoration(
                 color: p.cardBg,
                 border: Border.all(color: p.border),
                 borderRadius: BorderRadius.circular(20),
-                boxShadow: [
-                  BoxShadow(
-                    color: p.cardShadow,
-                    blurRadius: 36,
-                    offset: const Offset(0, 12),
-                  ),
-                ],
               ),
               child: wide
                   ? IntrinsicHeight(
@@ -269,23 +277,9 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
     );
   }
 
-  Widget _brand(YqPalette p) => Row(
-    children: [
-      const YqBrandMark(size: 32),
-      const SizedBox(width: 11),
-      Text(
-        'YQdesk',
-        style: TextStyle(
-          fontSize: 20,
-          fontWeight: FontWeight.w800,
-          color: p.textPrimary,
-        ),
-      ),
-    ],
-  );
-
   Widget _welcome(YqPalette p, bool dark) => DecoratedBox(
     decoration: BoxDecoration(
+      borderRadius: const BorderRadius.horizontal(left: Radius.circular(19)),
       gradient: LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
@@ -298,7 +292,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          _brand(p),
+          const YqBrandLogo(),
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 20),
             child: Center(
@@ -331,7 +325,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
                 ),
               ),
               const SizedBox(height: 8),
-              _detail('通过远程桌面、文件传输或终端提供协助。', p),
+              _detail('同一局域网优先直连，跨网使用 GNB。连接后可查看实际线路。', p),
             ],
           ),
         ],

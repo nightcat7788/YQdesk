@@ -5,7 +5,10 @@ import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 
+import 'support/desktop_texture.dart';
+
 void main() {
+  setUp(mockDesktopTexture);
   String? installMockClipboard() {
     String? copied;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -65,18 +68,9 @@ void main() {
       await tester.pumpWidget(YqDeskApp(bridge: bridge));
       await tester.pumpAndSettle();
 
-      expect(
-        find.byKey(const Key('headless_files_workbench')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const Key('file_local_breadcrumbs')),
-        findsOneWidget,
-      );
-      expect(
-        find.byKey(const Key('file_remote_breadcrumbs')),
-        findsOneWidget,
-      );
+      expect(find.byKey(const Key('headless_files_workbench')), findsOneWidget);
+      expect(find.byKey(const Key('file_local_breadcrumbs')), findsOneWidget);
+      expect(find.byKey(const Key('file_remote_breadcrumbs')), findsOneWidget);
 
       // 1. Double-click folder row enters subdirectory cleanly without duplicate RPC spam.
       final folderRow = find.descendant(
@@ -168,9 +162,7 @@ void main() {
 
       // Non-hovered transfer action pill remains directly clickable!
       bridge.clearMockInputLogs();
-      await tester.tap(
-        find.byKey(const Key('file_entry_transfer_架构说明.pdf')),
-      );
+      await tester.tap(find.byKey(const Key('file_entry_transfer_架构说明.pdf')));
       await tester.pumpAndSettle();
       expect(bridge.mockDispatchedCommands.last, {
         'op': 'file_send',
@@ -178,9 +170,7 @@ void main() {
       });
 
       // Clear filter button restores full list inside directory browser.
-      await tester.tap(
-        find.byKey(const Key('file_local_filter_clear_btn')),
-      );
+      await tester.tap(find.byKey(const Key('file_local_filter_clear_btn')));
       await tester.pumpAndSettle();
       final browserList = find.byKey(const Key('file_browser_list'));
       expect(
@@ -234,6 +224,7 @@ void main() {
         initialState: YqFfiBridge.mock().state.copyWith(
           session: YqSessionState(
             phase: YqSessionPhase.connected,
+            frameSeq: 1,
             peerLabel: '生产运维节点',
             width: 1920,
             height: 1080,
@@ -301,7 +292,8 @@ void main() {
       final outputScrollable = find.descendant(
         of: find.byKey(const Key('terminal_panel_drawer')),
         matching: find.byWidgetPredicate(
-          (w) => w is SingleChildScrollView && w.scrollDirection == Axis.vertical,
+          (w) =>
+              w is SingleChildScrollView && w.scrollDirection == Axis.vertical,
         ),
       );
       await tester.drag(outputScrollable, const Offset(0, 260));
@@ -314,10 +306,7 @@ void main() {
 
       await tester.tap(find.byKey(const Key('terminal_scroll_bottom_btn')));
       await tester.pumpAndSettle();
-      expect(
-        find.byKey(const Key('terminal_scroll_bottom_btn')),
-        findsNothing,
-      );
+      expect(find.byKey(const Key('terminal_scroll_bottom_btn')), findsNothing);
 
       // 5. Quick Clear capsule triggers terminal_clear.
       await tester.tap(find.byKey(const Key('terminal_quick_clear')));
@@ -381,15 +370,24 @@ void main() {
       await tester.tap(find.byKey(const Key('pf_preset_5432')));
       await tester.pumpAndSettle();
       expect(
-        tester.widget<TextField>(find.byKey(const Key('pf_name_field'))).controller?.text,
+        tester
+            .widget<TextField>(find.byKey(const Key('pf_name_field')))
+            .controller
+            ?.text,
         'Postgres 5432',
       );
       expect(
-        tester.widget<TextField>(find.byKey(const Key('pf_local_port_field'))).controller?.text,
+        tester
+            .widget<TextField>(find.byKey(const Key('pf_local_port_field')))
+            .controller
+            ?.text,
         '5432',
       );
       expect(
-        tester.widget<TextField>(find.byKey(const Key('pf_remote_port_field'))).controller?.text,
+        tester
+            .widget<TextField>(find.byKey(const Key('pf_remote_port_field')))
+            .controller
+            ?.text,
         '5432',
       );
 
@@ -487,7 +485,10 @@ void main() {
           await tester.pumpAndSettle();
 
           // 3. Live Desktop + TerminalPanel Drawer (HUD control center remains expanded)
-          if (find.byKey(const Key('hud_floating_ball')).evaluate().isNotEmpty) {
+          if (find
+              .byKey(const Key('hud_floating_ball'))
+              .evaluate()
+              .isNotEmpty) {
             await tester.tap(find.byKey(const Key('hud_floating_ball')));
             await tester.pumpAndSettle();
           }
@@ -502,7 +503,10 @@ void main() {
           await tester.pumpAndSettle();
 
           // 4. Live Desktop + PortForwardDrawer
-          if (find.byKey(const Key('hud_floating_ball')).evaluate().isNotEmpty) {
+          if (find
+              .byKey(const Key('hud_floating_ball'))
+              .evaluate()
+              .isNotEmpty) {
             await tester.tap(find.byKey(const Key('hud_floating_ball')));
             await tester.pumpAndSettle();
           }

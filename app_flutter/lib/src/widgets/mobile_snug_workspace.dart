@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import 'stream_hud.dart' show YqRouteStyle;
@@ -257,7 +258,7 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                               onTap: onCycleZoom,
                             ),
                           ),
-                          if (!session.readOnly) ...[
+                          if (!session.desktopReadOnly) ...[
                             if (onToggleSoftKeyboard != null)
                               Expanded(
                                 child: Semantics(

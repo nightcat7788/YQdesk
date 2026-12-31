@@ -102,6 +102,12 @@ install(CODE "
 install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
   DESTINATION "${INSTALL_BUNDLE_DATA_DIR}" COMPONENT Runtime)
 
+# A clean SDK build with no native hooks leaves native_assets/windows
+# empty. Ship the exact manifest for this build in both required locations.
+install(FILES "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}/NativeAssetsManifest.json"
+  DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" RENAME "native_assets.json"
+  CONFIGURATIONS Profile;Release COMPONENT Runtime)
+
 # Install the AOT library on non-Debug builds only.
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release

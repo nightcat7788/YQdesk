@@ -55,6 +55,10 @@ pub enum CongestionControl {
 }
 
 impl CongestionControl {
+    /// Interactive desktop endpoints share this policy with the synthetic
+    /// HD regression. Other QUIC users keep their own controller selection.
+    pub const DESKTOP: Self = Self::Cubic;
+
     /// The controller factory of this choice. `Delay` is
     /// [`super::cc_delay`]'s delay-based controller; the default remains
     /// CUBIC.

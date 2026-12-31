@@ -142,7 +142,13 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     widget.onCloseDrawer();
   }
 
+  bool get _composingCommand {
+    final range = _inputController.value.composing;
+    return range.isValid && !range.isCollapsed;
+  }
+
   void _submitCommand() {
+    if (_composingCommand) return;
     final cmd = _inputController.text;
     if (cmd.trim().isNotEmpty) {
       if (_history.isEmpty || _history.last != cmd) {
@@ -171,6 +177,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
   }
 
   KeyEventResult _handleHistoryKey(FocusNode node, KeyEvent event) {
+    if (_composingCommand) return KeyEventResult.ignored;
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
@@ -939,6 +946,11 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     vertical: 9,
                   ),
                 ),
+                // Default completion clears the composing range before
+                // onSubmitted. Preserve it until the IME commits the choice.
+                onEditingComplete: () {
+                  if (!_composingCommand) _inputFocusNode.unfocus();
+                },
                 onSubmitted: (_) => _submitCommand(),
               ),
             ),

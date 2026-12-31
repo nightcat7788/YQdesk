@@ -705,3 +705,46 @@ async fn account_login_and_register_reject_empty_credentials_400_without_burning
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarded_or_public_portal_cannot_create_or_control_sessions() {
+    in_timeout(async {
+        let (server, base, _dir) = start_server(false, None).await;
+        let client = Client::new();
+        let page = client
+            .get(format!("{base}/"))
+            .header("host", "directory.example")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(page.contains("data-preview=\"off\""));
+        assert!(!page.contains("RTCPeerConnection") && !page.contains("P2P 加速"));
+        assert!(page.contains("GNB 跨网") && page.contains("同一局域网优先直连"));
+        for path in [
+            "web/sessions",
+            "web/sessions/old/action",
+            "share",
+            "share/guest/session",
+        ] {
+            for (header, value) in [
+                ("host", "directory.example"),
+                ("x-forwarded-for", "192.0.2.1"),
+                ("origin", "https://directory.example"),
+            ] {
+                let response = client
+                    .post(format!("{base}{API_PREFIX}/{path}"))
+                    .header(header, value)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 403);
+                assert!(response.text().await.unwrap().contains("客户端"));
+            }
+        }
+        server.shutdown().await;
+    })
+    .await;
+}
