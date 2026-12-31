@@ -24,9 +24,9 @@ import '../widgets/port_forward_drawer.dart';
 import '../widgets/session_repair.dart';
 import '../widgets/stream_hud.dart';
 import '../widgets/stream_viewport_controls.dart';
-import '../widgets/viewport_minimap.dart';
 import '../widgets/terminal_panel.dart';
 import '../widgets/touch_trackpad_layer.dart';
+import '../widgets/viewport_minimap.dart';
 import '../widgets/virtual_keybar.dart';
 
 /// Full-bleed remote desktop streaming canvas with a native video `Texture`,
@@ -98,8 +98,7 @@ class _StreamScreenState extends State<StreamScreen>
   bool _isFullscreen = false;
   bool _isBorderless = false;
   double _viewportScale = 1.0;
-  Record? _nativePixelTarget;
-  bool get _nativePixels => _nativePixelTarget != null;
+  bool _nativePixels = false;
   Offset _viewportPan = Offset.zero;
   Record? _viewportTarget;
   bool _mapOpen = false;
@@ -191,7 +190,7 @@ class _StreamScreenState extends State<StreamScreen>
             isHeadless ||
             (_nativePixels && !_sharpText(session)) ||
             _viewportTarget != _pixelTarget(session))) {
-      _nativePixelTarget = null;
+      _nativePixels = false;
       _viewportTarget = null;
       _viewportScale = 1;
       _mapOpen = false;
@@ -199,8 +198,9 @@ class _StreamScreenState extends State<StreamScreen>
     }
     if (session.relativeMouse ||
         session.remoteCursorLocked ||
-        !widget.bridge.hasDesktopFrame)
+        !widget.bridge.hasDesktopFrame) {
       _mapOpen = false;
+    }
     if (becameConnected && _textureId == null) _resetTextureRetries();
     _syncTexture(session);
     _syncMacCanvas();
@@ -660,7 +660,7 @@ class _StreamScreenState extends State<StreamScreen>
       _viewportTarget = nativePixels || clamped > 1.001
           ? _pixelTarget(widget.bridge.state.session)
           : null;
-      _nativePixelTarget = nativePixels ? _viewportTarget : null;
+      _nativePixels = nativePixels;
       _mapOpen = false;
       _viewportScale = clamped;
       if (clamped <= 1.001) {

@@ -8,6 +8,7 @@ import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
 import 'package:yqdesk_flutter/src/widgets/stream_viewport_controls.dart';
 import 'package:yqdesk_flutter/src/widgets/touch_trackpad_layer.dart';
+import 'package:yqdesk_flutter/src/widgets/viewport_minimap.dart';
 
 import 'support/desktop_texture.dart';
 
@@ -64,6 +65,57 @@ void main() {
   final windows = TargetPlatformVariant.only(TargetPlatform.windows);
   final mapToggle = find.byKey(const Key('stream_minimap_toggle'));
   final map = find.byKey(const Key('stream_minimap'));
+  test('minimap reaches corners and center to within one decoded pixel', () {
+    for (final dpr in [1.0, 1.25, 1.5, 2.0]) {
+      for (final source in const [
+        Size(3840, 2160),
+        Size(5120, 720),
+        Size(1080, 3840),
+      ]) {
+        final canvas = const Size(1601, 901) / dpr;
+        for (final native in [true, false]) {
+          ViewportRegion region(Offset pan) => ViewportRegion(
+            canvas,
+            streamVideoLayout(
+              canvas: canvas,
+              source: source,
+              devicePixelRatio: dpr,
+              scale: native ? 1 : 2,
+              pan: pan,
+              sharpText: true,
+              nativePixels: native,
+            ).rect,
+          );
+          final start = region(Offset.zero);
+          expect(start.overflow, isTrue);
+          for (final target in const [
+            Offset.zero,
+            Offset(1, 0),
+            Offset(1, 1),
+            Offset(0, 1),
+            Offset(0.5, 0.5),
+          ]) {
+            final moved = region(start.panTo(target));
+            final rect = moved.visible;
+            final point = Offset(
+              rect.left + rect.width * target.dx,
+              rect.top + rect.height * target.dy,
+            );
+            expect(
+              (point.dx - target.dx).abs() * source.width,
+              lessThanOrEqualTo(1),
+            );
+            expect(
+              (point.dy - target.dy).abs() * source.height,
+              lessThanOrEqualTo(1),
+            );
+            if (!moved.horizontal) expect(moved.video.left, start.video.left);
+            if (!moved.vertical) expect(moved.video.top, start.video.top);
+          }
+        }
+      }
+    }
+  });
   Rect video(WidgetTester tester) => tester
       .widget<YqTouchTrackpadLayer>(find.byType(YqTouchTrackpadLayer))
       .videoRect;
@@ -322,6 +374,9 @@ void main() {
       await tester.pumpWidget(YqDeskApp(bridge: bridge));
       await tester.pumpAndSettle();
       await _selectNative(tester, narrow: true);
+      await tester.tap(mapToggle);
+      await tester.pumpAndSettle();
+      expect(map, findsOneWidget);
       expect(tester.getSize(find.byType(Texture)), const Size(3072, 1728));
       expect(find.byKey(const Key('stream_pan_up_btn')), findsOneWidget);
       bridge.setMockState(
@@ -344,6 +399,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.getSize(find.byType(Texture)), const Size(360, 202.5));
+      expect(map, findsNothing);
       expect(find.byKey(const Key('stream_zoom_pill')), findsNothing);
       expect(tester.takeException(), isNull);
     },
