@@ -71,6 +71,44 @@ fn dispatch(cmd: &Value) -> Value {
 }
 
 #[test]
+fn same_account_prompt_survives_legacy_security_edits_and_restart() {
+    use yq_core::settings::SettingsStore;
+
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let tmp = loopback_profile();
+    let path = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    let store = SettingsStore::open(tmp.path()).unwrap();
+    let mut legacy = store.load().unwrap();
+    legacy.auth_dual = true;
+    store.save(&legacy).unwrap();
+    unsafe { assert_eq!(yq_ffi_init(path.as_ptr()), 0) };
+    assert_eq!(get_state()["security"]["accountPromptOnly"], true);
+
+    // Older callers can change general authentication without opting out of confirmation.
+    let mut command = json!({
+        "op": "saveSecurity", "authCode": true, "authPrompt": true, "authDual": false,
+        "refreshMode": 2, "accountAutoTrust": true, "accountRequirePassword": false
+    });
+    assert_eq!(dispatch(&command)["ok"], true);
+    assert_eq!(store.load().unwrap().account_prompt_only, Some(true));
+    assert_eq!(get_state()["security"]["accountPromptOnly"], true);
+
+    command["authDual"] = json!(true);
+    command["accountPromptOnly"] = json!(false);
+    assert_eq!(dispatch(&command)["ok"], true);
+    assert_eq!(get_state()["security"]["accountPromptOnly"], false);
+    assert_eq!(store.load().unwrap().account_prompt_only, Some(false));
+    unsafe {
+        yq_ffi_shutdown();
+        assert_eq!(yq_ffi_init(path.as_ptr()), 0);
+    }
+    let state = get_state();
+    assert_eq!(state["security"]["authDual"], true);
+    assert_eq!(state["security"]["accountPromptOnly"], false);
+    unsafe { yq_ffi_shutdown() };
+}
+
+#[test]
 fn access_setup_survives_cancellation_directory_edits_and_both_explicit_choices() {
     use yq_core::settings::SettingsStore;
 
@@ -374,7 +412,7 @@ fn ffi_c_abi_exposes_r2_r3_schema_persists_crud_across_restart_and_guards_gamepa
 }
 
 #[test]
-fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
+fn read_only_session_refuses_file_media_and_gamepad_dispatch_synchronously() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use yq_core::protocol::{Codec, DisplayInfo, our_features};
@@ -469,6 +507,9 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
     assert!(!trace.to_string().contains("127.0.0.1"));
 
     for cmd in [
+        json!({ "op": "file_browse_remote", "path": "" }),
+        json!({ "op": "file_send", "paths": ["中文测试.txt"] }),
+        json!({ "op": "file_pull", "paths": ["中文测试.txt"] }),
         json!({ "op": "set_color_mode", "mode": "yuv444" }),
         json!({ "op": "set_target_fps", "fps": 120 }),
         json!({ "op": "set_gamepad_enabled", "enabled": true }),
@@ -544,6 +585,7 @@ fn account_c_abi_end_to_end_bind_rename_wol_sync_security_and_logout() {
     assert_eq!(init_state["account"]["statusKind"], "none");
     assert_eq!(init_state["security"]["accountAutoTrust"], true);
     assert_eq!(init_state["security"]["accountRequirePassword"], false);
+    assert_eq!(init_state["security"]["accountPromptOnly"], false);
 
     // 2. Register & bind local via canonical `op: account_register`.
     let reg_resp = dispatch(&json!({

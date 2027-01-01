@@ -16,6 +16,7 @@ use yq_core::settings::{
     AccountPeersFile, AccountPeersStore, AccountSessionFile, AccountSessionStore, SettingsStore,
     WolBinding,
 };
+use yq_core::transport::controlled::AccountAccess;
 
 use crate::auth_store::{
     BUILTIN_SERVER_URL, effective_registration_code, save_network, save_short_id,
@@ -124,6 +125,7 @@ pub fn sync_account_state_from_disk(data_dir: &Path, state: &Arc<AppState>) {
     state.update(|s| {
         s.security.account_auto_trust = settings.account_auto_trust;
         s.security.account_require_password = settings.account_require_password;
+        s.security.account_prompt_only = settings.account_prompt_only.unwrap_or(settings.auth_dual);
         project_account(&mut s.account, &settings, session, peers);
     });
 }
@@ -236,14 +238,20 @@ pub fn is_same_account_trusted_peer_with_local(
         Ok(s) => s,
         Err(_) => return false,
     };
-    if !settings.account_auto_trust || settings.account_require_password || settings.auth_dual {
+    // The independent confirmation path verifies both endpoints against the live directory.
+    if !settings.account_auto_trust
+        || settings.account_require_password
+        || settings.auth_dual
+        || settings.account_prompt_only == Some(true)
+    {
         return false;
     }
     let session = match AccountSessionStore::open(data_dir).and_then(|s| s.load()) {
         Ok(s) => s,
         Err(_) => return false,
     };
-    if !session.is_logged_in() {
+    if !session.is_logged_in() || !session.device_bound || session.expires_unix_ms <= unix_ms_now()
+    {
         return false;
     }
     let acct_url = normalize_url(&session.server_url);
@@ -273,6 +281,65 @@ pub fn is_same_account_trusted_peer_with_local(
     };
     has_valid_account_peer_context(&settings, &session, &refreshed)
         && refreshed.contains_peer(remote)
+}
+
+/// A separate account policy takes precedence over dual authentication only
+/// when the directory currently binds both authenticated endpoints to this owner.
+pub(crate) async fn verified_account_access(
+    data_dir: &Path,
+    local: EndpointId,
+    remote: EndpointId,
+    confirm: bool,
+) -> Option<AccountAccess> {
+    let settings_store = SettingsStore::open(data_dir).ok()?;
+    let account_store = AccountSessionStore::open(data_dir).ok()?;
+    let session = account_store.load().ok()?;
+    let settings = settings_store.load().ok()?;
+    let applies = |s: &yq_core::settings::SettingsFile| {
+        s.account_auto_trust
+            && !s.account_require_password
+            && (s.auth_dual || confirm)
+            && s.account_prompt_only.unwrap_or(s.auth_dual) == confirm
+            && urls_match(&s.server_url, &session.server_url)
+            && session.expires_unix_ms > unix_ms_now()
+    };
+    if local == remote || !session.is_logged_in() || !session.device_bound || !applies(&settings) {
+        return None;
+    }
+    let known = AccountPeersStore::open(data_dir)
+        .and_then(|s| s.load())
+        .is_ok_and(|peers| {
+            has_valid_account_peer_context(&settings, &session, &peers)
+                && peers.contains_peer(&remote)
+        });
+    if !known && !try_acquire_on_demand_refresh_slot(data_dir) {
+        return None;
+    }
+    let code = effective_registration_code(&session.server_url, &settings.registration_code);
+    let directory = HttpDirectory::new(&session.server_url, &code).ok()?;
+    let rows = tokio::time::timeout(
+        ON_DEMAND_PEER_REFRESH_TIMEOUT,
+        directory.account_devices(&session.session_token),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let bound = |id: EndpointId| {
+        let key = id.to_string();
+        rows.iter().any(|r| r.account_bound && r.public_key == key)
+    };
+    if !bound(local)
+        || !bound(remote)
+        || account_store.load().ok()? != session
+        || !applies(&settings_store.load().ok()?)
+    {
+        return None;
+    }
+    Some(if confirm {
+        AccountAccess::Confirm
+    } else {
+        AccountAccess::Direct
+    })
 }
 
 fn try_acquire_on_demand_refresh_slot(data_dir: &Path) -> bool {
@@ -352,13 +419,11 @@ fn refresh_account_peers_on_demand(
         _ => return None,
     };
 
-    let self_row = rows.iter().find(|r| {
-        local_pk
+    let self_row = rows.iter().find(|r| match local_pk.as_deref() {
+        Some(pk) => r.public_key == pk,
+        None => local_sid
             .as_deref()
-            .is_some_and(|pk| !r.public_key.is_empty() && r.public_key == pk)
-            || local_sid
-                .as_deref()
-                .is_some_and(|sid| normalize_short_id(&r.short_id) == sid)
+            .is_some_and(|sid| normalize_short_id(&r.short_id) == sid),
     });
     let this_device_bound = self_row.is_some_and(|r| r.account_bound);
     let self_row_pk = self_row.map(|r| r.public_key.as_str()).unwrap_or("");
@@ -1407,7 +1472,6 @@ async fn bind_local_device_inner(
 }
 
 /// Checks whether a normalized `account.server_url` matches `settings.server_url`.
-#[cfg(test)]
 fn urls_match(a: &str, b: &str) -> bool {
     let na = normalize_url(a);
     !na.is_empty() && na == normalize_url(b)
@@ -1438,7 +1502,7 @@ mod tests {
             server_url: "http://127.0.0.1:8710/".into(),
             username: "alice".into(),
             session_token: "tok-live".into(),
-            expires_unix_ms: 9_999_999,
+            expires_unix_ms: u64::MAX / 2,
             device_bound: true,
         };
         acct_store.save(&valid_session).unwrap();
@@ -1472,6 +1536,14 @@ mod tests {
 
         // Logged-out account.json with leftover account_peers.json -> MUST reject!
         acct_store.clear().unwrap();
+        assert_eq!(closure(&peer_a), None);
+        let mut expired = valid_session.clone();
+        expired.expires_unix_ms = 1;
+        acct_store.save(&expired).unwrap();
+        assert_eq!(closure(&peer_a), None);
+        let mut unbound = valid_session.clone();
+        unbound.device_bound = false;
+        acct_store.save(&unbound).unwrap();
         assert_eq!(closure(&peer_a), None);
         acct_store.save(&valid_session).unwrap();
         assert_eq!(closure(&peer_a), Some(permission::CONTROL));
@@ -1525,7 +1597,7 @@ mod tests {
                 server_url: "http://127.0.0.1:8710".into(),
                 username: "alice".into(),
                 session_token: "tok".into(),
-                expires_unix_ms: 9_999_999,
+                expires_unix_ms: u64::MAX / 2,
                 device_bound: true,
             })
             .unwrap();
@@ -1727,5 +1799,45 @@ mod tests {
             "cache miss on bound same-account peer must refresh on demand and grant CONTROL"
         );
         assert_eq!(closure(&stranger_key.public()), None);
+
+        let access = |local: &SecretKey, peer: &SecretKey, confirm| {
+            rt.block_on(verified_account_access(
+                local_dir.path(),
+                local.public(),
+                peer.public(),
+                confirm,
+            ))
+        };
+        s.auth_dual = true;
+        settings_store.save(&s).unwrap();
+        assert_eq!(closure(&peer_key.public()), None);
+        assert_eq!(
+            access(&local_key, &peer_key, true),
+            Some(AccountAccess::Confirm)
+        );
+        assert_eq!(access(&local_key, &peer_key, false), None);
+        assert_eq!(access(&stranger_key, &peer_key, true), None);
+        assert_eq!(access(&local_key, &stranger_key, true), None);
+        s.account_prompt_only = Some(false);
+        settings_store.save(&s).unwrap();
+        assert_eq!(
+            access(&local_key, &peer_key, false),
+            Some(AccountAccess::Direct)
+        );
+        s.auth_dual = false;
+        s.account_prompt_only = Some(true);
+        settings_store.save(&s).unwrap();
+        assert_eq!(closure(&peer_key.public()), None);
+        assert_eq!(
+            access(&local_key, &peer_key, true),
+            Some(AccountAccess::Confirm)
+        );
+        s.account_require_password = true;
+        settings_store.save(&s).unwrap();
+        assert_eq!(access(&local_key, &peer_key, true), None);
+        s.account_require_password = false;
+        s.account_auto_trust = false;
+        settings_store.save(&s).unwrap();
+        assert_eq!(access(&local_key, &peer_key, true), None);
     }
 }

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use yq_core::media::refine::StaticRefineConfig;
 use yq_core::media::send::*;
 use yq_core::platform::{Capture, CapturedFrame, EncodedBytes, Encoder, PlatformError};
 use yq_core::protocol::*;
@@ -61,6 +62,110 @@ fn encoder() -> FakeEncoder {
     FakeEncoder {
         delay: Duration::ZERO,
         frame_bytes: 64,
+    }
+}
+
+#[tokio::test]
+async fn requested_idle_keyframe_repairs_the_last_image_and_yields_to_paced_motion() {
+    for paced in [false, true] {
+        let (remote, session) = connected_pair().await;
+        let (capture, control) = FakeCapture::new(1920, 1080);
+        let sender = run_sender_with_refine(
+            remote,
+            capture,
+            encoder(),
+            SenderConfig {
+                max_fps: if paced { 4 } else { 60 },
+                ..Default::default()
+            },
+            StaticRefineConfig {
+                prioritize_motion: true,
+                repair_on_request: true,
+                start_delay_ns: 2_000_000_000,
+                ..StaticRefineConfig::desktop_default()
+            },
+        )
+        .unwrap();
+        let next = || async {
+            let stream =
+                tokio::time::timeout(Duration::from_millis(900), session.next_frame_stream())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            let (header, data) = read_frame(stream).await;
+            (header.seq, header.flags, marker_of(&data))
+        };
+        control.push_frame();
+        assert_eq!(next().await, (0, FLAG_KEYFRAME, 1));
+        if paced {
+            control.push_frame();
+        }
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
+            .await
+            .unwrap();
+        let flags = FLAG_KEYFRAME | if paced { 0 } else { FLAG_STATIC_REFINE };
+        assert_eq!(next().await, (1, flags, if paced { 2 } else { 1 }));
+        // The small payload converges after one idle pass. Another request
+        // cannot resurrect the released texture.
+        if !paced {
+            session
+                .send_control(ControlMessage::KeyframeRequest { after_seq: 1 })
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), session.next_frame_stream())
+                    .await
+                    .is_err()
+            );
+        }
+        sender.stop();
+        sender.join().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pending_motion_preempts_an_old_static_pass_without_spending_a_sequence() {
+    for prioritize_motion in [false, true] {
+        let (remote, session) = connected_pair().await;
+        let (capture, control) = FakeCapture::new(1920, 1080);
+        let sender = run_sender_with_refine(
+            remote,
+            capture,
+            encoder(),
+            SenderConfig {
+                max_fps: 2,
+                ..Default::default()
+            },
+            StaticRefineConfig {
+                prioritize_motion,
+                ..StaticRefineConfig::desktop_default()
+            },
+        )
+        .unwrap();
+        let next = || async {
+            let stream = tokio::time::timeout(Duration::from_secs(3), session.next_frame_stream())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let (header, data) = read_frame(stream).await;
+            (header.seq, marker_of(&data))
+        };
+        control.push_frame();
+        assert_eq!(next().await, (0, 1));
+        // Frame 2 has been captured but the cap holds it for 500 ms.
+        control.push_frame();
+        if !prioritize_motion {
+            assert_eq!(next().await, (1, 1));
+        }
+        let motion_seq = if prioritize_motion { 1 } else { 2 };
+        assert_eq!(next().await, (motion_seq, 2));
+        // When movement stops the new image still gets its own refinement.
+        assert_eq!(next().await, (motion_seq + 1, 2));
+        sender.stop();
+        sender.join().await.unwrap();
     }
 }
 

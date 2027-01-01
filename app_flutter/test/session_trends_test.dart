@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+import 'package:yqdesk_flutter/src/theme/yq_theme.dart';
+import 'package:yqdesk_flutter/src/widgets/session_bar.dart';
 import 'package:yqdesk_flutter/src/widgets/session_trends.dart';
 
 const _live = YqSessionState(
@@ -50,7 +52,6 @@ Future<void> _show(
     child: Directionality(
       textDirection: TextDirection.ltr,
       child: Material(
-        color: const Color(0xFF202632),
         child: Center(
           child: SizedBox(
             width: width,
@@ -65,6 +66,50 @@ Future<void> _show(
 void main() {
   const second = Duration(seconds: 1);
   final expand = find.byKey(const Key('session_frame_timings'));
+
+  testWidgets('theme changes repaint the monitor without resetting samples', (
+    tester,
+  ) async {
+    Future<void> show(ThemeData theme, int rtt) => tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        themeAnimationDuration: Duration.zero,
+        home: SessionTrends(
+          session: _live.copyWith(rttMs: rtt),
+          visible: true,
+          panelBuilder: (chart) => SessionFlyout(
+            title: '会话监控',
+            icon: Icons.insights_rounded,
+            onClose: () {},
+            child: chart,
+          ),
+        ),
+      ),
+    );
+
+    final panel = find
+        .descendant(
+          of: find.byType(SessionFlyout),
+          matching: find.byType(Material),
+        )
+        .first;
+    await show(YqTheme.light(), 56);
+    expect(tester.widget<Material>(panel).color, YqPalette.light.cardBg);
+    expect(
+      tester.widget<Text>(find.text('56 ms')).style?.color,
+      YqPalette.light.okFg,
+    );
+    await show(YqTheme.dark(), 20);
+    expect(tester.widget<Material>(panel).color, YqPalette.dark.cardBg);
+    expect(
+      tester.widget<Text>(find.text('56 ms')).style?.color,
+      YqPalette.dark.okFg,
+    );
+    await tester.pump(second);
+    expect(find.text('20 ms'), findsOneWidget);
+    expect(find.text('峰值 56 ms'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('the session clock alone never refreshes legacy readings', (
     tester,
@@ -96,7 +141,7 @@ void main() {
     'network and frame clocks are independent even with identical readings',
     (tester) async {
       await _show(tester, _metrics(0));
-      expect(find.text('—'), findsNWidgets(3));
+      expect(find.text('—'), findsNWidgets(5));
       await _show(tester, _metrics(1));
       await tester.pump(second);
       expect(find.text('20 ms'), findsOneWidget);
@@ -146,10 +191,10 @@ void main() {
       );
       await tester.pump(second);
       expect(find.text('0.0 ms'), findsOneWidget);
-      expect(find.text('—'), findsNWidgets(3));
+      expect(find.text('—'), findsNWidgets(5));
       expect(find.text('27.5 ms'), findsNothing);
       await tester.pump(second);
-      expect(find.text('—'), findsNWidgets(7));
+      expect(find.text('—'), findsNWidgets(9));
       expect(find.text('暂无新画面数据'), findsOneWidget);
       await tester.tap(expand);
       await tester.pump();

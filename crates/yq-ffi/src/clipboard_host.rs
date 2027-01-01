@@ -46,7 +46,7 @@ pub const CLIPBOARD_DIR_ONLY_ERROR: &str = "暂不支持直接复制文件夹，
 
 const CLIPBOARD_CHANNEL_CAP: usize = 64;
 const LOCAL_WRITE_CAP: usize = 16;
-const MOUNT_ACK_FALLBACK: Duration = Duration::from_millis(1500);
+const MOUNT_ACK_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Formats a byte size into a concise human-readable label (`KB` / `MB` / `GB` / `TB`).
 pub fn format_byte_size(bytes: u64) -> String {
@@ -202,6 +202,13 @@ enum CoordinatorPhase {
         offered_ids: Vec<TransferId>,
         offers_complete: bool,
         all_done_since: Option<Instant>,
+        total_bytes: u64,
+    },
+    // A late acknowledgement may still resolve this batch until it is dismissed
+    // or superseded. Successful transfer alone does not imply clipboard access.
+    MountUnconfirmed {
+        batch_id: u64,
+        file_count: u32,
         total_bytes: u64,
     },
     SyncingResumablePull {
@@ -392,6 +399,7 @@ impl ControllerClipboardCoordinator {
             let mut guard = self.lock();
             match guard.phase {
                 CoordinatorPhase::Idle
+                | CoordinatorPhase::MountUnconfirmed { .. }
                 | CoordinatorPhase::ConfirmRemoteToLocal { .. }
                 | CoordinatorPhase::ConfirmLocalToRemote { .. }
                 | CoordinatorPhase::Terminal => {
@@ -819,6 +827,11 @@ impl ControllerClipboardCoordinator {
                     file_count,
                     total_bytes,
                     ..
+                }
+                | CoordinatorPhase::MountUnconfirmed {
+                    batch_id: active_id,
+                    file_count,
+                    total_bytes,
                 } if *active_id == batch_id => {
                     let pair = (*file_count, *total_bytes);
                     guard.phase = CoordinatorPhase::Terminal;
@@ -1083,17 +1096,19 @@ impl ControllerClipboardCoordinator {
                         )
                     } else if *offers_complete && done_count == count {
                         let since = *all_done_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= MOUNT_ACK_FALLBACK {
-                            inner.phase = CoordinatorPhase::Terminal;
+                        if since.elapsed() >= MOUNT_ACK_TIMEOUT {
+                            inner.phase = CoordinatorPhase::MountUnconfirmed {
+                                batch_id: bid,
+                                file_count: count,
+                                total_bytes: total,
+                            };
                             PostAction::Snapshot(files_snap(
-                                "ready",
+                                "error",
                                 "local_to_remote",
                                 bid,
                                 (count, count),
                                 (total, total),
-                                format!(
-                                    "已同步 {count} 个文件到远端剪贴板，可在远端直接 Ctrl+V 粘贴"
-                                ),
+                                "文件已传输，尚未收到远端剪贴板挂载确认，请检查远端接收目录",
                             ))
                         } else {
                             PostAction::Snapshot(files_snap(
@@ -1182,7 +1197,7 @@ impl ControllerClipboardCoordinator {
 
         match post_action {
             PostAction::None => {}
-            PostAction::Snapshot(snap) => self.set_snapshot(snap),
+            PostAction::Snapshot(snap) => self.publish_file_progress(snap),
             PostAction::CancelAndError(cids, snap) => {
                 for tid in cids {
                     engine.cancel(tid);
@@ -1530,6 +1545,20 @@ impl ControllerClipboardCoordinator {
             for id in to_cancel {
                 engine.cancel(id);
             }
+        }
+    }
+
+    fn publish_file_progress(&self, snap: ClipboardSyncSnapshot) {
+        // A mount ACK may have landed since reconciliation released the
+        // coordinator lock. Compare and publish under only the state lock.
+        let mut state = self.state.lock();
+        let current = &state.session.clipboard_sync;
+        if current.phase == "syncing"
+            && current.kind == "files"
+            && current.direction == snap.direction
+            && current.batch_id == snap.batch_id
+        {
+            state.session.clipboard_sync = snap;
         }
     }
 

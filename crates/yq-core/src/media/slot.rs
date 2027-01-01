@@ -84,6 +84,23 @@ impl<T> LatestSlot<T> {
     /// Remove the newest item, waiting up to `timeout` for one to arrive; drop
     /// and count every older item still in the slot. `None` on timeout.
     pub fn take(&self, timeout: Duration) -> Option<T> {
+        self.take_until(timeout, || false)
+    }
+
+    /// Wake a blocking consumer after changing its interrupt condition.
+    /// Synchronizing with the queue lock closes the check-to-wait race.
+    pub(super) fn wake_consumer(&self) {
+        let _guard = self.lock_queue();
+        self.available.notify_one();
+    }
+
+    /// An available item always wins over an interrupt. The predicate is
+    /// called with the queue locked and must not re-enter the slot.
+    pub(super) fn take_until(
+        &self,
+        timeout: Duration,
+        interrupted: impl Fn() -> bool,
+    ) -> Option<T> {
         let deadline = Instant::now() + timeout;
         let mut queue = self.lock_queue();
         loop {
@@ -96,7 +113,7 @@ impl<T> LatestSlot<T> {
                 return Some(item);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || interrupted() {
                 return None;
             }
             let (guard, _) = self

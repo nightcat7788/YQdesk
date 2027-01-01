@@ -22,13 +22,9 @@ class YqDesktopVisibility {
 
   void _observe(YqSessionState previous, YqSessionState next) {
     final attempt = _bridge.state.connectionTrace?.attemptId;
-    final live =
-        next.phase == YqSessionPhase.connected ||
-        next.phase == YqSessionPhase.reconnecting;
-    if (!live ||
+    if (!next.isConnectedOrReconnecting ||
         previous.peerLabel != next.peerLabel ||
-        next.headlessTerminal ||
-        next.headlessFiles ||
+        next.isHeadless ||
         _attempt != attempt) {
       _attempt = attempt;
       cancelPending();

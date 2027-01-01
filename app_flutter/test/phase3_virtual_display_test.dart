@@ -36,6 +36,7 @@ void main() {
       expect(defaultState.vdd, const YqVddState());
       expect(defaultState.vdd.supported, isFalse);
       expect(defaultState.vdd.installed, isFalse);
+      expect(defaultState.vdd.ready, isFalse);
       expect(defaultState.vdd.backend, isEmpty);
       expect(defaultState.vdd.statusMessage, isEmpty);
       expect(
@@ -74,6 +75,8 @@ void main() {
 
       expect(parsed.vdd.supported, isTrue);
       expect(parsed.vdd.installed, isTrue);
+      // Older DLLs omit "ready" and expose only "installed".
+      expect(parsed.vdd.ready, isTrue);
       expect(parsed.vdd.backend, 'MttVDD');
       expect(parsed.vdd.statusMessage, '虚拟显示器驱动已就绪');
 
@@ -105,6 +108,70 @@ void main() {
         parsed.session.copyWith(virtualDisplaySupported: false),
         isNot(equals(parsed.session)),
       );
+    },
+  );
+
+  testWidgets(
+    'an installed adapter without an output allows refresh and manual install',
+    (tester) async {
+      final bridge = YqFfiBridge.mock();
+      addTearDown(bridge.dispose);
+      tester.view.physicalSize = const Size(1280, 880);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final inactive = YqVddState.fromJson(const {
+        'supported': true,
+        'installed': true,
+        'ready': false,
+        'backend': 'GameViewer',
+        'statusMessage': '虚拟显示器暂无可用输出',
+      });
+      expect(inactive.ready, isFalse);
+      expect(inactive.copyWith(ready: true), isNot(equals(inactive)));
+      expect(YqVddState.fromJson(inactive.toJson()), inactive);
+      bridge.setMockState(bridge.state.copyWith(vdd: inactive));
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav_item_settings')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('已安装 · 暂无可用虚拟屏'), findsOneWidget);
+      expect(find.text('已就绪 · GameViewer'), findsNothing);
+      expect(find.text('安装 MttVDD'), findsOneWidget);
+      expect(
+        tester.widget<YqStatusBanner>(
+          find.byKey(const Key('vdd_status_banner')),
+        ).kind,
+        YqNetworkStatusKind.info,
+      );
+      final refresh = find.byKey(const Key('vdd_refresh_btn'));
+      await tester.ensureVisible(refresh);
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      expect(bridge.state.vdd.installed, isTrue);
+      expect(bridge.state.vdd.ready, isFalse);
+      expect(bridge.state.vdd.statusMessage, contains('暂无可用虚拟屏'));
+
+      final install = find.byKey(const Key('vdd_install_btn'));
+      await tester.ensureVisible(install);
+      await tester.tap(install);
+      await tester.pumpAndSettle();
+      expect(bridge.state.vdd.ready, isTrue);
+      expect(find.text('已就绪 · MttVDD'), findsOneWidget);
+      expect(install, findsNothing);
+
+      bridge.setMockState(
+        bridge.state.copyWith(
+          vdd: inactive.copyWith(
+            backend: 'MttVDD',
+            statusMessage: '请按 Win+P 选择「扩展」后重新检测。',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Win+P'), findsOneWidget);
+      expect(find.text('重新安装 MttVDD'), findsOneWidget);
+      expect(find.text('已就绪 · MttVDD'), findsNothing);
     },
   );
 
@@ -262,7 +329,7 @@ void main() {
       );
       expect(find.byKey(const Key('stream_toast_banner')), findsOneWidget);
       expect(
-        find.text('被控端未安装虚拟显示器驱动（MttVDD），暂无法开启扩展副屏'),
+        find.text('被控端暂无可用虚拟屏，请在被控端设置中重新检测驱动。'),
         findsOneWidget,
       );
     },

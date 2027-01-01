@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+import 'package:yqdesk_flutter/src/theme/yq_theme.dart';
 
 void main() {
   test('YqState & YqSessionState parse route mode and 5-kind link labels', () {
@@ -99,7 +100,10 @@ void main() {
     final dot = tester.widget<Container>(
       find.byKey(const Key('snug_route_indicator')),
     );
-    expect((dot.decoration! as BoxDecoration).color, const Color(0xFF94A3B8));
+    expect(
+      (dot.decoration! as BoxDecoration).color,
+      YqPalette.dark.textSecondary,
+    );
     await tester.tap(find.byKey(const Key('hud_floating_ball')));
     await tester.pumpAndSettle();
     final label = tester.widget<Text>(
@@ -108,7 +112,8 @@ void main() {
         matching: find.text('正在确认线路'),
       ),
     );
-    expect(label.style?.color, const Color(0xFF94A3B8));
+    final hud = tester.element(find.byKey(const Key('hud_top_link_capsule')));
+    expect(label.style?.color, YqTheme.paletteOf(hud).textSecondary);
     expect(find.byKey(const Key('hud_gnb_hot_upgrade_btn')), findsNothing);
     expect(find.text('P2P 直连'), findsNothing);
     expect(find.text('GNB 跨网'), findsNothing);

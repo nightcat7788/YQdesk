@@ -19,8 +19,9 @@ use yq_core::protocol::{
 use yq_core::settings::{PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::controlled::{
-    AcceptError, AcceptOutcome, AuthHooks, AuthorizerBoxed, ConnectRequest, ControlledSession,
-    Decision, TicketTokens, VideoOffer, accept_controller_auth_codecs, clamp_grant,
+    AcceptError, AcceptOutcome, AccountCheck, AuthHooks, AuthorizerBoxed, ConnectRequest,
+    ControlledSession, Decision, TicketTokens, VideoOffer,
+    accept_controller_auth_codecs_with_account, clamp_grant,
 };
 use yq_core::transport::controller::RESUME_GRACE;
 use yq_core::transport::endpoint::NodeEndpoint;
@@ -184,7 +185,8 @@ pub enum ControlledCommand {
     Disconnect,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum PromptAnswer {
     Control,
     View,
@@ -198,6 +200,41 @@ impl PromptAnswer {
             Self::View => Decision::Allow(permission::VIEW),
             Self::Reject => Decision::Reject(RejectReason::Unauthorized),
         }
+    }
+}
+
+pub struct PendingPrompt {
+    pub request_id: String,
+    pub reply: tokio::sync::oneshot::Sender<(PromptAnswer, bool)>,
+}
+
+type PromptSlot = Arc<Mutex<Option<PendingPrompt>>>;
+
+// Dropping the authorization future on timeout or cancellation also withdraws the UI.
+struct ActivePrompt {
+    request_id: String,
+    slot: PromptSlot,
+    state: Arc<AppState>,
+}
+
+impl Drop for ActivePrompt {
+    fn drop(&mut self) {
+        let mut pending = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.request_id == self.request_id)
+        {
+            *pending = None;
+        }
+        drop(pending);
+        self.state.update(|s| {
+            if s.prompt
+                .as_ref()
+                .is_some_and(|p| p.request_id == self.request_id)
+            {
+                s.prompt = None;
+            }
+        });
     }
 }
 
@@ -319,8 +356,7 @@ fn controlled_overlay_lives_only_during_a_session_and_honors_shutdown() {
 pub struct ControlledBridge {
     pub allow_tx: watch::Sender<bool>,
     pub cmd_tx: mpsc::UnboundedSender<ControlledCommand>,
-    pub prompt_tx: mpsc::Sender<PromptAnswer>,
-    pub prompt_trust: Arc<AtomicBool>,
+    pub pending_prompt: PromptSlot,
     pub presence_reload_tx: watch::Sender<u64>,
     pub shutdown_tx: watch::Sender<bool>,
     pub host_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -341,9 +377,19 @@ impl ControlledBridge {
         let _ = self.cmd_tx.send(ControlledCommand::Disconnect);
     }
 
-    pub fn answer_prompt(&self, answer: PromptAnswer, trust: bool) {
-        self.prompt_trust.store(trust, Ordering::Release);
-        let _ = self.prompt_tx.try_send(answer);
+    pub fn answer_prompt(
+        &self,
+        request_id: &str,
+        answer: PromptAnswer,
+        trust: bool,
+    ) -> Result<(), String> {
+        let mut slot = self
+            .pending_prompt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.take_if(|p| !request_id.is_empty() && p.request_id == request_id)
+            .and_then(|p| p.reply.send((answer, trust)).ok())
+            .ok_or_else(|| "连接请求已结束，请等待新的连接请求".to_owned())
     }
 
     pub fn reload_presence(&self) {
@@ -425,8 +471,7 @@ pub(crate) fn spawn_controlled_host_full(
 ) -> ControlledBridge {
     let (allow_tx, allow_rx) = watch::channel(options.initial_allow_remote);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (prompt_tx, prompt_rx) = mpsc::channel(1);
-    let prompt_trust = Arc::new(AtomicBool::new(false));
+    let pending_prompt = PromptSlot::default();
     let (presence_reload_tx, presence_reload_rx) = watch::channel(0u64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -471,8 +516,7 @@ pub(crate) fn spawn_controlled_host_full(
         lan_cache,
         allow_rx,
         cmd_rx,
-        Arc::new(tokio::sync::Mutex::new(prompt_rx)),
-        Arc::clone(&prompt_trust),
+        Arc::clone(&pending_prompt),
         presence_reload_rx,
         options.service_delegated_rx,
         shutdown_rx,
@@ -484,8 +528,7 @@ pub(crate) fn spawn_controlled_host_full(
     ControlledBridge {
         allow_tx,
         cmd_tx,
-        prompt_tx,
-        prompt_trust,
+        pending_prompt,
         presence_reload_tx,
         shutdown_tx,
         host_task: Mutex::new(Some(host_task)),
@@ -504,8 +547,7 @@ async fn run_controlled_host(
     lan_cache: Option<Arc<LanDiscoveryCache>>,
     mut allow_rx: watch::Receiver<bool>,
     mut cmd_rx: mpsc::UnboundedReceiver<ControlledCommand>,
-    prompt_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<PromptAnswer>>>,
-    prompt_trust: Arc<AtomicBool>,
+    pending_prompt: PromptSlot,
     mut presence_reload_rx: watch::Receiver<u64>,
     service_delegated_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -770,8 +812,7 @@ async fn run_controlled_host(
                         &auth,
                         &data_dir,
                         &state,
-                        &prompt_rx,
-                        &prompt_trust,
+                        &pending_prompt,
                     ) => {
                         if let Err(err) = res {
                             tracing::debug!(error = %err, "关门期间接受回合结束");
@@ -790,8 +831,7 @@ async fn run_controlled_host(
                 &auth,
                 &data_dir,
                 &state,
-                &prompt_rx,
-                &prompt_trust,
+                &pending_prompt,
             );
 
             let accepted = tokio::select! {
@@ -837,7 +877,7 @@ async fn run_controlled_host(
                             .and_then(|ov| ov.start_session(peer_label.clone(), &data_dir))
                     };
 
-                    let lost = run_controlled_session(
+                    let running = run_controlled_session(
                         Arc::clone(&session),
                         data_dir.clone(),
                         Arc::clone(&state),
@@ -847,20 +887,16 @@ async fn run_controlled_host(
                         service_ctx.clone(),
                         #[cfg(windows)]
                         session_overlay,
-                    )
-                    .await;
-
-                    #[cfg(windows)]
-                    {
+                    );
+                    observe_controlled_session(&session, &state, &grace, running, || {
+                        #[cfg(windows)]
                         if let Some(ov) = &overlay {
                             ov.stop(false);
                         }
-                        sleep_inhibitor.release();
-                    }
-
-                    if !lost {
-                        state.update(|s| s.being_controlled = false);
-                    }
+                    })
+                    .await;
+                    #[cfg(windows)]
+                    sleep_inhibitor.release();
 
                     // Rotate temporary code according to user policy after session ends.
                     let sec = load_security(&data_dir);
@@ -933,76 +969,120 @@ async fn accept_round(
     auth: &Arc<FfiAuthState>,
     data_dir: &Path,
     state: &Arc<AppState>,
-    prompt_rx: &Arc<tokio::sync::Mutex<mpsc::Receiver<PromptAnswer>>>,
-    prompt_trust: &Arc<AtomicBool>,
+    pending_prompt: &PromptSlot,
 ) -> Result<AcceptOutcome, AcceptError> {
-    let security = load_security(data_dir);
-    let fixed = PasswordStoreFile::open(data_dir)
-        .and_then(|s| s.load())
-        .ok()
-        .and_then(|f| f.fixed);
+    let build_hooks = || {
+        let security = load_security(data_dir);
+        let fixed = PasswordStoreFile::open(data_dir)
+            .and_then(|s| s.load())
+            .ok()
+            .and_then(|f| f.fixed);
 
-    let verifier = if security.code {
-        Some(password_verifier(
-            Arc::clone(auth),
-            fixed,
-            data_dir.to_path_buf(),
-            security.dual,
-        ))
-    } else {
-        None
-    };
+        let verifier = if security.code || security.dual {
+            Some(password_verifier(
+                Arc::clone(auth),
+                fixed,
+                data_dir.to_path_buf(),
+                security.dual,
+            ))
+        } else {
+            None
+        };
 
-    let prompt_hook: Option<AuthorizerBoxed> = (security.prompt || security.dual).then(|| {
-        let state = Arc::clone(state);
-        let prompt_rx = Arc::clone(prompt_rx);
-        let prompt_trust = Arc::clone(prompt_trust);
-        let data_dir = data_dir.to_path_buf();
-        Box::new(move |request: ConnectRequest| {
-            let peer = short_id(&request.remote);
-            let perm_label = if request.requested == permission::CONTROL {
-                "控制桌面"
-            } else {
-                "仅查看画面"
-            };
-            let text = format!("设备 {peer} 请求连接并{perm_label}，是否允许？");
-            let remote = request.remote;
-            let requested = request.requested;
-            Box::pin(async move {
-                prompt_trust.store(false, Ordering::Release);
-                state.update(|s| {
-                    s.prompt = Some(PromptSnapshot {
-                        text,
-                        trust_offered: true,
-                    });
-                });
-                let mut rx = prompt_rx.lock().await;
-                // Drain any stale answer left over from a previous prompt.
-                while rx.try_recv().is_ok() {}
-                let answer = rx.recv().await.unwrap_or(PromptAnswer::Reject);
-                drop(rx);
-                state.update(|s| s.prompt = None);
-                let decision = answer.to_decision();
-                if let Decision::Allow(wish) = decision
-                    && prompt_trust.load(Ordering::Acquire)
-                {
-                    let granted = clamp_grant(wish, requested);
-                    if let Err(err) = trust_current(&data_dir, &remote, granted, &peer) {
-                        tracing::warn!(error = %err, "写入可信设备失败");
-                    } else {
-                        let list = list_trusted_devices(&data_dir);
-                        state.update(|s| s.security.trusted_devices = list);
+        let account_trust = security.account_auto_trust && !security.account_require_password;
+        let confirm = account_trust && security.account_prompt_only;
+        let same_account = Arc::new(AtomicBool::new(false));
+        let account_check: Option<AccountCheck> = if account_trust && (confirm || security.dual) {
+            let dir = data_dir.to_path_buf();
+            let local = node.addr.id;
+            let verified = Arc::clone(&same_account);
+            Some(Box::new(move |remote| {
+                Box::pin(async move {
+                    let access =
+                        crate::account_host::verified_account_access(&dir, local, remote, confirm)
+                            .await?;
+                    verified.store(true, Ordering::Release);
+                    Some(access)
+                })
+            }))
+        } else {
+            None
+        };
+        let regular_prompt = security.prompt || security.dual;
+        let prompt_hook: Option<AuthorizerBoxed> = (regular_prompt || confirm).then(|| {
+            let state = Arc::clone(state);
+            let slot = Arc::clone(pending_prompt);
+            let data_dir = data_dir.to_path_buf();
+            Box::new(move |request: ConnectRequest| {
+                let peer = short_id(&request.remote);
+                let perm_label = if request.requested == permission::CONTROL {
+                    "控制桌面"
+                } else {
+                    "仅查看画面"
+                };
+                let verified = same_account.load(Ordering::Acquire);
+                let source = if verified {
+                    "同账号设备"
+                } else {
+                    "设备"
+                };
+                let text = format!("{source} {peer} 请求连接并{perm_label}，是否允许？");
+                let remote = request.remote;
+                let requested = request.requested;
+                Box::pin(async move {
+                    if !regular_prompt && !verified {
+                        return Decision::Reject(RejectReason::Unauthorized);
                     }
-                }
-                decision
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
-        }) as AuthorizerBoxed
-    });
+                    let mut nonce = [0u8; 16];
+                    if getrandom::getrandom(&mut nonce).is_err() {
+                        return Decision::Reject(RejectReason::Unauthorized);
+                    };
+                    let request_id = format!("{:032x}", u128::from_le_bytes(nonce));
+                    let (reply, rx) = tokio::sync::oneshot::channel();
+                    let active = ActivePrompt {
+                        request_id: request_id.clone(),
+                        slot,
+                        state: Arc::clone(&state),
+                    };
+                    *active.slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(PendingPrompt {
+                            request_id: request_id.clone(),
+                            reply,
+                        });
+                    state.update(|s| {
+                        s.prompt = Some(PromptSnapshot {
+                            request_id,
+                            text,
+                            trust_offered: !verified,
+                        });
+                    });
+                    let (answer, trust) = rx.await.unwrap_or((PromptAnswer::Reject, false));
+                    drop(active);
+                    let decision = answer.to_decision();
+                    if let Decision::Allow(wish) = decision
+                        && !verified
+                        && trust
+                    {
+                        let granted = clamp_grant(wish, requested);
+                        if let Err(err) = trust_current(&data_dir, &remote, granted, &peer) {
+                            tracing::warn!(error = %err, "写入可信设备失败");
+                        } else {
+                            let list = list_trusted_devices(&data_dir);
+                            state.update(|s| s.security.trusted_devices = list);
+                        }
+                    }
+                    decision
+                })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+            }) as AuthorizerBoxed
+        });
 
-    let hooks = AuthHooks {
-        trusted: Arc::clone(trusted),
-        password: verifier,
-        prompt: prompt_hook,
+        let hooks = AuthHooks {
+            trusted: Arc::clone(trusted),
+            password: verifier,
+            prompt: prompt_hook,
+        };
+        (hooks, account_check)
     };
 
     #[cfg(windows)]
@@ -1025,20 +1105,46 @@ async fn accept_round(
     let features = 0;
     #[cfg(not(target_os = "macos"))]
     let features = yq_core::protocol::our_features();
-    accept_controller_auth_codecs(
+    #[cfg(windows)]
+    let features = features | yq_core::protocol::FEATURE_VIRTUAL_DISPLAY_FOLLOW;
+    accept_controller_auth_codecs_with_account(
         node,
         offer,
         &host_codecs,
         busy,
         tokens.clone(),
-        hooks,
+        build_hooks,
         features,
     )
     .await
 }
 
+/// Stop showing a live connection as soon as QUIC closes, even during encoder
+/// startup or slow media joins. Finish draining before accepting the next peer.
+pub(crate) async fn observe_controlled_session(
+    session: &ControlledSession,
+    state: &AppState,
+    grace: &GraceTrust,
+    running: impl Future<Output = ()>,
+    stop_overlay: impl FnOnce(),
+) {
+    tokio::pin!(running);
+    let finished = tokio::select! {
+        _ = &mut running => true,
+        _ = session.wait_closed() => false,
+    };
+    if session.controller_disconnected() {
+        // The sender or a control stream may have stopped first.
+        grace.forget(&session.remote_id());
+    }
+    state.update(|s| s.being_controlled = false);
+    stop_overlay();
+    if !finished {
+        running.await;
+    }
+}
+
 /// Runs one active controlled session until disconnect, shutdown, or peer drop.
-/// Returns `true` if the peer dropped unexpectedly (so grace reconnect applies).
 #[allow(clippy::too_many_arguments)]
 async fn run_controlled_session(
     session: Arc<ControlledSession>,
@@ -1049,7 +1155,7 @@ async fn run_controlled_session(
     shutdown_rx: &mut watch::Receiver<bool>,
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     #[cfg(windows)] overlay: Option<Arc<OverlayHandle>>,
-) -> bool {
+) {
     #[cfg(windows)]
     {
         run_controlled_session_windows(
@@ -1124,20 +1230,22 @@ async fn run_controlled_session(
         });
         let (mut term_host, mut term_rx) =
             ControlledTerminalHost::new_with_service(data_dir.clone(), service_ctx.clone());
-        let lost = loop {
+        loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     grace.clear();
-                    break false;
+                    break;
                 }
                 _ = session.wait_closed() => {
-                    grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
-                    break true;
+                    if !session.controller_disconnected() {
+                        grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
+                    }
+                    break;
                 }
                 cmd = cmd_rx.recv() => {
                     let _ = cmd;
                     grace.clear();
-                    break false;
+                    break;
                 }
                 Some(ev) = term_rx.recv() => {
                     term_host.forward_event(&session, ev).await;
@@ -1205,7 +1313,7 @@ async fn run_controlled_session(
                     Ok(other) => {
                         let _ = term_host.handle_control_message(&session, other).await;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // A lost pause must fail closed.
                         #[cfg(target_os = "macos")]
@@ -1213,7 +1321,7 @@ async fn run_controlled_session(
                     }
                 }
             }
-        };
+        }
         #[cfg(target_os = "macos")]
         drop(desktop);
         let _ = pf_stop_tx.send(true);
@@ -1225,7 +1333,6 @@ async fn run_controlled_session(
         {}
         term_host.close_all();
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close()).await;
-        lost
     }
 }
 
@@ -1311,8 +1418,20 @@ async fn run_controlled_session_windows(
     shutdown_rx: &mut watch::Receiver<bool>,
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     overlay: Option<Arc<OverlayHandle>>,
-) -> bool {
+) {
     let negotiated_base_codec = session.negotiated_codec();
+    // Snapshot once so every screen, codec and quality rebuild in this
+    // session uses the same opt-in policy.
+    let refinement = {
+        let snapshot = state.lock();
+        StaticRefineConfig {
+            prioritize_motion: snapshot.prioritize_motion,
+            repair_on_request: snapshot.prioritize_motion,
+            pace_video: snapshot.prioritize_motion,
+            adaptive_text: snapshot.adaptive_text,
+            ..StaticRefineConfig::desktop_default()
+        }
+    };
     // Subscribe to control messages BEFORE media initialization so early
     // `SetVideoPaused` / `AgentRequest` / `TerminalOpen` frames sent right
     // after `Welcome` are buffered instead of dropped during GPU/encoder init.
@@ -1361,12 +1480,12 @@ async fn run_controlled_session_windows(
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "被控端采集/编码初始化失败");
             let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close()).await;
-            return false;
+            return;
         }
         Err(err) => {
             tracing::warn!(error = %err, "被控端媒体构建任务失败");
             let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close()).await;
-            return false;
+            return;
         }
     };
 
@@ -1384,13 +1503,13 @@ async fn run_controlled_session_windows(
             intra_refresh: false,
             fec: yq_core::media::fec::FecConfig::default(),
         },
-        StaticRefineConfig::desktop_default(),
+        refinement,
     ) {
         Ok(h) => h,
         Err(err) => {
             tracing::warn!(error = %err, "启动发送管线失败");
             let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close()).await;
-            return false;
+            return;
         }
     };
     let mut snapshot: Option<watch::Receiver<SenderSnapshot>> =
@@ -1465,23 +1584,25 @@ async fn run_controlled_session_windows(
     let (mut term_host, mut term_rx) =
         ControlledTerminalHost::new_with_service(data_dir.clone(), service_ctx.clone());
 
-    let lost = loop {
+    loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 grace.clear();
-                break false;
+                break;
             }
             _ = session.wait_closed() => {
-                grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
-                break true;
+                if !session.controller_disconnected() {
+                    grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
+                }
+                break;
             }
             cmd = cmd_rx.recv() => match cmd {
                 Some(ControlledCommand::NewTicket) | Some(ControlledCommand::Disconnect) | None => {
                     grace.clear();
-                    break false;
+                    break;
                 }
             },
-            _ = wait_sender_stopped_opt(&mut snapshot) => break false,
+            _ = wait_sender_stopped_opt(&mut snapshot) => break,
             Some(ev) = term_rx.recv() => {
                 term_host.forward_event(&session, ev).await;
             }
@@ -1503,12 +1624,8 @@ async fn run_controlled_session_windows(
                     .await;
             }
             msg = display_control.recv() => match msg {
-                Ok(ControlMessage::SetVirtualDisplay {
-                    mode,
-                    width,
-                    height,
-                    refresh_hz,
-                }) => {
+                Ok(request @ (ControlMessage::SetVirtualDisplay { .. }
+                    | ControlMessage::ResizeVirtualDisplay { .. })) => {
                     let params = effective_sender_params_with_codec(
                         active_color_mode,
                         current_tier,
@@ -1527,10 +1644,8 @@ async fn run_controlled_session_windows(
                             &mut current_display,
                             &mut current_dims,
                             params,
-                            mode,
-                            width,
-                            height,
-                            refresh_hz,
+                            refinement,
+                            request,
                         )
                         .await;
                 }
@@ -1564,6 +1679,7 @@ async fn run_controlled_session_windows(
                         adapt,
                         max_fps,
                         rebuild_shrinks,
+                        refinement,
                     )
                     .await
                     {
@@ -1626,6 +1742,7 @@ async fn run_controlled_session_windows(
                         adapt,
                         max_fps,
                         rebuild_shrinks,
+                        refinement,
                     )
                     .await
                     {
@@ -1700,6 +1817,7 @@ async fn run_controlled_session_windows(
                         adapt,
                         max_fps,
                         rebuild_shrinks,
+                        refinement,
                     )
                     .await
                     {
@@ -1760,6 +1878,7 @@ async fn run_controlled_session_windows(
                         adapt,
                         max_fps,
                         rebuild_shrinks,
+                        refinement,
                     )
                     .await
                     {
@@ -1853,6 +1972,7 @@ async fn run_controlled_session_windows(
                             adapt,
                             max_fps,
                             rebuild_shrinks,
+                            refinement,
                         )
                         .await
                         {
@@ -1912,11 +2032,11 @@ async fn run_controlled_session_windows(
                 Ok(other) => {
                     let _ = term_host.handle_control_message(&session, other).await;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
             }
         }
-    };
+    }
 
     let _ = cursor_shut_tx.send(true);
     cursor_task.abort();
@@ -1955,7 +2075,6 @@ async fn run_controlled_session_windows(
     {
         incoming.abort();
     }
-    lost
 }
 
 #[cfg(windows)]

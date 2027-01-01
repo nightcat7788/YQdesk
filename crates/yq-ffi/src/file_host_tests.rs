@@ -335,7 +335,13 @@ async fn directory_preparation_can_be_cancelled_or_recovered_before_engine_admis
             }
             Ok(Box::new(()))
         }));
-        host.handle_send_paths(&[source.to_string_lossy().into_owned()], false);
+        // This peer has no rich clipboard. Only the actual fallback
+        // destination can be retried after reconnect.
+        let request_clipboard = ultra != 0;
+        host.handle_send_paths(&[source.to_string_lossy().into_owned()], request_clipboard);
+        if request_clipboard {
+            assert!(state.snapshot().session.notice.contains("远端接收目录"));
+        }
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap();

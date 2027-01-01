@@ -16,10 +16,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "file_drag.h"
+
 // Custom Win32 message posted from the detached STA file-picker worker thread
 // back to the Flutter UI thread so `MethodResult::Success` always runs safely
 // on the platform thread.
 constexpr UINT kWmYqPickFilesComplete = WM_APP + 0x42;
+constexpr UINT kWmYqRunFileDrag = WM_APP + 0x44;
 
 struct YqPickFilesPayload {
   uint64_t request_id = 0;
@@ -53,12 +56,15 @@ class YqVideoTextureBridge {
   using FullscreenHandler = std::function<bool(bool enabled)>;
   using BorderlessHandler = std::function<bool(bool enabled)>;
   using CursorLockHandler = std::function<bool(bool locked)>;
+  using SessionWindowHandler =
+      std::function<bool(const std::string& method, const std::string& value)>;
 
   YqVideoTextureBridge(flutter::FlutterEngine* engine,
                        HWND window_handle,
                        FullscreenHandler fullscreen_handler,
                        BorderlessHandler borderless_handler,
-                       CursorLockHandler cursor_lock_handler);
+                       CursorLockHandler cursor_lock_handler,
+                       SessionWindowHandler session_window_handler);
   ~YqVideoTextureBridge();
 
   YqVideoTextureBridge(const YqVideoTextureBridge&) = delete;
@@ -66,9 +72,13 @@ class YqVideoTextureBridge {
 
   // Pushes UTF-8 file paths dropped onto the top-level window to Dart.
   void NotifyFilesDropped(const std::vector<std::string>& paths);
+  void RunFileDrag();
 
   // Notifies Dart that Win32 cursor lock was automatically released by focus loss.
   void NotifyCursorUnlocked();
+  void NotifySessionClose();
+  void NotifySessionWindow(const std::string& event);
+  void SetSessionView(HWND window, FlutterDesktopViewId view_id);
 
   // Forwards raw Win32 WM_INPUT relative mouse deltas directly to yq_ffi.dll.
   bool SendMouseRel(int32_t dx, int32_t dy);
@@ -104,14 +114,20 @@ class YqVideoTextureBridge {
 
   flutter::FlutterEngine* engine_ = nullptr;
   HWND window_handle_ = nullptr;
+  HWND session_window_ = nullptr;
+  FlutterDesktopViewId session_view_id_ = 0;
   FlutterDesktopTextureRegistrarRef texture_registrar_ = nullptr;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   FullscreenHandler fullscreen_handler_;
   BorderlessHandler borderless_handler_;
   CursorLockHandler cursor_lock_handler_;
+  SessionWindowHandler session_window_handler_;
 
   std::shared_ptr<std::atomic<bool>> alive_ =
       std::make_shared<std::atomic<bool>>(true);
+  Microsoft::WRL::ComPtr<YqFileDrag> file_drag_;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> drag_result_;
+  bool drag_running_ = false;
   std::shared_ptr<std::atomic<bool>> pick_in_flight_ =
       std::make_shared<std::atomic<bool>>(false);
   std::mutex pick_mutex_;

@@ -1,6 +1,7 @@
 /target/
 /dist/
 /.agents/
+/.worktrees/
 /vendor/gnb-win64/
 /vendor/gnb-win64-1.7.0/
 /vendor/gnb-win64-1.7.0-winthreads/

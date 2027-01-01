@@ -10,12 +10,32 @@ if [[ "$(uname -s)" != Darwin ]]; then
   echo "Run on the target Mac with Xcode, Rust and Flutter installed." >&2
   exit 2
 fi
+# The Mac kit ships the pinned source ZIP next to the extracted checkout.
+# Its builder verifies the archive and calls this script again with the tools.
+inputs="../gnb-1.7.0-mac-build-inputs.zip"
+if [[ -z "${YQDESK_MAC_GNB_DIR:-}" && ( -e "$inputs" || -L "$inputs" || -f ../CODEX-MAC.md ) ]]; then
+  if [[ ! -f "$inputs" || -L "$inputs" ]]; then
+    echo "Missing regular Mac kit input: $inputs" >&2
+    exit 1
+  fi
+  exec python3 -B tools/build_macos_gnb_host.py "$inputs"
+fi
 arch="$(uname -m)"
 case "$arch" in
   arm64) target=aarch64-apple-darwin ;;
   x86_64) target=x86_64-apple-darwin ;;
   *) echo "Unsupported Mac architecture" >&2; exit 2 ;;
 esac
+if ! type -P flutter >/dev/null && [[ -n "${FLUTTER_ROOT:-}" ]] &&
+    type -P -- "$FLUTTER_ROOT/bin/flutter" >/dev/null; then
+  export PATH="$PATH:$FLUTTER_ROOT/bin"
+fi
+# Cargo can also provide CMake through its own config, so keep this advisory.
+cmake_bin="$(printenv "CMAKE_$target" || printenv "CMAKE_${target//-/_}" ||
+  printf '%s' "${HOST_CMAKE-${TARGET_CMAKE-${CMAKE-cmake}}}")"
+if ! type -P -- "$cmake_bin" >/dev/null; then
+  echo "warning: opusic-sys cannot find '$cmake_bin'. Set CMAKE to the absolute CMake executable path or add its directory to PATH." >&2
+fi
 export MACOSX_DEPLOYMENT_TARGET=12.0
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
 export CARGO_TARGET_DIR="$PWD/target"
@@ -94,6 +114,9 @@ for name in gnb gnb_ctl; do
   fi
 done
 if [[ -n "${YQDESK_MAC_GNB_DIR:-}" ]]; then
+  # Catch AppleScript syntax errors before shipping a bundle. This never runs the authorization.
+  /usr/bin/osacompile -o "$out/utun.scpt" crates/yq-ffi/src/macos_utun.applescript
+  rm -f "$out/utun.scpt"
   for name in gnb gnb_ctl; do
     src="$YQDESK_MAC_GNB_DIR/$name"
     [[ -f "$src" && ! -L "$src" && -x "$src" ]] || {
@@ -118,7 +141,7 @@ if [[ -n "${YQDESK_MAC_GNB_DIR:-}" ]]; then
     codesign --verify --strict "$dst"
   done
 else
-  echo "No Mac GNB tools supplied. This lab build can only use LAN." >&2
+  echo "LAN only. For GNB, run python3 tools/build_macos_gnb_host.py /path/to/gnb_1.7.0.zip" >&2
 fi
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

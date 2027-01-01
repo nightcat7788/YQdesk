@@ -40,6 +40,8 @@ mod mac_controller;
 mod mac_desktop;
 #[cfg(target_os = "macos")]
 mod mac_host;
+#[cfg(any(target_os = "macos", test))]
+mod macos_gnb;
 pub use gnb_dial::checked_reply as checked_directory_target;
 pub use intranet::{HeadlessTarget, connect_headless_diagnosed, connect_headless_intranet};
 mod p2p_upgrade;
@@ -768,6 +770,7 @@ pub(crate) mod tests {
             "pinAlert",
             "virtualDisplayMode",
             "virtualDisplaySupported",
+            "virtualDisplayFollowSupported",
             "remoteVddReady",
         ] {
             assert!(
@@ -782,6 +785,9 @@ pub(crate) mod tests {
         assert_eq!(state["session"]["fileSupported"], false);
         assert_eq!(state["session"]["virtualDisplayMode"], "off");
         assert_eq!(state["session"]["virtualDisplaySupported"], false);
+        assert_eq!(state["session"]["virtualDisplayFollowSupported"], false);
+        assert_eq!(state["session"]["displayReport"]["requestId"], 0);
+        assert_eq!(state["session"]["displayReport"]["accepted"], false);
         assert_eq!(state["session"]["remoteVddReady"], false);
         for key in ["supported", "installed", "backend", "statusMessage"] {
             assert!(state["vdd"].get(key).is_some(), "missing vdd key {key}");
@@ -810,6 +816,17 @@ pub(crate) mod tests {
         assert_eq!(state["deviceCode"].as_str().unwrap().len(), 8);
 
         // Save alias, network, LAN discovery, overlay show, security, password.
+        let initial_prefs = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let prefs: serde_json::Value = serde_json::from_str(&initial_prefs).unwrap();
+        assert_eq!(prefs["prioritizeMotion"], false);
+        assert_eq!(prefs["adaptiveText"], false);
+        for patch in [
+            serde_json::json!({"op":"save_ui_preferences","prioritizeMotion":true}),
+            serde_json::json!({"op":"save_ui_preferences","adaptiveText":true}),
+            serde_json::json!({"op":"save_ui_preferences","themeMode":"dark"}),
+        ] {
+            assert_eq!(dispatch_val(&patch)["ok"], true);
+        }
         assert_eq!(
             dispatch_val(&serde_json::json!({ "op": "save_alias", "alias": "Studio-PC" }))["ok"],
             true
@@ -946,20 +963,23 @@ pub(crate) mod tests {
             }))["ok"],
             false
         );
-        assert_eq!(
-            dispatch_val(
-                &serde_json::json!({ "op": "prompt_answer", "decision": "reject", "trust": false })
-            )["ok"],
-            true
-        );
+        // There is no pending prompt. A legacy or stale answer must not be queued.
+        for (request_id, decision) in [("", "reject"), ("stale", "control")] {
+            assert_eq!(
+                dispatch_val(&serde_json::json!({
+                    "op": "prompt_answer", "requestId": request_id, "decision": decision,
+                    "trust": false
+                }))["ok"],
+                false
+            );
+        }
         assert_eq!(
             dispatch_val(&serde_json::json!({ "op": "pin_answer", "trust": false }))["ok"],
             true
         );
-        assert_eq!(
-            dispatch_val(&serde_json::json!({ "op": "send_text", "text": "hello world" }))["ok"],
-            true
-        );
+        let rejected = dispatch_val(&serde_json::json!({ "op": "send_text", "text": "你好" }));
+        assert_eq!(rejected["ok"], false);
+        assert!(rejected["message"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(
             dispatch_val(&serde_json::json!({ "op": "new_ticket" }))["ok"],
             true
@@ -1121,6 +1141,8 @@ pub(crate) mod tests {
         assert_eq!(reloaded["serverUrl"], "http://127.0.0.1:8710");
         assert_eq!(reloaded["lanDiscovery"], false);
         assert_eq!(reloaded["overlayShow"], false);
+        assert_eq!(reloaded["prioritizeMotion"], true);
+        assert_eq!(reloaded["adaptiveText"], true);
         assert_eq!(reloaded["allowRemote"], false);
         assert_eq!(reloaded["needsAccessSetup"], false);
         assert_eq!(reloaded["security"]["authDual"], true);
@@ -1679,6 +1701,7 @@ pub(crate) mod tests {
         let saw_pause_false = Arc::new(AtomicBool::new(false));
         let saw_pause_true_c = Arc::clone(&saw_pause_true);
         let saw_pause_false_c = Arc::clone(&saw_pause_false);
+        let (features_tx, features_rx) = std::sync::mpsc::channel();
         let (ticket_tx, ticket_rx) = std::sync::mpsc::channel::<String>();
 
         let srv = rt.spawn(async move {
@@ -1715,6 +1738,7 @@ pub(crate) mod tests {
                 if let Ok(AcceptOutcome::Session(s)) = result {
                     let sess = Arc::new(s);
                     let mut sub = sess.subscribe_control();
+                    let _ = features_tx.send(sess.subscribe_peer_features());
                     let p_true = Arc::clone(&saw_pause_true_c);
                     let p_false = Arc::clone(&saw_pause_false_c);
                     tokio::spawn(async move {
@@ -1808,6 +1832,31 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
 
+        if cfg!(any(windows, target_os = "macos")) {
+            let mut flags = features_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let initial = flags.borrow().bits();
+            let echo = yq_core::protocol::FEATURE_INPUT_ECHO;
+            assert_eq!(initial & echo, 0);
+            for enabled in [true, false] {
+                assert_eq!(
+                    dispatch_val(
+                        &serde_json::json!({ "op": "set_input_feedback", "enabled": enabled })
+                    )["ok"],
+                    true
+                );
+                let expected = if enabled { initial | echo } else { initial };
+                rt.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        flags.wait_for(|f| f.bits() == expected),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                });
+            }
+        }
+
         // A background pause is reversible without relabeling an existing
         // desktop as a file-only session or changing its permission.
         for (paused, seen) in [(true, &saw_pause_true), (false, &saw_pause_false)] {
@@ -1897,6 +1946,19 @@ pub(crate) mod tests {
             dispatch_val(&serde_json::json!({ "op": "vdd_refresh" }))["ok"],
             true
         );
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let follow = dispatch_val(&serde_json::json!({
+                "op": "resize_virtual_display",
+                "requestId": 12,
+                "displayId": 1,
+                "width": 1920,
+                "height": 1080,
+                "refreshHz": 60,
+            }));
+            assert_eq!(follow["ok"], false);
+            assert!(follow["message"].as_str().unwrap().contains("跟随窗口"));
+        }
         let vdd_inst = dispatch_val(&serde_json::json!({ "op": "vdd_install" }));
         assert_eq!(vdd_inst["ok"], false);
         assert!(

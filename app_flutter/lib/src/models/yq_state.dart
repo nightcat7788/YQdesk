@@ -3,7 +3,7 @@ import 'dart:convert';
 part 'connection_trace.dart';
 part 'session_metrics.dart';
 
-/// Built-in official HTTPS directory & WebCodecs remote portal endpoint.
+/// Built-in official HTTPS directory & GNB coordination endpoint.
 const String kYqBuiltinServerUrl = 'https://desktop.homedns.net';
 
 /// Directory URLs identify a server, never a login link or a bearer token.
@@ -697,13 +697,15 @@ class YqVddState {
   const YqVddState({
     this.supported = false,
     this.installed = false,
+    bool? ready,
     this.busy = false,
     this.backend = '',
     this.statusMessage = '',
-  });
+  }) : ready = installed && (ready ?? true);
 
   final bool supported;
   final bool installed;
+  final bool ready;
   final bool busy;
   final String backend;
   final String statusMessage;
@@ -712,6 +714,8 @@ class YqVddState {
     return YqVddState(
       supported: _asBool(json['supported']),
       installed: _asBool(json['installed']),
+      // Older DLLs only report whether the driver is installed.
+      ready: json.containsKey('ready') ? _asBool(json['ready']) : null,
       busy: _asBool(json['busy']),
       backend: _asString(json['backend']),
       statusMessage: _asString(json['statusMessage']),
@@ -721,6 +725,7 @@ class YqVddState {
   Map<String, dynamic> toJson() => {
     'supported': supported,
     'installed': installed,
+    'ready': ready,
     'busy': busy,
     'backend': backend,
     'statusMessage': statusMessage,
@@ -729,6 +734,7 @@ class YqVddState {
   YqVddState copyWith({
     bool? supported,
     bool? installed,
+    bool? ready,
     bool? busy,
     String? backend,
     String? statusMessage,
@@ -736,6 +742,7 @@ class YqVddState {
     return YqVddState(
       supported: supported ?? this.supported,
       installed: installed ?? this.installed,
+      ready: ready ?? this.ready,
       busy: busy ?? this.busy,
       backend: backend ?? this.backend,
       statusMessage: statusMessage ?? this.statusMessage,
@@ -748,6 +755,7 @@ class YqVddState {
     return other is YqVddState &&
         other.supported == supported &&
         other.installed == installed &&
+        other.ready == ready &&
         other.busy == busy &&
         other.backend == backend &&
         other.statusMessage == statusMessage;
@@ -755,7 +763,7 @@ class YqVddState {
 
   @override
   int get hashCode =>
-      Object.hash(supported, installed, busy, backend, statusMessage);
+      Object.hash(supported, installed, ready, busy, backend, statusMessage);
 }
 
 class YqShareLinkState {
@@ -2009,6 +2017,7 @@ class YqSecurityState {
     this.allowTerminal = true,
     this.accountAutoTrust = true,
     this.accountRequirePassword = false,
+    this.accountPromptOnly = false,
     this.passwordStatus = '',
     this.trustedDevices = const [],
   });
@@ -2020,14 +2029,16 @@ class YqSecurityState {
   final bool allowTerminal;
   final bool accountAutoTrust;
   final bool accountRequirePassword;
+  final bool accountPromptOnly;
   final String passwordStatus;
   final List<YqTrustedDevice> trustedDevices;
 
   factory YqSecurityState.fromJson(Map<String, dynamic> json) {
+    final authDual = _asBool(json['authDual']);
     return YqSecurityState(
       authCode: _asBool(json['authCode'], fallback: true),
       authPrompt: _asBool(json['authPrompt'], fallback: true),
-      authDual: _asBool(json['authDual'], fallback: false),
+      authDual: authDual,
       refreshMode: _asInt(json['refreshMode']).clamp(0, 2),
       allowTerminal: _asBool(json['allowTerminal'], fallback: true),
       accountAutoTrust: _asBool(json['accountAutoTrust'], fallback: true),
@@ -2035,6 +2046,8 @@ class YqSecurityState {
         json['accountRequirePassword'],
         fallback: false,
       ),
+      // Older snapshots used dual authentication for local confirmation.
+      accountPromptOnly: _asBool(json['accountPromptOnly'], fallback: authDual),
       passwordStatus: _asString(json['passwordStatus']),
       trustedDevices: _asList(json['trustedDevices'])
           .map((e) => YqTrustedDevice.fromJson(_asMap(e)))
@@ -2050,6 +2063,7 @@ class YqSecurityState {
     bool? allowTerminal,
     bool? accountAutoTrust,
     bool? accountRequirePassword,
+    bool? accountPromptOnly,
     String? passwordStatus,
     List<YqTrustedDevice>? trustedDevices,
   }) {
@@ -2062,6 +2076,7 @@ class YqSecurityState {
       accountAutoTrust: accountAutoTrust ?? this.accountAutoTrust,
       accountRequirePassword:
           accountRequirePassword ?? this.accountRequirePassword,
+      accountPromptOnly: accountPromptOnly ?? this.accountPromptOnly,
       passwordStatus: passwordStatus ?? this.passwordStatus,
       trustedDevices: trustedDevices ?? this.trustedDevices,
     );
@@ -2491,17 +2506,34 @@ class YqRecentDevice {
 }
 
 class YqPromptRequest {
-  const YqPromptRequest({required this.text, required this.trustOffered});
+  const YqPromptRequest({
+    this.requestId = '',
+    required this.text,
+    required this.trustOffered,
+  });
 
+  final String requestId;
   final String text;
   final bool trustOffered;
 
   factory YqPromptRequest.fromJson(Map<String, dynamic> json) {
     return YqPromptRequest(
+      requestId: json['requestId'] is String ? json['requestId'] as String : '',
       text: _asString(json['text']),
       trustOffered: _asBool(json['trustOffered']),
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is YqPromptRequest &&
+          requestId == other.requestId &&
+          text == other.text &&
+          trustOffered == other.trustOffered;
+
+  @override
+  int get hashCode => Object.hash(requestId, text, trustOffered);
 }
 
 class YqDisplayInfo {
@@ -2510,6 +2542,7 @@ class YqDisplayInfo {
     required this.name,
     required this.width,
     required this.height,
+    this.scalePermille = 0,
     required this.primary,
     required this.active,
   });
@@ -2520,6 +2553,9 @@ class YqDisplayInfo {
   final String name;
   final int width;
   final int height;
+
+  /// Per-monitor effective DPI. Older snapshots omit this field.
+  final int scalePermille;
   final bool primary;
   final bool active;
 
@@ -2535,6 +2571,7 @@ class YqDisplayInfo {
       name: _asString(json['name'], fallback: '显示器 ${normalizedId.toString()}'),
       width: _asInt(json['width']),
       height: _asInt(json['height']),
+      scalePermille: _asInt(json['scalePermille']),
       primary: _asBool(json['primary']),
       active: _asBool(json['active']),
     );
@@ -2546,6 +2583,7 @@ class YqDisplayInfo {
       name: name,
       width: width,
       height: height,
+      scalePermille: scalePermille,
       primary: primary,
       active: active ?? this.active,
     );
@@ -2559,12 +2597,14 @@ class YqDisplayInfo {
         other.name == name &&
         other.width == width &&
         other.height == height &&
+        other.scalePermille == scalePermille &&
         other.primary == primary &&
         other.active == active;
   }
 
   @override
-  int get hashCode => Object.hash(rawId, name, width, height, primary, active);
+  int get hashCode =>
+      Object.hash(rawId, name, width, height, scalePermille, primary, active);
 }
 
 class YqPinAlert {
@@ -2810,6 +2850,7 @@ class YqSessionState {
     this.remoteCursorLocked = false,
     this.virtualDisplayMode = YqVirtualDisplayMode.off,
     this.virtualDisplaySupported = false,
+    this.virtualDisplayFollowSupported = false,
     this.remoteVddReady = false,
   });
 
@@ -2873,9 +2914,20 @@ class YqSessionState {
   final bool remoteCursorLocked;
   final YqVirtualDisplayMode virtualDisplayMode;
   final bool virtualDisplaySupported;
+  final bool virtualDisplayFollowSupported;
   final bool remoteVddReady;
 
   bool get isActive => phase != YqSessionPhase.idle;
+  bool get isConnectedOrReconnecting =>
+      phase == YqSessionPhase.connected || phase == YqSessionPhase.reconnecting;
+  bool get isHeadless => headlessTerminal || headlessFiles;
+
+  YqDisplayInfo? get activeDisplay {
+    for (final display in displays) {
+      if (display.active) return display;
+    }
+    return null;
+  }
 
   /// An old snapshot can affirm relay use. A missing or false flag cannot
   /// prove which direct path, if any, is selected.
@@ -2899,7 +2951,7 @@ class YqSessionState {
   factory YqSessionState.fromJson(Map<String, dynamic> json) {
     return YqSessionState(
       phase: _parseSessionPhase(json['phase']),
-      peerLabel: _asString(json['peerLabel']),
+      peerLabel: YqShareParseResult.safePeerLabel(_asString(json['peerLabel'])),
       notice: _asString(json['notice']),
       error: _asString(json['error']),
       readOnly: _asBool(json['readOnly']),
@@ -2962,6 +3014,9 @@ class YqSessionState {
         json['virtualDisplayMode'],
       ),
       virtualDisplaySupported: _asBool(json['virtualDisplaySupported']),
+      virtualDisplayFollowSupported: _asBool(
+        json['virtualDisplayFollowSupported'],
+      ),
       remoteVddReady: _asBool(json['remoteVddReady']),
     );
   }
@@ -3041,6 +3096,7 @@ class YqSessionState {
     bool? remoteCursorLocked,
     YqVirtualDisplayMode? virtualDisplayMode,
     bool? virtualDisplaySupported,
+    bool? virtualDisplayFollowSupported,
     bool? remoteVddReady,
   }) {
     return YqSessionState(
@@ -3097,6 +3153,8 @@ class YqSessionState {
       virtualDisplayMode: virtualDisplayMode ?? this.virtualDisplayMode,
       virtualDisplaySupported:
           virtualDisplaySupported ?? this.virtualDisplaySupported,
+      virtualDisplayFollowSupported:
+          virtualDisplayFollowSupported ?? this.virtualDisplayFollowSupported,
       remoteVddReady: remoteVddReady ?? this.remoteVddReady,
     );
   }
@@ -3157,6 +3215,7 @@ class YqSessionState {
         other.remoteCursorLocked == remoteCursorLocked &&
         other.virtualDisplayMode == virtualDisplayMode &&
         other.virtualDisplaySupported == virtualDisplaySupported &&
+        other.virtualDisplayFollowSupported == virtualDisplayFollowSupported &&
         other.remoteVddReady == remoteVddReady;
   }
 
@@ -3214,6 +3273,7 @@ class YqSessionState {
     remoteCursorLocked,
     virtualDisplayMode,
     virtualDisplaySupported,
+    virtualDisplayFollowSupported,
     remoteVddReady,
   ]);
 }
@@ -3250,6 +3310,8 @@ class YqState {
     this.defaultColorMode = 'yuv420',
     this.defaultTargetFps = 60,
     this.defaultGamepadAutoEnable = false,
+    this.prioritizeMotion = false,
+    this.adaptiveText = false,
     this.account = const YqAccountState(),
     this.security = const YqSecurityState(),
     this.service = const YqServiceState(),
@@ -3306,6 +3368,8 @@ class YqState {
   final String defaultColorMode;
   final int defaultTargetFps;
   final bool defaultGamepadAutoEnable;
+  final bool prioritizeMotion;
+  final bool adaptiveText;
   final YqAccountState account;
   final YqSecurityState security;
   final YqServiceState service;
@@ -3387,6 +3451,8 @@ class YqState {
       defaultColorMode: _asString(json['defaultColorMode'], fallback: 'yuv420'),
       defaultTargetFps: _asInt(json['defaultTargetFps'], fallback: 60),
       defaultGamepadAutoEnable: _asBool(json['defaultGamepadAutoEnable']),
+      prioritizeMotion: _asBool(json['prioritizeMotion']),
+      adaptiveText: _asBool(json['adaptiveText']),
       account: YqAccountState.fromJson(_asMap(json['account'])),
       security: YqSecurityState.fromJson(_asMap(json['security'])),
       service: YqServiceState.fromJson(_asMap(json['service'])),
@@ -3396,8 +3462,10 @@ class YqState {
       connectionTrace: YqConnectionTrace.tryParse(json['connectionTrace']),
       aiSkill: YqAiSkillState.fromJson(_asMap(json['aiSkill'])),
       gnb: YqGnbState.fromJson(_asMap(json['gnb'])),
+      // Collapse exact repeats only. Conflicting targets must reach DeviceDirectory.
       devices: _asList(json['devices'])
           .map((e) => YqDeviceItem.fromJson(_asMap(e)))
+          .toSet()
           .toList(growable: false),
       recentDevices: _asList(json['recentDevices'])
           .map((e) => YqRecentDevice.fromJson(_asMap(e)))
@@ -3453,6 +3521,8 @@ class YqState {
     String? defaultColorMode,
     int? defaultTargetFps,
     bool? defaultGamepadAutoEnable,
+    bool? prioritizeMotion,
+    bool? adaptiveText,
     YqAccountState? account,
     YqSecurityState? security,
     YqServiceState? service,
@@ -3506,6 +3576,8 @@ class YqState {
       defaultTargetFps: defaultTargetFps ?? this.defaultTargetFps,
       defaultGamepadAutoEnable:
           defaultGamepadAutoEnable ?? this.defaultGamepadAutoEnable,
+      prioritizeMotion: prioritizeMotion ?? this.prioritizeMotion,
+      adaptiveText: adaptiveText ?? this.adaptiveText,
       account: account ?? this.account,
       security: security ?? this.security,
       service: service ?? this.service,
@@ -3568,6 +3640,9 @@ class YqShareParseResult {
   );
 
   static bool containsCredentials(String text) => _credential.hasMatch(text);
+
+  static String safePeerLabel(String label) =>
+      containsCredentials(label) ? '远程桌面' : label;
 
   const YqShareParseResult({
     required this.ok,

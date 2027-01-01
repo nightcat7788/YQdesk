@@ -236,7 +236,7 @@ pub fn find_offline_vdd_inf_with_env(
     find_vdd_inf_in_dir(&data_dir.join("drivers").join("vdd"))
 }
 
-fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], String> {
+pub(crate) fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], String> {
     let trimmed = hex.trim();
     if trimmed.len() != 64 {
         return Err("无效的 SHA-256 指纹配置长度".to_owned());

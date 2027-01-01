@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
@@ -20,8 +21,9 @@ class SessionRepair extends StatefulWidget {
 
 typedef _Fix = (String, YqRepairDestination, String);
 
-_Fix _fixFor(String? reason, YqState state) {
+_Fix _fixFor(String? reason, YqState state, String target) {
   final g = state.gnb;
+  final mac = defaultTargetPlatform == TargetPlatform.macOS;
   const devices = YqRepairDestination.devices;
   const configure = YqRepairDestination.configure;
   const nearby = YqRepairDestination.nearby;
@@ -36,7 +38,10 @@ _Fix _fixFor(String? reason, YqState state) {
     if (!g.supported) {
       return ('查找附近设备', nearby, '本机不支持内置 GNB。请在同一局域网中连接。');
     }
-    if (!g.running && !g.serviceManaged && (!g.binaryFound || !g.wintunFound)) {
+    if (!g.running &&
+        (mac || !g.serviceManaged) &&
+        (!g.binaryFound || (!mac && !g.wintunFound))) {
+      if (mac) return ('检查组件', configure, '请换用包含 OpenGNB 的 Mac 版。');
       final missing = [
         if (!g.binaryFound) 'OpenGNB',
         if (!g.wintunFound) 'Wintun',
@@ -53,10 +58,19 @@ _Fix _fixFor(String? reason, YqState state) {
         '刷新后核对设备身份和新地址，再从 GNB 内网重新选择设备。',
       );
     }
+    final macPeerWithoutLan =
+        reason == 'gnb_not_ready' &&
+        state.connectionTrace?.failureOn(YqSessionRoute.lan)?.reason ==
+            'no_lan_address' &&
+        isMacPlatform(
+          DeviceDirectory(state).lookup(target)?.device.platform ?? '',
+        );
     return (
       '查看 GNB 节点',
       YqRepairDestination.gnb,
-      '请确认对方在线并已加入同一专网。仅分配地址时还不能确认链路可用。',
+      macPeerWithoutLan
+          ? '请在 Mac 端打开「GNB 内网」。若提示需要授权，请进入「配置内网」，点击「保存并应用」并完成系统授权。旧版缺少组件时可改用同一局域网。'
+          : '请确认对方在线并已加入同一专网。仅分配地址时还不能确认链路可用。',
     );
   }
   return switch (reason) {
@@ -101,6 +115,7 @@ class _SessionRepairState extends State<SessionRepair> {
     final g = state.gnb;
     return (
       target,
+      widget.bridge.lastConnectModeLabel,
       state.deviceId,
       state.serverUrl,
       state.account.username,
@@ -206,10 +221,15 @@ class _SessionRepairState extends State<SessionRepair> {
         ? last?.reason
         : null;
     final auth = _requestCode(s);
+    final peer = auth
+        ? DeviceDirectory(s).lookup(widget.bridge.lastConnectTarget)
+        : null;
+    final name = peer?.device.connectionName ?? '';
     final lanFailure = trace?.lanDialFailureLabel;
     final (action, destination, advice) = _fixFor(
       lanFailure == null ? reason : 'lan_failed',
       s,
+      widget.bridge.lastConnectTarget,
     );
     final lan = trace?.failureOn(YqSessionRoute.lan);
     final gnb = trace?.failureOn(YqSessionRoute.gnb);
@@ -266,6 +286,31 @@ class _SessionRepairState extends State<SessionRepair> {
                       ),
                     ],
                   ),
+                  if (auth) ...[
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        if (name.isNotEmpty && peer?.isSelf == false) ...[
+                          Flexible(
+                            child: Text(
+                              name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                        ],
+                        Text(
+                          widget.bridge.lastConnectModeLabel,
+                          style: TextStyle(color: p.navActiveFg),
+                        ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   Text(
                     _invalidated

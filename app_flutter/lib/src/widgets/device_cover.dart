@@ -47,10 +47,10 @@ class _CoverPainter extends CustomPainter {
   }
 
   void _silk(Canvas canvas, bool blue) {
-    final glint = blue ? const Color(0xFF80D9FF) : const Color(0xFFFFB5B1);
-    final accent = blue ? const Color(0xFF346CFF) : const Color(0xFFA769F2);
-    final shadow = blue ? const Color(0xFF112D95) : const Color(0xFF533095);
-    const ink = Color(0xFF070F2E);
+    final glint = blue ? const Color(0xFF8FC9F2) : const Color(0xFFAAC1F4);
+    final accent = blue ? const Color(0xFF2469AB) : const Color(0xFF52679E);
+    final shadow = blue ? const Color(0xFF103D6C) : const Color(0xFF2A406B);
+    const ink = Color(0xFF0A203E);
     final peak = 640 + variation * 120;
     final paint = Paint()
       ..shader = ui.Gradient.radial(
@@ -62,8 +62,8 @@ class _CoverPainter extends CustomPainter {
     canvas.drawPaint(paint);
 
     // Stagger the crests and the specular highlights across the folds.
-    for (int i = 0; i < 9; i++) {
-      final t = i / 8;
+    for (int i = 0; i < 6; i++) {
+      final t = i / 5;
       final x = peak - 470 * t + 32 * math.sin(i * 1.3);
       final y = 32 + 225 * t;
       final fold = Path()

@@ -81,19 +81,24 @@ impl LiveInputSink {
 
     pub fn send_kind(&self, kind: InputKind) {
         let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.enqueue(guard.as_ref(), kind);
+    }
+
+    fn enqueue(&self, sender: Option<&InputSender>, kind: InputKind) -> Result<(), &'static str> {
         #[cfg(any(windows, target_os = "macos"))]
         if !self.accepts(&kind) {
-            return;
+            return Err("请等待远端画面就绪后再输入");
         }
+        let sender = sender.ok_or("远端输入尚未连接")?;
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let event = InputEvent {
             seq,
             t_ns: monotonic_ns(),
             kind,
         };
-        if let Some(sender) = guard.as_ref() {
-            let _ = sender.send(event);
-        }
+        sender
+            .send(event)
+            .map_err(|_| "输入连接已断开，请核对远端已输入的内容")
     }
 
     pub fn mouse_move(&self, nx: f32, ny: f32) {
@@ -176,8 +181,12 @@ impl LiveInputSink {
         self.send_kind(InputKind::PointerMode { relative });
     }
 
-    pub fn send_text(&self, text: &str) {
-        for_each_text_chunk(text, |chunk| self.send_kind(InputKind::Text(chunk)));
+    pub fn send_text(&self, text: &str) -> Result<(), &'static str> {
+        // Never deliver the rest of a long commit to a replacement session.
+        let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        for_each_text_chunk(text, |chunk| {
+            self.enqueue(guard.as_ref(), InputKind::Text(chunk))
+        })
     }
 
     pub fn send_shortcut(&self, combo: &str) -> Result<(), String> {
@@ -193,7 +202,10 @@ impl LiveInputSink {
     }
 }
 
-fn for_each_text_chunk(text: &str, mut send: impl FnMut(String)) {
+fn for_each_text_chunk(
+    text: &str,
+    mut send: impl FnMut(String) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
     let mut rest = cleaned.as_str();
     while !rest.is_empty() {
@@ -206,9 +218,10 @@ fn for_each_text_chunk(text: &str, mut send: impl FnMut(String)) {
         if rest[..end].ends_with('\r') && rest[end..].starts_with('\n') {
             end -= 1;
         }
-        send(rest[..end].to_owned());
+        send(rest[..end].to_owned())?;
         rest = &rest[end..];
     }
+    Ok(())
 }
 
 pub fn norm_coord(v: f32) -> u16 {
@@ -251,7 +264,11 @@ mod tests {
 
     fn check_chunks(text: &str) {
         let mut chunks = Vec::new();
-        for_each_text_chunk(text, |part| chunks.push(part));
+        for_each_text_chunk(text, |part| {
+            chunks.push(part);
+            Ok(())
+        })
+        .unwrap();
         let cleaned = text.replace('\0', "");
         assert_eq!(chunks.concat(), cleaned);
         assert!(
@@ -281,6 +298,24 @@ mod tests {
             }
             assert_eq!(injected, cleaned.replace("\r\n", "\n").replace('\r', "\n"));
         }
+    }
+
+    #[test]
+    fn text_delivery_stops_on_first_error() {
+        let sink = LiveInputSink::default();
+        assert!(sink.send_text("你好").is_err());
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            sink.wait_for_frame(true);
+            assert_eq!(sink.send_text("你好"), Err("请等待远端画面就绪后再输入"));
+        }
+        let mut calls = 0;
+        let result = for_each_text_chunk(&"中".repeat(1024), |_| {
+            calls += 1;
+            if calls == 2 { Err("closed") } else { Ok(()) }
+        });
+        assert_eq!(result, Err("closed"));
+        assert_eq!(calls, 2);
     }
 
     #[test]

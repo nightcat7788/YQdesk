@@ -901,15 +901,36 @@ fn is_gnb_wintun(name: &str, adapter: &str, ip: Ipv4Addr) -> bool {
             .eq_ignore_ascii_case(&expected)
 }
 
-fn gnb_interface_up(ip: Ipv4Addr) -> bool {
-    if_addrs::get_if_addrs().is_ok_and(|interfaces| {
-        interfaces.iter().any(|iface| {
-            let up = iface.is_oper_up() && iface.ip() == IpAddr::V4(ip);
-            #[cfg(windows)]
-            let up = up && is_gnb_wintun(&iface.name, &iface.adapter_name, ip);
-            up
-        })
-    })
+#[cfg(any(target_os = "macos", test))]
+fn is_gnb_utun(name: &str, expected: Option<&str>) -> bool {
+    expected.is_none_or(|s| s == name)
+        && name
+            .strip_prefix("utun")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[test]
+fn only_numeric_utun_names_are_valid() {
+    assert!(is_gnb_utun("utun12", None));
+    assert!(is_gnb_utun("utun12", Some("utun12")));
+    assert!(!is_gnb_utun("utun12", Some("utun1")));
+    for name in ["en0", "utun", "utun-1", "utun0abc"] {
+        assert!(!is_gnb_utun(name, Some(name)));
+    }
+}
+
+/// A failed enumeration must not be mistaken for a missing, previously authorized adapter.
+pub fn gnb_interface_up(ip: Ipv4Addr, mac_utun: Option<&str>) -> std::io::Result<bool> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = mac_utun;
+    Ok(if_addrs::get_if_addrs()?.iter().any(|iface| {
+        let up = iface.is_oper_up() && iface.ip() == IpAddr::V4(ip);
+        #[cfg(windows)]
+        let up = up && is_gnb_wintun(&iface.name, &iface.adapter_name, ip);
+        #[cfg(target_os = "macos")]
+        let up = up && is_gnb_utun(&iface.name, mac_utun);
+        up
+    }))
 }
 
 const GNB_CTL_MAX_STDOUT_BYTES: usize = 256 * 1024;
@@ -938,6 +959,15 @@ pub fn sample_gnb_ctl(
     ctl_exe: &Path,
     ctl_map: &Path,
     timeout: std::time::Duration,
+) -> Result<GnbCtlStatus, String> {
+    sample_gnb_ctl_on_interface(ctl_exe, ctl_map, timeout, None)
+}
+
+pub fn sample_gnb_ctl_on_interface(
+    ctl_exe: &Path,
+    ctl_map: &Path,
+    timeout: std::time::Duration,
+    mac_utun: Option<&str>,
 ) -> Result<GnbCtlStatus, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -990,7 +1020,9 @@ pub fn sample_gnb_ctl(
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| "读取 gnb_ctl 输出失败".to_owned())?;
-    checked_ctl_output(success, &bytes, gnb_interface_up)
+    checked_ctl_output(success, &bytes, |ip| {
+        gnb_interface_up(ip, mac_utun).unwrap_or(false)
+    })
 }
 
 /// Only run the Windows engine/driver combination validated for our UDP policy.

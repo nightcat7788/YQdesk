@@ -67,6 +67,7 @@ async fn receipt_requires_opt_in_and_successful_input_and_is_sent_only_once() {
     for (flags, fail, expected) in [
         (0, false, false),
         (FEATURE_INPUT_RECEIPT, true, false),
+        (yq_core::protocol::FEATURE_INPUT_ECHO, true, false),
         (FEATURE_INPUT_RECEIPT, false, true),
     ] {
         let (host, client) =

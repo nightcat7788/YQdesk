@@ -730,8 +730,10 @@ fn unavailable(
     let s = state.lock();
     let reason = if !allows_gnb(&s.network_route_mode) {
         "当前仅允许局域网直连，跨网请在网络设置中选择 GNB"
-    } else if !s.gnb.running && !s.gnb.supported && !cfg!(windows) {
+    } else if !s.gnb.running && !s.gnb.supported {
         "GNB 未运行，当前平台暂不支持内置 GNB 组网"
+    } else if cfg!(target_os = "macos") && !s.gnb.running && !s.gnb.binary_found {
+        "缺少 Mac 版 OpenGNB 组件，请使用包含 GNB 的 YQdesk 版本"
     } else if !s.gnb.running && attempted_lan {
         "GNB 未运行，局域网直连无需开启 GNB"
     } else if !s.gnb.running {

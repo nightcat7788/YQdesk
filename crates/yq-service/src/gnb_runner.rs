@@ -242,35 +242,63 @@ fn open_non_reparse_regular_file(path: &Path) -> Result<std::fs::File, String> {
     }
 }
 
+fn is_protected_service_subdir(user_conf_dir: &Path, gnb_dir: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    let candidate = norm(user_conf_dir);
+    let mut forbidden = vec![norm(gnb_dir)];
+    if let Some(root) = gnb_dir.parent() {
+        forbidden.push(norm(&root.join("private")));
+    }
+    forbidden
+        .iter()
+        .any(|f| candidate == *f || candidate.starts_with(&format!("{f}\\")))
+}
+
 /// Atomically copies validated non-reparse regular files (`<= 1 MiB` total)
 /// from `user_conf_dir` into `gnb_dir\staged_conf` (protected by `PRIVATE_DIR_SDDL`)
 /// and re-validates the `SYSTEM`-owned staged directory via [`parse_gnb_conf_dir`]
 /// to eliminate user-directory TOCTOU races before launching `gnb.exe -c`.
+///
+/// On Windows production builds, reading `user_conf_dir` executes under the
+/// active console user's NTFS impersonation token so `LocalSystem` never
+/// bypasses user ACLs, then reverts to `SYSTEM` before writing `staged_conf`.
 pub fn stage_custom_conf_dir_for_service(
     user_conf_dir: &Path,
     gnb_dir: &Path,
 ) -> Result<PathBuf, String> {
-    let _ = parse_gnb_conf_dir(user_conf_dir)?;
+    if is_protected_service_subdir(user_conf_dir, gnb_dir) {
+        return Err("拒绝暂存系统服务受保护目录作为自定义配置目录".to_owned());
+    }
     ensure_tree_no_reparse_points(gnb_dir)?;
 
-    let staging_tmp = gnb_dir.join("staged_conf.tmp");
-    let staged_dir = gnb_dir.join("staged_conf");
-    ensure_not_reparse_point(&staging_tmp)?;
-    ensure_not_reparse_point(&staged_dir)?;
-    if staging_tmp.exists() {
-        ensure_tree_no_reparse_points(&staging_tmp)?;
-        std::fs::remove_dir_all(&staging_tmp).map_err(|e| format!("清理旧暂存目录失败：{e}"))?;
-    }
-    std::fs::create_dir_all(&staging_tmp)
-        .map_err(|e| format!("创建暂存目录 {} 失败：{e}", staging_tmp.display()))?;
-
-    let copy_res = (|| -> Result<(), String> {
+    type StagedConfPayload = (Vec<PathBuf>, Vec<(PathBuf, Vec<u8>)>);
+    // Phase 1: Validate and read regular user files into bounded memory (<= 1 MiB)
+    // under console-user impersonation so LocalSystem never bypasses NTFS ACLs.
+    let (staged_dirs, staged_files) = (|| -> Result<StagedConfPayload, String> {
+        #[cfg(all(windows, not(test)))]
+        let _imp_guard = {
+            use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+            let sid = unsafe { WTSGetActiveConsoleSessionId() };
+            if sid == 0xFFFF_FFFF {
+                return Err("自定义配置暂存需要交互桌面用户登录以校验文件权限".to_owned());
+            }
+            yq_platform_windows::sysinfo::ConsoleUserImpersonationGuard::enter(sid)?
+        };
+        let _ = parse_gnb_conf_dir(user_conf_dir)?;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut stack: Vec<(PathBuf, PathBuf, usize)> =
-            vec![(user_conf_dir.to_path_buf(), staging_tmp.clone(), 0)];
+            vec![(user_conf_dir.to_path_buf(), PathBuf::new(), 0)];
         let mut file_count = 0usize;
         let mut total_bytes = 0u64;
 
-        while let Some((src_dir, dst_dir, depth)) = stack.pop() {
+        while let Some((src_dir, rel_dir, depth)) = stack.pop() {
             ensure_not_reparse_point(&src_dir)?;
             let entries = std::fs::read_dir(&src_dir)
                 .map_err(|e| format!("读取配置目录 {} 失败：{e}", src_dir.display()))?;
@@ -298,15 +326,14 @@ pub fn stage_custom_conf_dir_for_service(
                 ensure_not_reparse_point(&src_child)?;
                 let md = std::fs::symlink_metadata(&src_child)
                     .map_err(|e| format!("读取 {} 元数据失败：{e}", src_child.display()))?;
-                let dst_child = dst_dir.join(&file_name);
+                let rel_child = rel_dir.join(&file_name);
 
                 if md.is_dir() {
                     if depth + 1 > MAX_CUSTOM_CONF_DEPTH {
                         return Err("自定义配置目录层级过深".to_owned());
                     }
-                    std::fs::create_dir(&dst_child)
-                        .map_err(|e| format!("创建暂存子目录失败：{e}"))?;
-                    stack.push((src_child, dst_child, depth + 1));
+                    dirs.push(rel_child.clone());
+                    stack.push((src_child, rel_child, depth + 1));
                 } else if md.is_file() {
                     file_count += 1;
                     if file_count > MAX_CUSTOM_CONF_FILES {
@@ -323,18 +350,7 @@ pub fn stage_custom_conf_dir_for_service(
                         return Err("自定义配置目录总大小超过 1 MiB 安全限额".to_owned());
                     }
                     total_bytes += buf.len() as u64;
-
-                    let mut dst_file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&dst_child)
-                        .map_err(|e| format!("写入暂存文件 {} 失败：{e}", dst_child.display()))?;
-                    dst_file
-                        .write_all(&buf)
-                        .map_err(|e| format!("落盘暂存文件失败：{e}"))?;
-                    dst_file
-                        .flush()
-                        .map_err(|e| format!("刷新暂存文件失败：{e}"))?;
+                    files.push((rel_child, buf));
                 } else {
                     return Err(format!(
                         "配置目录包含不支持的特殊文件类型：{}",
@@ -342,6 +358,40 @@ pub fn stage_custom_conf_dir_for_service(
                     ));
                 }
             }
+        }
+        Ok((dirs, files))
+    })()?;
+
+    // Phase 2: Write validated buffers into SYSTEM-owned PRIVATE_DIR_SDDL staging dir.
+    let staging_tmp = gnb_dir.join("staged_conf.tmp");
+    let staged_dir = gnb_dir.join("staged_conf");
+    ensure_not_reparse_point(&staging_tmp)?;
+    ensure_not_reparse_point(&staged_dir)?;
+    if staging_tmp.exists() {
+        ensure_tree_no_reparse_points(&staging_tmp)?;
+        std::fs::remove_dir_all(&staging_tmp).map_err(|e| format!("清理旧暂存目录失败：{e}"))?;
+    }
+    std::fs::create_dir_all(&staging_tmp)
+        .map_err(|e| format!("创建暂存目录 {} 失败：{e}", staging_tmp.display()))?;
+
+    let copy_res = (|| -> Result<(), String> {
+        for rel_dir in staged_dirs {
+            std::fs::create_dir_all(staging_tmp.join(rel_dir))
+                .map_err(|e| format!("创建暂存子目录失败：{e}"))?;
+        }
+        for (rel_file, buf) in staged_files {
+            let dst_child = staging_tmp.join(rel_file);
+            let mut dst_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst_child)
+                .map_err(|e| format!("写入暂存文件 {} 失败：{e}", dst_child.display()))?;
+            dst_file
+                .write_all(&buf)
+                .map_err(|e| format!("落盘暂存文件失败：{e}"))?;
+            dst_file
+                .flush()
+                .map_err(|e| format!("刷新暂存文件失败：{e}"))?;
         }
         Ok(())
     })();
@@ -1059,5 +1109,13 @@ mod tests {
         .unwrap();
         let err = stage_custom_conf_dir_for_service(&user_conf, &gnb_dir).unwrap_err();
         assert!(err.contains("1 MiB"), "unexpected err: {err}");
+
+        // Protected service private/ and gnb/ directories must be rejected outright.
+        let private_dir = tmp.path().join("private");
+        std::fs::create_dir_all(&private_dir).unwrap();
+        let err = stage_custom_conf_dir_for_service(&private_dir, &gnb_dir).unwrap_err();
+        assert!(err.contains("受保护目录"), "unexpected err: {err}");
+        let err = stage_custom_conf_dir_for_service(&gnb_dir, &gnb_dir).unwrap_err();
+        assert!(err.contains("受保护目录"), "unexpected err: {err}");
     }
 }

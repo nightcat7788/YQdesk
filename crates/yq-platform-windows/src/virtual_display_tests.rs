@@ -1,5 +1,114 @@
 use super::*;
 
+fn slot(name: &str, attached: bool, usable: bool) -> GdiAdapterInfo {
+    GdiAdapterInfo {
+        device_name: name.into(),
+        friendly_name: String::new(),
+        is_primary: false,
+        attached,
+        is_virtual: true,
+        vdd_backend: Some("VirtualDisplay"),
+        usable,
+        monitor_path: (attached && usable).then(|| format!("monitor-{name}")),
+    }
+}
+
+#[test]
+fn empty_adapter_slots_are_not_targets_and_cannot_hide_a_usable_output() {
+    let mut devices = vec![slot("empty", false, false); 10];
+    assert!(usable_virtual_adapter(&devices).unwrap().is_none());
+    let inactive = probe_virtual_adapters(&devices).unwrap();
+    assert!(inactive.installed && !inactive.ready);
+    devices.push(slot("available", false, true));
+    assert_eq!(
+        usable_virtual_adapter(&devices)
+            .unwrap()
+            .unwrap()
+            .device_name,
+        "available"
+    );
+    devices.push(slot("active", true, true));
+    assert_eq!(
+        usable_virtual_adapter(&devices)
+            .unwrap()
+            .unwrap()
+            .device_name,
+        "active"
+    );
+    devices.push(slot("ambiguous", true, true));
+    assert!(usable_virtual_adapter(&devices).is_err());
+}
+
+#[test]
+fn ambiguous_outputs_block_activation() {
+    for devices in [
+        vec![slot("a", true, true), slot("b", true, true)],
+        vec![slot("a", true, false), slot("b", false, true)],
+        vec![slot("a", false, true), slot("b", false, true)],
+    ] {
+        let probe = probe_virtual_adapters(&devices).unwrap();
+        assert!(probe.installed && !probe.ready);
+        assert!(prepare_virtual_target(&devices).is_err());
+    }
+}
+
+#[test]
+fn mtt_requires_a_real_output_and_never_masks_another_driver() {
+    let mut idle = slot("idle", false, false);
+    idle.vdd_backend = Some("MttVDD");
+    assert!(
+        !probe_virtual_adapters(std::slice::from_ref(&idle))
+            .unwrap()
+            .ready
+    );
+    assert!(prepare_virtual_target(std::slice::from_ref(&idle)).is_err());
+    for attached in [true, false] {
+        let devices = [idle.clone(), slot("other", attached, true)];
+        let chosen = prepare_virtual_target(&devices).unwrap();
+        assert_eq!(chosen.device_name, "other");
+    }
+    let mut active = slot("mtt", true, true);
+    active.vdd_backend = Some("MttVDD");
+    assert!(probe_virtual_adapters(&[active]).unwrap().ready);
+}
+
+#[test]
+#[ignore = "read-only Windows display readiness probe, requires an interactive desktop"]
+fn inspect_virtual_display_readiness() {
+    // Match the Windows runner manifest and the service desktop agent.
+    // Otherwise DXGI may report logical coordinates on a scaled monitor.
+    crate::dpi::enable_per_monitor_v2().unwrap();
+    let mut backend = Win32VddBackend::new();
+    let before = backend.capture_original_modes().unwrap();
+    let driver = backend.detect_driver();
+    let adapters = enumerate_gdi_adapters();
+    let virtuals: Vec<_> = adapters.iter().filter(|a| a.is_virtual).collect();
+    println!(
+        "driver={} installed={} ready={} virtual_slots={} usable={} attached={}",
+        driver.backend,
+        driver.installed,
+        driver.ready,
+        virtuals.len(),
+        virtuals.iter().filter(|a| a.usable).count(),
+        virtuals.iter().filter(|a| a.attached).count()
+    );
+    for output in backend.list_active_outputs().unwrap() {
+        println!(
+            "active={} virtual={} size={}x{} hz={}",
+            output.display_id, output.is_virtual, output.width, output.height, output.refresh_hz
+        );
+        let mode = before
+            .iter()
+            .find(|m| m.device_name == output.device_name)
+            .unwrap();
+        assert_eq!(
+            (u32::from(output.width), u32::from(output.height)),
+            (mode.width, mode.height)
+        );
+    }
+    assert_eq!(before, backend.capture_original_modes().unwrap());
+}
+
 #[test]
 fn resolution_sanitization_even_aligns_clamps_and_normalizes_refresh_hz() {
     for ((w, h), want) in [
@@ -33,6 +142,10 @@ fn resolution_sanitization_even_aligns_clamps_and_normalizes_refresh_hz() {
 #[test]
 fn vdd_signature_classifier_and_missing_inf_helper_behave_safely() {
     assert_eq!(classify_vdd_signature("ROOT\\MttVDD\\0000"), Some("MttVDD"));
+    assert_eq!(
+        classify_vdd_signature("Virtual Display Driver"),
+        Some("MttVDD")
+    );
     assert_eq!(
         classify_vdd_signature("Virtual Display Driver (HDR)"),
         Some("VirtualDisplay")
@@ -308,6 +421,7 @@ impl VirtualDisplayBackend for FailingRestoreBackend {
         VddDriverInfo {
             supported: true,
             installed: true,
+            ready: true,
             backend: "FakeFail".to_owned(),
             status_message: String::new(),
         }
@@ -446,6 +560,182 @@ fn start_virtual(ctrl: &VirtualDisplayController) -> VirtualDisplayOutcome {
 
 fn stop_virtual(ctrl: &VirtualDisplayController) -> VirtualDisplayOutcome {
     ctrl.apply_mode(VirtualDisplayMode::Off, 1920, 1080, 60, 1, (1600, 900))
+}
+
+#[test]
+fn follow_only_resizes_the_active_session_screen_and_restores_original_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctrl, state) = fake_controller(dir.path());
+    let physical = state.lock().unwrap().outputs.clone();
+    let follow = |id, from, to| ctrl.resize_active_virtual(id, from, to, 60);
+    assert!(follow(0, (1920, 1080), (1280, 720)).is_err());
+    assert!(!display_recovery_path(dir.path()).exists());
+    assert!(start_virtual(&ctrl).should_switch_capture);
+    let position = state.lock().unwrap().outputs[1].pos_x;
+    assert!(follow(0, (1920, 1080), (1280, 720)).is_err());
+    assert!(follow(1, (1920, 1080), (1280, 720)).is_err());
+    assert!(follow(1, (1600, 900), (1279, 720)).is_err());
+    assert!(follow(1, (1600, 900), (3842, 2160)).is_err());
+    for (from, to) in [((1600, 900), (1280, 720)), ((1280, 720), (2560, 1440))] {
+        let next = follow(1, from, to).unwrap();
+        assert!(next.should_switch_capture);
+        assert_eq!(next.state.active_display_id, 1);
+        assert_eq!(next.state.mode, VirtualDisplayMode::ExtendSecond);
+        assert_eq!((next.state.width, next.state.height), to);
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.outputs[0], physical[0]);
+        assert_eq!(guard.ensure_calls.len(), 1);
+        assert_eq!(guard.outputs[1].pos_x, position);
+        let record = read_display_recovery_file(dir.path()).unwrap();
+        let saved = record.session_output.unwrap();
+        assert_eq!(
+            (saved.width, saved.height),
+            (u32::from(to.0), u32::from(to.1))
+        );
+    }
+    assert!(stop_virtual(&ctrl).should_switch_capture);
+    assert_eq!(state.lock().unwrap().outputs, physical);
+    assert!(follow(1, (2560, 1440), (1440, 900)).is_err());
+    assert!(!display_recovery_path(dir.path()).exists());
+}
+
+#[test]
+fn follow_refuses_missing_driver_reused_identity_or_ambiguous_virtual_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctrl, state) = fake_controller(dir.path());
+    assert!(start_virtual(&ctrl).should_switch_capture);
+    let original = state.lock().unwrap().outputs.clone();
+    let recovery = read_display_recovery_file(dir.path()).unwrap();
+    for variant in 0..7 {
+        let before = {
+            let mut guard = state.lock().unwrap();
+            guard.outputs.clone_from(&original);
+            guard.driver_installed = true;
+            match variant {
+                0 => guard.driver_installed = false,
+                1 => guard.outputs[1].display_id = 2,
+                2 => guard.outputs[1].friendly_name = "replacement".into(),
+                3 => guard.outputs[1].is_virtual = false,
+                4 => guard.outputs.push(original[1].clone()),
+                5 => guard.outputs.truncate(1),
+                _ => guard.outputs[1].pos_x += 1,
+            }
+            guard.outputs.clone()
+        };
+        assert!(
+            ctrl.resize_active_virtual(1, (1600, 900), (1280, 720), 60)
+                .is_err()
+        );
+        assert_eq!(state.lock().unwrap().outputs, before);
+        assert_eq!(
+            read_display_recovery_file(dir.path()).as_ref(),
+            Some(&recovery)
+        );
+    }
+    state.lock().unwrap().outputs = original;
+    assert!(stop_virtual(&ctrl).should_switch_capture);
+}
+
+#[test]
+fn unsupported_first_window_can_retry_and_waits_for_the_capture_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = display_recovery_path(dir.path());
+    let (mut backend, state) = FakeVddBackend::with_single_physical(true, Some(path.clone()));
+    let original = state.lock().unwrap().outputs.clone();
+    backend.reject_next_mount = true;
+    backend.previous_outputs = Some(original.clone());
+    let ctrl = VirtualDisplayController::with_backend(
+        dir.path().to_owned(),
+        Box::new(backend),
+        0,
+        (1920, 1080),
+    );
+    let request =
+        |w, h| ctrl.apply_mode(VirtualDisplayMode::MatchClient, w, h, 60, 0, (1920, 1080));
+    assert!(!request(1410, 922).should_switch_capture);
+    assert!(!path.exists());
+    assert_eq!(state.lock().unwrap().outputs, original);
+    let retry = request(1280, 720);
+    assert!(retry.should_switch_capture);
+    assert_eq!(retry.state.active_display_id, 1);
+    assert!(
+        read_display_recovery_file(dir.path())
+            .unwrap()
+            .session_output
+            .is_some()
+    );
+    ctrl.restore_and_clear();
+    assert_eq!(state.lock().unwrap().outputs, original);
+    assert!(!path.exists());
+}
+
+#[test]
+fn follow_waits_for_dxgi_after_gdi_updates_and_preserves_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut backend, state) = FakeVddBackend::with_single_physical(true, None);
+    backend.delay_first_read = true;
+    let ctrl = VirtualDisplayController::with_backend(
+        dir.path().to_owned(),
+        Box::new(backend),
+        0,
+        (1920, 1080),
+    );
+    assert!(start_virtual(&ctrl).should_switch_capture);
+    let out = ctrl
+        .resize_active_virtual(1, (1600, 900), (1280, 720), 60)
+        .unwrap();
+    assert!(out.should_switch_capture);
+    assert_eq!((out.state.width, out.state.height), (1280, 720));
+    let saved = read_display_recovery_file(dir.path())
+        .unwrap()
+        .session_output
+        .unwrap();
+    assert_eq!((saved.width, saved.height), (1280, 720));
+    ctrl.restore_and_clear();
+    assert_eq!(state.lock().unwrap().outputs.len(), 1);
+    assert!(!display_recovery_path(dir.path()).exists());
+}
+
+#[test]
+fn follow_does_not_resume_a_stale_capture_if_recovery_write_fails_after_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctrl, state) = fake_controller(dir.path());
+    assert!(start_virtual(&ctrl).should_switch_capture);
+    let temp = dir
+        .path()
+        .join(format!("display_recovery.{}.tmp", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    let refusal = ctrl
+        .resize_active_virtual(1, (1600, 900), (1280, 720), 60)
+        .unwrap_err();
+    assert!(refusal.capture_lost);
+    assert_eq!(state.lock().unwrap().outputs[1].width, 1280);
+    ctrl.restore_and_clear();
+    assert_eq!(state.lock().unwrap().outputs.len(), 1);
+    assert!(!display_recovery_path(dir.path()).exists());
+}
+
+#[test]
+fn headless_fallback_alone_cannot_enable_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, state) = FakeVddBackend::headless(true, Some(display_recovery_path(dir.path())));
+    let ctrl = VirtualDisplayController::with_backend(
+        dir.path().to_owned(),
+        Box::new(fake),
+        0,
+        (1920, 1080),
+    );
+    let screen = ctrl.ensure_headless_fallback().unwrap().unwrap();
+    assert!(
+        ctrl.resize_active_virtual(
+            screen.display_id,
+            (screen.width, screen.height),
+            (1280, 720),
+            60
+        )
+        .is_err()
+    );
+    assert_eq!(state.lock().unwrap().outputs, vec![screen]);
 }
 
 #[test]

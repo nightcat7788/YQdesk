@@ -64,6 +64,56 @@ Future<void> _quick(WidgetTester tester) async {
 }
 
 void main() {
+  test('only an unaliased remote Mac placeholder hides the hostname', () {
+    final directory = DeviceDirectory(_state);
+    final mac = _desktop.copyWith(
+      platform: 'macos-desktop',
+      name: '本机',
+      hostname: '本机',
+    );
+    expect(directory.access(mac).displayHostname, isEmpty);
+    for (final device in [
+      mac.copyWith(isSelf: true),
+      mac.copyWith(alias: '书房'),
+      mac.copyWith(name: '书房'),
+      mac.copyWith(platform: 'windows'),
+    ]) {
+      expect(directory.access(device).displayHostname, '本机');
+    }
+  });
+
+  test(
+    'repeated directory rows count once without hiding target conflicts',
+    () {
+      final pc = _desktop.copyWith(tags: ['工作', '渲染'], alias: '剪辑室');
+      final state = YqState.fromJson({
+        'devices': [pc.toJson(), _lan.toJson(), pc.toJson()],
+      });
+      final index = DeviceListIndex(state);
+      expect(index.online, 2);
+      expect(index.desktopRows, unorderedEquals([pc, _lan]));
+      expect(index.availableTags, ['工作', '渲染']);
+      expect(
+        desktopPeerTitle(
+          state.copyWith(session: state.session.copyWith(peerLabel: pc.id)),
+        ),
+        '剪辑室',
+      );
+
+      final conflict = DeviceListIndex(
+        YqState.fromJson({
+          'devices': [
+            pc.toJson(),
+            pc.copyWith(isLan: true, lanTarget: 'lan:other').toJson(),
+          ],
+        }),
+      );
+      expect(conflict.rows, hasLength(2));
+      expect(conflict.desktopRows, isEmpty);
+      expect(conflict.directory.lookup(pc.id)?.unavailable, '设备身份冲突');
+    },
+  );
+
   test(
     'reuse ordering and search only for an unchanged directory and identity',
     () {

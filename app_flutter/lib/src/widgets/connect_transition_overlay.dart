@@ -15,11 +15,13 @@ class YqConnectTransitionOverlay extends StatefulWidget {
     super.key,
     required this.session,
     required this.onCancel,
+    this.acceptsWindowKeys,
     this.isLanOrGnbHint,
   });
 
   final YqSessionState session;
   final VoidCallback onCancel;
+  final bool Function()? acceptsWindowKeys;
   final bool? isLanOrGnbHint;
 
   @override
@@ -53,7 +55,7 @@ class _YqConnectTransitionOverlayState
     _scheduleHelp();
     HardwareKeyboard.instance.addHandler(_handleHardwareKey);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_focusNode.hasFocus) {
+      if (mounted && !_focusNode.hasFocus && _acceptsWindowKeys) {
         _focusNode.requestFocus();
       }
     });
@@ -68,8 +70,11 @@ class _YqConnectTransitionOverlayState
     });
   }
 
+  // Native focus can change between a key event and the next Flutter build.
+  bool get _acceptsWindowKeys => widget.acceptsWindowKeys?.call() ?? true;
+
   bool _handleHardwareKey(KeyEvent event) {
-    if (!mounted) return false;
+    if (!mounted || !_acceptsWindowKeys) return false;
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.escape) {
       _cancel();

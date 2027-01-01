@@ -361,7 +361,7 @@ void main() {
   );
 
   testWidgets(
-    'Dropping files onto StreamScreen dispatches mountClipboard: true and shows Ctrl+V guidance; narrow 360x800 has zero overflow',
+    'Dropping files waits for the clipboard mount before Ctrl+V guidance; narrow 360x800 has zero overflow',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock(initialState: _connectedStreamState());
       addTearDown(bridge.dispose);
@@ -390,7 +390,9 @@ void main() {
         'mountClipboard': true,
       });
       expect(find.byKey(const Key('stream_toast_banner')), findsOneWidget);
-      expect(find.textContaining('Ctrl+V'), findsOneWidget);
+      expect(find.textContaining('远端确认后可粘贴'), findsOneWidget);
+      expect(find.textContaining('不支持时保存到远端接收目录'), findsOneWidget);
+      expect(find.textContaining('Ctrl+V'), findsNothing);
       expect(find.byKey(const Key('clipboard_sync_capsule')), findsOneWidget);
 
       Rect capsuleRect = tester.getRect(

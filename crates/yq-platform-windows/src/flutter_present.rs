@@ -33,7 +33,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
@@ -44,6 +45,7 @@ use yq_core::platform::{PlatformError, Presenter, VideoTexture};
 use crate::color::ColorConverter;
 use crate::gpu::{Gpu, create_bgra_texture};
 use crate::gpu_wait::GpuSync;
+use crate::hdr_tonemap::BgraPass;
 use crate::texture::WinTexture;
 
 /// C callback fired after a converted BGRA8 frame finishes GPU sync.
@@ -444,6 +446,64 @@ impl FlutterSurfacePool {
     }
 }
 
+/// A single reusable GPU surface for the HD receiver. The measurement harness
+/// scores the conversion and its filtered result from the exact same frame.
+pub struct HdTextPass {
+    shader: BgraPass,
+    input: ID3D11Texture2D,
+    input_srv: ID3D11ShaderResourceView,
+    size: (u32, u32),
+}
+
+impl HdTextPass {
+    /// Leave smaller desktops alone. The HD profiles are measured from full HD up.
+    pub fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Self>, PlatformError> {
+        if u64::from(width) * u64::from(height) < 1920 * 1080 {
+            return Ok(None);
+        }
+        let input = create_bgra_texture(
+            device,
+            width,
+            height,
+            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            Default::default(),
+        )?;
+        let mut input_srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            device
+                .CreateShaderResourceView(&input, None, Some(&mut input_srv))
+                .map_err(|e| PlatformError::Other(format!("CreateShaderResourceView(hd_text): {e}")))?;
+        }
+        let input_srv = input_srv.ok_or_else(|| {
+            PlatformError::Other("CreateShaderResourceView(hd_text) returned null".into())
+        })?;
+        Ok(Some(Self {
+            shader: BgraPass::for_hd_text(device)?,
+            input,
+            input_srv,
+            size: (width, height),
+        }))
+    }
+
+    /// Destination of the existing NV12 to BGRA video processor.
+    pub fn input(&self) -> &ID3D11Texture2D {
+        &self.input
+    }
+
+    /// Draw into the selected shared surface before the presenter's normal fence.
+    pub fn draw(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        dst: &ID3D11Texture2D,
+    ) -> Result<(), PlatformError> {
+        self.shader.draw_with_srv(context, &self.input_srv, dst)
+    }
+}
+
 /// [`Presenter`] implementation that converts decoded NV12 frames into the
 /// shared [`FlutterSurfacePool`]'s quad-buffered BGRA8 DXGI shared textures.
 pub struct FlutterDxgiPresenter {
@@ -452,6 +512,7 @@ pub struct FlutterDxgiPresenter {
     context: ID3D11DeviceContext,
     gpu_sync: GpuSync,
     converter: ColorConverter,
+    hd_text: Option<HdTextPass>,
     pool: Arc<FlutterSurfacePool>,
 }
 
@@ -486,8 +547,18 @@ impl FlutterDxgiPresenter {
             context: gpu.context.clone(),
             gpu_sync,
             converter,
+            hd_text: None,
             pool,
         })
+    }
+
+    /// Opt in only for the negotiated HD tier. Filter setup must never prevent
+    /// the session from displaying video on an unsupported device.
+    pub fn enable_hd_text(&mut self, width: u32, height: u32) {
+        self.hd_text = HdTextPass::new(&self.device, width, height).unwrap_or_else(|e| {
+            tracing::warn!(%e, "HD text filter unavailable");
+            None
+        });
     }
 }
 
@@ -514,8 +585,22 @@ impl Presenter for FlutterDxgiPresenter {
 
         match desc.Format {
             DXGI_FORMAT_NV12 => {
+                if self.hd_text.as_ref().is_some_and(|p| p.size != (width, height)) {
+                    // Release old-resolution input surface and retired RTV refs immediately on resize.
+                    self.hd_text = HdTextPass::new(&self.device, width, height).ok().flatten();
+                }
+                let pass = self.hd_text.as_mut().filter(|p| p.size == (width, height));
+                let target = pass.as_deref().map_or(&dst_tex, HdTextPass::input);
                 self.converter
-                    .nv12_to_bgra(&self.context, src_tex, &dst_tex, width, height)?;
+                    .nv12_to_bgra(&self.context, src_tex, target, width, height)?;
+                if let Some(pass) = pass
+                    && let Err(e) = pass.draw(&self.context, &dst_tex)
+                {
+                    tracing::warn!(%e, "HD text filter failed, reverting to unfiltered video");
+                    // Both textures are same-sized BGRA surfaces on this device.
+                    unsafe { self.context.CopyResource(&dst_tex, pass.input()) };
+                    self.hd_text = None;
+                }
             }
             DXGI_FORMAT_B8G8R8A8_UNORM => {
                 // Direct GPU copy for true-color 4:4:4 BGRA8 frames — zero chroma subsampling.

@@ -6,8 +6,21 @@ import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+import 'package:yqdesk_flutter/src/screens/stream_screen.dart';
+import 'package:yqdesk_flutter/src/widgets/stream_hud.dart';
 
 import 'support/desktop_texture.dart';
+
+class _TransferProbe extends YqTransferItem {
+  _TransferProbe() : super(id: 'probe', name: 'example.txt');
+  int checks = 0;
+
+  @override
+  bool get isActive {
+    checks++;
+    return super.isActive;
+  }
+}
 
 const _session = YqSessionState(
   phase: YqSessionPhase.connected,
@@ -72,9 +85,345 @@ Future<void> _tap(WidgetTester tester, String key) async {
   await tester.pumpAndSettle();
 }
 
+final _virtualSession = _session.copyWith(
+  virtualDisplayFollowSupported: true,
+  virtualDisplayMode: YqVirtualDisplayMode.extend,
+  displays: [
+    _session.displays.first.copyWith(active: true),
+    _session.displays.last.copyWith(active: false),
+  ],
+  displayReport: const YqDisplayReport(
+    seq: 1,
+    displayId: 37,
+    width: 1280,
+    height: 752,
+  ),
+);
+
+Iterable<Map<String, dynamic>> _resizes(YqFfiBridge b) =>
+    b.mockDispatchedCommands.where((c) => c['op'] == 'resize_virtual_display');
+
+Future<YqFfiBridge> _startFollow(WidgetTester tester) async {
+  final b = await _connect(tester);
+  b.setMockState(b.state.copyWith(session: _virtualSession));
+  await tester.pumpAndSettle();
+  await _tap(tester, 'session_displays');
+  expect(
+    tester.widget<Switch>(_key('session_resolution_follow')).value,
+    isFalse,
+  );
+  await _tap(tester, 'session_resolution_follow');
+  expect(
+    tester.widget<Switch>(_key('session_resolution_follow')).value,
+    isTrue,
+  );
+  await tester.pump(const Duration(milliseconds: 350));
+  expect(_resizes(b), isEmpty);
+  return b;
+}
+
+void _ack(
+  YqFfiBridge b, {
+  int? width,
+  int? requestId,
+  bool accepted = true,
+  int frame = 0,
+}) {
+  final request = _resizes(b).last;
+  final session = b.state.session;
+  b.setMockState(
+    b.state.copyWith(
+      session: session.copyWith(
+        frameSeq: frame,
+        displayReport: YqDisplayReport.fromJson({
+          'seq': session.displayReport.seq + 1,
+          'displayId': request['displayId'],
+          'requestId': requestId ?? request['requestId'],
+          'width': width ?? request['width'],
+          'height': request['height'],
+          'accepted': accepted,
+        }),
+      ),
+    ),
+  );
+}
+
 void main() {
   setUp(mockDesktopTexture);
   final windows = TargetPlatformVariant.only(TargetPlatform.windows);
+
+  testWidgets('desktop updates skip hidden floating transfer indicators', (
+    tester,
+  ) async {
+    final bridge = await _connect(tester);
+    final item = _TransferProbe();
+    final transfer = YqFileTransferState(transfers: [item]);
+    for (var seq = 2; seq <= 4; seq++) {
+      bridge.setMockState(
+        bridge.state.copyWith(
+          session: _session.copyWith(frameSeq: seq, fileTransfer: transfer),
+        ),
+      );
+      await tester.pump();
+    }
+    expect(item.checks, 0);
+    tester.view.physicalSize = const Size(720, 600);
+    await tester.pumpAndSettle();
+    expect(_key('hud_ball_transfer_badge'), findsOneWidget);
+    expect(item.checks, greaterThan(0));
+  }, variant: windows);
+
+  testWidgets('only the current bridge can submit dropped files', (
+    tester,
+  ) async {
+    final state = YqState(session: _session.copyWith(fileSupported: true));
+    final old = YqFfiBridge.mock(initialState: state);
+    final current = YqFfiBridge.mock(initialState: state);
+    addTearDown(old.dispose);
+    addTearDown(current.dispose);
+    for (final bridge in [old, current]) {
+      await tester.pumpWidget(MaterialApp(home: StreamScreen(bridge: bridge)));
+      await tester.pumpAndSettle();
+    }
+    old.videoTexture.emitDroppedFilesForTest(['old.txt']);
+    current.videoTexture.emitDroppedFilesForTest(['current.txt']);
+    await tester.pumpAndSettle();
+    final sent = current.mockDispatchedCommands.where(
+      (c) => c['op'] == 'file_send',
+    );
+    expect(sent, isEmpty);
+    await tester.tap(_key('native_file_drop_confirm'));
+    await tester.pumpAndSettle();
+    expect(sent.single['paths'], ['current.txt']);
+    expect(
+      old.mockDispatchedCommands.where((c) => c['op'] == 'file_send'),
+      isEmpty,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: windows);
+
+  testWidgets('Windows title controls and native close share one disconnect', (
+    tester,
+  ) async {
+    const channel = MethodChannel('com.yqdesk/video_texture');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final modes = <Object?>[];
+    final actions = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'ensureTexture') return 77;
+      if (call.method == 'setSessionWindow') modes.add(call.arguments);
+      if (call.method == 'sessionWindowAction') actions.add(call.arguments);
+      return true;
+    });
+    final bridge = await _connect(tester);
+    final disconnects = bridge.mockDispatchedCommands.where(
+      (cmd) => cmd['op'] == 'disconnect_session',
+    );
+    expect(modes, ['bar']);
+    bridge.setMockState(
+      bridge.state.copyWith(
+        devices: const [
+          YqDeviceItem(
+            id: '123456789',
+            name: '设计室主机',
+            alias: 'Studio',
+            platform: 'windows',
+            online: true,
+            controlled: true,
+            accountBound: true,
+          ),
+        ],
+        session: _session.copyWith(peerLabel: '123 456 789'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(_barText('Studio'), findsOneWidget);
+    expect(bridge.state.session.peerLabel, '123 456 789');
+    expect(modes, ['bar']);
+    await tester.drag(_barText('Studio'), const Offset(50, 0));
+    await tester.pumpAndSettle();
+    await _tap(tester, 'session_minimize');
+    await _tap(tester, 'session_maximize');
+    expect(actions, ['drag', 'minimize', 'toggleMaximize']);
+    expect(disconnects, isEmpty);
+    await _tap(tester, 'session_disconnect');
+    expect(find.text('断开当前远程连接？'), findsOneWidget);
+    await tester.tap(find.text('继续保持连接'));
+    await tester.pumpAndSettle();
+    expect(disconnects, isEmpty);
+    tester.view.physicalSize = const Size(720, 600);
+    await tester.pumpAndSettle();
+    expect(modes, ['bar', 'session']);
+    expect(_key('session_minimize'), findsNothing);
+    Future<void> nativeClose() => messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(const MethodCall('onSessionClose')),
+      (_) {},
+    );
+    await nativeClose();
+    await nativeClose();
+    await tester.pumpAndSettle();
+    expect(find.text('断开当前远程连接？'), findsOneWidget);
+    expect(disconnects, isEmpty);
+    await tester.tap(find.widgetWithText(FilledButton, '断开连接'));
+    await tester.pumpAndSettle();
+    expect(disconnects, hasLength(1));
+    expect(bridge.state.session.phase, YqSessionPhase.idle);
+    expect(modes, ['bar', 'session', 'home']);
+    await nativeClose();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(disconnects, hasLength(1));
+  }, variant: windows);
+
+  testWidgets(
+    'confirming the Windows title X returns from the canvas to home',
+    (tester) async {
+      final bridge = await _connect(tester);
+      expect(
+        find.descendant(
+          of: _key('session_disconnect'),
+          matching: find.byIcon(Icons.close_rounded),
+        ),
+        findsOneWidget,
+      );
+      await _tap(tester, 'session_disconnect');
+      await tester.tap(find.widgetWithText(FilledButton, '断开连接'));
+      await tester.pumpAndSettle();
+      expect(bridge.state.session.isActive, isFalse);
+      expect(
+        bridge.mockDispatchedCommands.where(
+          (command) => command['op'] == 'disconnect_session',
+        ),
+        hasLength(1),
+      );
+      expect(_key('session_bar'), findsNothing);
+      expect(bridge.videoTexture.onSessionClose, isNull);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'Windows Chinese input acts on the focused local canvas and reports failure',
+    (tester) async {
+      final b = await _connect(tester);
+      var attempts = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('com.yqdesk/video_texture'),
+        (call) async {
+          if (call.method == 'enableChineseIme') {
+            expect(tester.testTextInput.isVisible, isTrue);
+            return ++attempts == 1;
+          }
+          return null;
+        },
+      );
+      Future<void> chooseChinese() async {
+        await _tap(tester, 'session_controls');
+        await _tap(tester, 'hud_menu_input');
+        await _tap(tester, 'hud_action_chinese_ime');
+      }
+
+      await chooseChinese();
+      expect(attempts, 1);
+      expect(_key('hud_control_center'), findsNothing);
+      expect(find.textContaining('本机已切到中文输入'), findsOneWidget);
+      await chooseChinese();
+      expect(attempts, 2);
+      expect(find.textContaining('Win + 空格'), findsOneWidget);
+      expect(b.mockKeys, isEmpty);
+      expect(b.mockSentTexts, isEmpty);
+      b.setMockState(
+        b.state.copyWith(session: _session.copyWith(readOnly: true)),
+      );
+      await tester.pumpAndSettle();
+      await chooseChinese();
+      expect(attempts, 2);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'display tabs preserve wire IDs, input gating and the active screen',
+    (tester) async {
+      final bridge = await _connect(tester);
+      final selected = bridge.mockDispatchedCommands
+          .where((c) => c['op'] == 'select_display')
+          .map((c) => c['id']);
+      expect(
+        tester.getSemantics(_key('session_display_tab_DP-2')),
+        isSemantics(isSelected: true, isButton: true),
+      );
+      await _tap(tester, 'session_display_tab_DP-2');
+      expect(selected, isEmpty);
+      expect(_key('session_displays_panel'), findsOneWidget);
+      await _tap(tester, 'session_display_tab_37');
+      expect(_key('session_displays_panel'), findsNothing);
+      expect(selected, [37]);
+      expect(bridge.canControlDesktop, isFalse);
+      expect(
+        tester.getSemantics(_key('session_display_tab_37')),
+        isSemantics(isSelected: true),
+      );
+      Focus.of(tester.element(_barText('外接屏'))).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(selected, [37, 'DP-2']);
+      expect(bridge.mockMouseButtons, isEmpty);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.macOS,
+    }),
+  );
+
+  testWidgets(
+    'display tabs refresh after hotplug and keep overflow screens reachable',
+    (tester) async {
+      final b = await _connect(tester);
+      final active = _session.displays.last;
+      Future<void> update(YqSessionState session) async {
+        b.setMockState(b.state.copyWith(session: session));
+        await tester.pump();
+      }
+
+      await update(_session.copyWith(displays: [active]));
+      expect(_key('session_display_tab_DP-2'), findsNothing);
+      expect(_key('session_displays').hitTestable(), findsOneWidget);
+      tester.view.physicalSize = const Size(1040, 600);
+      await update(
+        _session.copyWith(
+          displays: [
+            ..._session.displays,
+            const YqDisplayInfo(
+              rawId: 99,
+              name: '设计室扩展显示器',
+              width: 3840,
+              height: 2160,
+              primary: false,
+              active: false,
+            ),
+          ],
+        ),
+      );
+      expect(_key('session_display_tab_37').hitTestable(), findsOneWidget);
+      expect(_key('session_display_tab_99'), findsNothing);
+      await _tap(tester, 'session_displays');
+      await _tap(tester, 'session_display_99');
+      await _tap(tester, 'session_displays');
+      expect(_key('session_display_tab_99').hitTestable(), findsOneWidget);
+      expect(_barText('设计室扩展显示器'), findsOneWidget);
+      await update(_session.copyWith(phase: YqSessionPhase.reconnecting));
+      expect(_key('session_display_tab_37'), findsNothing);
+      tester.view.physicalSize = const Size(760, 440);
+      await update(_session);
+      expect(_key('session_display_tab_37'), findsNothing);
+      expect(_key('session_displays').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+    variant: windows,
+  );
 
   testWidgets(
     'desktop bar follows the active display and leaves video input aligned',
@@ -225,9 +574,19 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('等待远端回报'), findsNothing);
+      expect(find.text('已收到远端回报，等待新画面'), findsOneWidget);
+      expect(
+        tester
+            .widget<ChoiceChip>(_key('session_resolution_2560x1440'))
+            .selected,
+        isFalse,
+      );
       expect(_readout(tester, 'video'), '等待画面');
       expect(_readout(tester, 'desktop'), '2560 × 1440');
       expect(_barText('2560 × 1440'), findsOneWidget);
+      expect(b.canControlDesktop, isFalse);
+      await tester.pump(const Duration(seconds: 5));
+      expect(find.textContaining('新画面超时'), findsOneWidget);
       expect(b.canControlDesktop, isFalse);
       await _tap(tester, 'session_monitor');
       expect(find.textContaining('视频 等待画面'), findsOneWidget);
@@ -244,6 +603,14 @@ void main() {
       await _tap(tester, 'session_controls');
       await _tap(tester, 'hud_menu_displays');
       expect(_readout(tester, 'video'), '1280 × 720');
+      expect(find.textContaining('新画面超时'), findsNothing);
+      expect(find.textContaining('视频尺寸小于远端桌面'), findsOneWidget);
+      expect(
+        tester
+            .widget<ChoiceChip>(_key('session_resolution_2560x1440'))
+            .selected,
+        isTrue,
+      );
       expect(_readout(tester, 'desktop'), '2560 × 1440');
       expect(_readout(tester, 'requested'), '2560 × 1440');
       await tester.pump(const Duration(seconds: 6));
@@ -413,6 +780,396 @@ void main() {
   );
 
   testWidgets(
+    'window follow is negotiated and requires the exact current virtual screen',
+    (tester) async {
+      final b = await _connect(tester);
+      await _tap(tester, 'session_displays');
+      expect(_key('session_resolution_follow'), findsNothing);
+      for (final s in [
+        _virtualSession.copyWith(readOnly: true),
+        _virtualSession.copyWith(virtualDisplayFollowSupported: false),
+        _virtualSession.copyWith(remoteVddReady: false),
+        _virtualSession.copyWith(virtualDisplayMode: YqVirtualDisplayMode.off),
+        _virtualSession.copyWith(displays: []),
+        _virtualSession.copyWith(displays: _session.displays),
+        _virtualSession.copyWith(
+          displays: [_virtualSession.displays.first, _session.displays.last],
+        ),
+        _virtualSession.copyWith(displayReport: const YqDisplayReport()),
+      ]) {
+        b.setMockState(b.state.copyWith(session: s));
+        await tester.pump();
+        expect(b.followDisplayId, isNull);
+        expect(
+          b
+              .resizeVirtualDisplay(
+                requestId: 1,
+                displayId: 37,
+                width: 1240,
+                height: 720,
+                refreshHz: 60,
+              )
+              .ok,
+          isFalse,
+        );
+      }
+      expect(_resizes(b), isEmpty);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'follow requires an activated virtual screen and restore cancels the debounce',
+    (tester) async {
+      final b = await _connect(tester);
+      b.setMockState(
+        b.state.copyWith(
+          session: _session.copyWith(virtualDisplayFollowSupported: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _tap(tester, 'session_displays');
+      Switch toggle() =>
+          tester.widget<Switch>(_key('session_resolution_follow'));
+      expect(toggle().onChanged, isNull);
+      await _tap(tester, 'session_resolution_fit');
+      final active = _virtualSession.copyWith(
+        virtualDisplayMode: YqVirtualDisplayMode.match,
+      );
+      b.setMockState(b.state.copyWith(session: active));
+      await tester.pumpAndSettle();
+      expect(toggle().onChanged, isNull);
+      b.setMockState(b.state.copyWith(session: active.copyWith(frameSeq: 2)));
+      await tester.pumpAndSettle();
+      await _tap(tester, 'session_resolution_follow');
+      expect(toggle().value, isTrue);
+      tester.view.physicalSize = const Size(1512, 840);
+      await tester.pump();
+      await _tap(tester, 'session_resolution_restore');
+      await tester.pump(const Duration(seconds: 1));
+      expect(toggle().value, isFalse);
+      expect(_resizes(b), isEmpty);
+      expect(b.state.session.virtualDisplayMode, YqVirtualDisplayMode.off);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'a DPI-only update refreshes the active screen and a switch cancels text follow',
+    (tester) async {
+      final b = await _connect(tester);
+      await _tap(tester, 'session_displays');
+      void publish(int? dpi) {
+        b.setMockState(
+          b.state.copyWith(
+            session: _virtualSession.copyWith(
+              displays: [
+                YqDisplayInfo.fromJson({
+                  'id': 37,
+                  'active': true,
+                  'width': 1280,
+                  'height': 752,
+                  'scalePermille': ?dpi,
+                }),
+                _virtualSession.displays.last,
+              ],
+            ),
+          ),
+        );
+      }
+
+      for (final value in [null, 0, 65535]) {
+        publish(value);
+        await tester.pump();
+        expect(_readout(tester, 'dpi'), '待确认');
+        expect(_key('session_resolution_dpi'), findsNothing);
+      }
+      publish(1000);
+      await tester.pump();
+      await _tap(tester, 'session_resolution_dpi');
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(_resizes(b), isEmpty);
+      publish(1500);
+      await tester.pump();
+      expect(_readout(tester, 'dpi'), '150%');
+      await _tap(tester, 'session_display_DP-2');
+      expect(_readout(tester, 'dpi'), '待确认');
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(_resizes(b), isEmpty);
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'text follow uses reported screen DPI, waits for frames and stops on a DPI loop',
+    (tester) async {
+      final b = await _connect(tester);
+      tester.view.devicePixelRatio = 1.25;
+      tester.view.physicalSize = const Size(1600, 1000);
+      YqDisplayInfo screen(int w, int h, int dpi) => YqDisplayInfo.fromJson({
+        'id': 37,
+        'width': w,
+        'height': h,
+        'scalePermille': dpi,
+      }).copyWith(active: true);
+      void publish(int w, int h, int dpi) => b.setMockState(
+        b.state.copyWith(
+          session: b.state.session.copyWith(displays: [screen(w, h, dpi)]),
+        ),
+      );
+
+      b.setMockState(b.state.copyWith(session: _virtualSession));
+      publish(1280, 752, 1500);
+      await tester.pumpAndSettle();
+      await _tap(tester, 'session_displays');
+      expect(_readout(tester, 'dpi'), '150%');
+      expect(_readout(tester, 'local'), '125% · 适应');
+      await _tap(tester, 'session_resolution_dpi');
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(_resizes(b).single['width'], 1920);
+      expect(_resizes(b).single['height'], 1128);
+      publish(1920, 1128, 1000);
+      await tester.pump();
+      expect(_readout(tester, 'dpi'), '待确认');
+      _ack(b);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(_resizes(b), hasLength(1));
+      expect(_readout(tester, 'dpi'), '100%');
+      b.setMockState(
+        b.state.copyWith(session: b.state.session.copyWith(frameSeq: 2)),
+      );
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(_resizes(b), hasLength(2));
+      expect(_resizes(b).last['width'], 1280);
+      expect(_resizes(b).last['height'], 752);
+      publish(1280, 752, 1500);
+      _ack(b, frame: 3);
+      await tester.pump();
+      expect(find.textContaining('远端系统缩放连续变化'), findsOneWidget);
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+      await tester.pump(const Duration(seconds: 6));
+      expect(_resizes(b), hasLength(2));
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'follow debounces bar transitions and queues only the latest physical canvas until ACK and frame',
+    (tester) async {
+      final b = await _startFollow(tester);
+      for (var i = 0; i < 10; i++) {
+        tester.view.physicalSize = Size(i.isEven ? 759 : 760, 440);
+        await tester.pump(const Duration(milliseconds: 80));
+      }
+      await tester.pump(const Duration(milliseconds: 299));
+      expect(_resizes(b), isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
+      final first = _resizes(b).single;
+      expect(first['requestId'], greaterThan(0));
+      expect(first, {
+        'op': 'resize_virtual_display',
+        'requestId': first['requestId'],
+        'displayId': 37,
+        'width': 760,
+        'height': 480,
+        'refreshHz': 120,
+      });
+      expect(b.canControlDesktop, isFalse);
+      tester.view.physicalSize = const Size(1280, 820);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      tester.view.devicePixelRatio = 1.5;
+      tester.view.physicalSize = const Size(1411, 995);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      _ack(b);
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(b.awaitingDisplay, isTrue);
+      expect(_resizes(b), hasLength(1));
+      b.setMockState(
+        b.state.copyWith(session: b.state.session.copyWith(frameSeq: 2)),
+      );
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(_resizes(b), hasLength(2));
+      final next = _resizes(b).last;
+      expect(next['requestId'], greaterThan(first['requestId'] as int));
+      expect(next['width'], 1410);
+      expect(next['height'], 922);
+      _ack(b, frame: 3);
+      await tester.pump(const Duration(seconds: 6));
+      expect(b.canControlDesktop, isTrue);
+      expect(_resizes(b), hasLength(2));
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'same-screen selection preserves the numbered follow gate through a fallback',
+    (tester) async {
+      final b = await _startFollow(tester);
+      void select(Object id) => tester
+          .widget<YqStreamHud>(find.byType(YqStreamHud))
+          .onSelectDisplay(id);
+      final switches = b.mockDispatchedCommands.where(
+        (c) => c['op'] == 'select_display',
+      );
+      tester.view.physicalSize = const Size(1330, 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(_resizes(b), hasLength(1));
+      select('37');
+      expect(b.selectDisplay(37).ok, isTrue);
+      expect(switches, isEmpty);
+      b.setMockState(
+        b.state.copyWith(session: b.state.session.copyWith(frameSeq: 2)),
+      );
+      expect(b.awaitingDisplay, isTrue);
+      _ack(b, width: 1280, frame: 2);
+      expect(b.canControlDesktop, isFalse);
+      b.setMockState(
+        b.state.copyWith(session: b.state.session.copyWith(frameSeq: 3)),
+      );
+      await tester.pump();
+      expect(b.canControlDesktop, isTrue);
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isTrue,
+      );
+      tester.view.physicalSize = const Size(1400, 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(_resizes(b), hasLength(2));
+      select('DP-2');
+      await tester.pump();
+      expect(switches.single['id'], 'DP-2');
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'follow ignores frames predating the reply and stops after two fallbacks',
+    (tester) async {
+      final b = await _startFollow(tester);
+      tester.view.physicalSize = const Size(1330, 800);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      b.setMockState(
+        b.state.copyWith(session: b.state.session.copyWith(frameSeq: 2)),
+      );
+      expect(b.canControlDesktop, isFalse);
+      _ack(b, width: 1240, frame: 2);
+      expect(b.canControlDesktop, isFalse);
+      b.setMockState(
+        b.state.copyWith(session: b.state.session.copyWith(frameSeq: 3)),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(b.canControlDesktop, isTrue);
+      expect(_resizes(b), hasLength(1));
+      tester.view.physicalSize = const Size(1440, 810);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 310));
+      expect(_resizes(b), hasLength(2));
+      _ack(b, width: 1240, frame: 4);
+      await tester.pump();
+      expect(find.textContaining('已停止跟随'), findsOneWidget);
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+    },
+    variant: windows,
+  );
+
+  for (final cause in ['timeout', 'rejected', 'unrelated']) {
+    testWidgets('follow drops queued sizes on $cause', (tester) async {
+      final b = await _startFollow(tester);
+      tester.view.physicalSize = const Size(1350, 820);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      tester.view.physicalSize = const Size(1520, 870);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      switch (cause) {
+        case 'timeout':
+          await tester.pump(const Duration(seconds: 5));
+        case 'rejected':
+          _ack(b, accepted: false, frame: 2);
+        case 'unrelated':
+          _ack(b, requestId: 0, frame: 2);
+      }
+      await tester.pump();
+      expect(find.textContaining('请手动选择分辨率'), findsOneWidget);
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+      if (cause != 'rejected') {
+        expect(b.canControlDesktop, isFalse);
+        _ack(b, frame: 3);
+      }
+      await tester.pump(const Duration(seconds: 1));
+      expect(_resizes(b), hasLength(1));
+    }, variant: windows);
+  }
+
+  testWidgets(
+    'follow stays off after a same-name reconnect, loss of control or manual screen change',
+    (tester) async {
+      final b = await _startFollow(tester);
+      tester.view.physicalSize = const Size(1380, 880);
+      await tester.pump();
+      b.setMockState(
+        b.state.copyWith(
+          connectionTrace: YqConnectionTrace.tryParse({
+            'attemptId': '01020305',
+            'events': [
+              {'elapsedMs': 0, 'stage': 'connected'},
+            ],
+          }),
+        ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+      tester.view.physicalSize = const Size(1280, 800);
+      await tester.pumpAndSettle();
+      await _tap(tester, 'session_resolution_follow');
+      b.setMockState(
+        b.state.copyWith(session: _virtualSession.copyWith(readOnly: true)),
+      );
+      b.setMockState(b.state.copyWith(session: _virtualSession));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+      await _tap(tester, 'session_resolution_follow');
+      await _tap(tester, 'session_display_DP-2');
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Switch>(_key('session_resolution_follow')).value,
+        isFalse,
+      );
+      expect(_resizes(b), isEmpty);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
     'permissions and same-name new connection invalidate pending sizes',
     (tester) async {
       final b = await _connect(tester);
@@ -498,6 +1255,75 @@ void main() {
       await tester.pumpAndSettle();
       expect(_key('reconnecting_banner'), findsNothing);
       expect(_barText('01:02:03'), findsOneWidget);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'monitor only requests input feedback while visible and leaves the desktop usable',
+    (tester) async {
+      final b = await _connect(tester);
+      final changes = b.mockDispatchedCommands
+          .where((c) => c['op'] == 'set_input_feedback')
+          .map((c) => c['enabled']);
+      expect(changes, isEmpty);
+      await _tap(tester, 'session_monitor');
+      expect(changes, [true]);
+      final hint = find.textContaining('监控中，面板外可操作远端');
+      await tester.tap(hint, kind: ui.PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(b.mockMouseButtons, isEmpty);
+      const desktop = Offset(325, 390);
+      await tester.tapAt(desktop, kind: ui.PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(b.mockMouseButtons, hasLength(2));
+      expect(tester.testTextInput.isVisible, isTrue);
+      expect(_key('session_monitor_panel'), findsOneWidget);
+      b.setMockState(b.state.copyWith(session: _session.copyWith(frameSeq: 2)));
+      await tester.pumpAndSettle();
+      expect(changes, [true]);
+      await _tap(tester, 'session_controls');
+      expect(changes, [true, false]);
+      expect(tester.testTextInput.isVisible, isFalse);
+      await tester.tapAt(desktop, kind: ui.PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(b.mockMouseButtons, hasLength(2));
+      await _tap(tester, 'session_monitor');
+      await _tap(tester, 'session_monitor');
+      expect(changes, [true, false, true, false]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(changes, [true, false, true, false]);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'monitor suppresses feedback for view-only, reconnect and disposal',
+    (tester) async {
+      final b = await _connect(tester);
+      final changes = b.mockDispatchedCommands
+          .where((c) => c['op'] == 'set_input_feedback')
+          .map((c) => c['enabled']);
+      Future<void> update(YqSessionState session) async {
+        b.setMockState(b.state.copyWith(session: session));
+        await tester.pump();
+        if (session.phase != YqSessionPhase.reconnecting) {
+          await tester.pumpAndSettle();
+        }
+      }
+
+      await update(_session.copyWith(readOnly: true));
+      await _tap(tester, 'session_monitor');
+      expect(changes, isEmpty);
+      expect(find.textContaining('面板外可操作远端'), findsNothing);
+      await update(_session);
+      expect(changes, [true]);
+      await update(_session.copyWith(phase: YqSessionPhase.reconnecting));
+      expect(changes, [true, false]);
+      await update(_session);
+      expect(changes, [true, false, true]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(changes, [true, false, true, false]);
     },
     variant: windows,
   );

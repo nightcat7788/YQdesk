@@ -1,11 +1,10 @@
 //! Windows virtual display driver (VDD) read-only detection, bundled `.inf`
-//! UAC installation helper, trait-abstracted `MttVDDPipe` / `DEVMODEW` virtual
+//! UAC installation helper, trait-abstracted `DEVMODEW` virtual
 //! display controller, headless `1920x1080@60` fallback, and atomic
 //! `<data_dir>/display_recovery.json` crash self-healing.
 //!
 //! Safety invariants:
-//! - Unit tests NEVER invoke `ChangeDisplaySettingsExW` or open
-//!   `\\.\pipe\MttVDDPipe`: all display mutations go through
+//! - Unit tests NEVER invoke `ChangeDisplaySettingsExW`. Mutations go through
 //!   [`VirtualDisplayBackend`], and every test injects [`FakeVddBackend`].
 //! - When no VDD driver is installed on the controlled machine, `MatchClient`
 //!   and `ExtendSecond` NEVER forcibly alter the user's physical display mode;
@@ -36,7 +35,6 @@ use windows::Win32::Graphics::Gdi::{
     DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
     GetMonitorInfoW, MONITORINFOEXW,
 };
-use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
@@ -56,8 +54,6 @@ use crate::gpu::pick_render_gpu;
 pub const DISPLAY_RECOVERY_FILENAME: &str = "display_recovery.json";
 /// Pause automatic retries at this limit. Never discard an unverified layout.
 pub const DISPLAY_RECOVERY_MAX_ATTEMPTS: u32 = 5;
-/// Named pipe exposed by open-source Virtual-Display-Driver (MttVDD).
-pub const MTT_VDD_PIPE_PATH: &str = r"\\.\pipe\MttVDDPipe";
 /// Standard installation folder of Virtual-Display-Driver (MttVDD).
 pub const MTT_VDD_INSTALL_DIR: &str = r"C:\VirtualDisplayDriver";
 
@@ -85,6 +81,9 @@ const PNPUTIL_TIMEOUT_MS: u32 = 60_000;
 pub struct VddDriverInfo {
     pub supported: bool,
     pub installed: bool,
+    /// An adapter name alone is not evidence of a usable output.
+    #[serde(default)]
+    pub ready: bool,
     pub backend: String,
     pub status_message: String,
 }
@@ -98,8 +97,25 @@ impl VddDriverInfo {
         Self {
             supported: true,
             installed: true,
+            ready: true,
             backend,
             status_message,
+        }
+    }
+
+    fn inactive(backend: &str) -> Self {
+        Self {
+            supported: true,
+            installed: true,
+            ready: false,
+            backend: backend.to_owned(),
+            status_message: if backend == "MttVDD" {
+                "MttVDD 已安装，但没有独立的虚拟输出。若 Windows 正在复制主屏，请按 Win+P 选择「扩展」或「仅电脑屏幕」，然后重新检测。".into()
+            } else {
+                format!(
+                    "检测到 {backend} 驱动，但没有可用的虚拟屏。请启用虚拟屏后重新检测，或安装可用的 MttVDD 驱动。"
+                )
+            },
         }
     }
 
@@ -107,6 +123,7 @@ impl VddDriverInfo {
         Self {
             supported: true,
             installed: false,
+            ready: false,
             backend: String::new(),
             status_message:
                 "未检测到虚拟显示器驱动（安装开源 MttVDD 后可解锁自适应分辨率、无屏保底与无线扩展副屏）"
@@ -120,6 +137,7 @@ impl VddDriverInfo {
 pub fn classify_vdd_signature(raw: &str) -> Option<&'static str> {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("mttvdd")
+        || lower == "virtual display driver"
         || lower.contains("virtualdisplaydriver")
         || lower.contains("virtual-display-driver")
         || lower.contains("iddsampledriver\\mtt")
@@ -230,12 +248,6 @@ fn query_reg_string_blob(key: HKEY, value_name: PCWSTR) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn probe_vdd_via_enum_display_devices() -> Option<&'static str> {
-    enumerate_gdi_adapters()
-        .into_iter()
-        .find_map(|a| a.vdd_backend)
-}
-
 fn open_reg_subkey(parent: HKEY, subkey: PCWSTR) -> Option<OwnedHkey> {
     let mut raw = HKEY::default();
     let rc = unsafe { RegOpenKeyExW(parent, subkey, Some(0), KEY_READ, &mut raw) };
@@ -317,16 +329,30 @@ fn probe_vdd_via_pnp_root_registry() -> Option<&'static str> {
 ///
 /// Zero side effects: never modifies display settings or opens driver pipes.
 pub fn detect_vdd_driver() -> VddDriverInfo {
-    if let Some(backend) = probe_vdd_via_enum_display_devices() {
-        return VddDriverInfo::ready(backend);
+    let adapters = enumerate_gdi_adapters();
+    probe_virtual_adapters(&adapters).unwrap_or_else(|| {
+        probe_vdd_via_pnp_root_registry()
+            .map_or_else(VddDriverInfo::not_installed, VddDriverInfo::inactive)
+    })
+}
+
+fn probe_virtual_adapters(adapters: &[GdiAdapterInfo]) -> Option<VddDriverInfo> {
+    match usable_virtual_adapter(adapters) {
+        Ok(Some(target)) => target.vdd_backend.map(VddDriverInfo::ready),
+        Ok(None) if adapters.iter().any(|a| a.vdd_backend == Some("MttVDD")) => {
+            Some(VddDriverInfo::inactive("MttVDD"))
+        }
+        Ok(None) => adapters
+            .iter()
+            .find_map(|a| a.vdd_backend)
+            .map(VddDriverInfo::inactive),
+        Err(_) => {
+            let mut info = VddDriverInfo::inactive("VirtualDisplay");
+            info.status_message =
+                "无法唯一识别目标虚拟屏，请只启用一个可识别的虚拟屏后重新检测。".into();
+            Some(info)
+        }
     }
-    if Path::new(MTT_VDD_INSTALL_DIR).is_dir() {
-        return VddDriverInfo::ready("MttVDD");
-    }
-    if let Some(backend) = probe_vdd_via_pnp_root_registry() {
-        return VddDriverInfo::ready(backend);
-    }
-    VddDriverInfo::not_installed()
 }
 
 /// Locates `<exe_dir>\drivers\vdd\*.inf` while rejecting NTFS reparse points.
@@ -401,30 +427,43 @@ fn system32_pnputil_path() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32\pnputil.exe")
 }
 
-/// Installs `<exe_dir>\drivers\vdd\*.inf` via UAC-elevated
-/// `pnputil.exe /add-driver "<inf>" /install`, or returns a clear friendly
-/// prompt if no bundled `.inf` driver package is present.
+/// Install a driver from the application bundle.
 pub fn install_bundled_vdd_driver(exe_dir: &Path) -> Result<String, String> {
     let Some(inf_path) = find_bundled_vdd_inf(exe_dir) else {
         return Err(MISSING_BUNDLED_VDD_MSG.to_owned());
     };
-    install_vdd_inf_via_pnputil(&inf_path)
+    install_vdd_inf(&inf_path)
 }
 
-/// Installs an offline or SHA-256 verified `.inf` file via UAC-elevated
-/// `System32\pnputil.exe /add-driver "<inf>" /install`.
-pub fn install_vdd_inf_via_pnputil(inf_path: &Path) -> Result<String, String> {
+/// Bind the pinned MttVDD package to a root device. Other drivers retain
+/// the standard Windows package installation flow.
+pub fn install_vdd_inf(inf_path: &Path) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(inf_path)
         .map_err(|e| format!("无法读取驱动清单文件元数据：{e}"))?;
     if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err("驱动清单文件无效或为重解析点，已拒绝安装".to_owned());
     }
-    let pnputil = system32_pnputil_path();
-    let file_wide = to_wide_nul(&pnputil.to_string_lossy());
-    let params = format!(
-        "/add-driver {} /install",
-        quote_win_arg(&inf_path.to_string_lossy())
-    );
+    let inf = std::path::absolute(inf_path).map_err(|e| e.to_string())?;
+    let quoted = quote_win_arg(&inf.to_string_lossy());
+    let mtt = inf
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("MttVDD.inf"));
+    let (program, params) = if mtt {
+        crate::mtt_device::preflight(&inf)?;
+        let helper = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("yq-cli.exe");
+        if !helper.is_file() {
+            return Err("未找到同目录下的 yq-cli.exe，请使用完整的 Windows 安装包。".into());
+        }
+        (helper, format!("install-mtt-vdd {quoted}"))
+    } else {
+        (
+            system32_pnputil_path(),
+            format!("/add-driver {quoted} /install"),
+        )
+    };
+    let file_wide = to_wide_nul(&program.to_string_lossy());
     let params_wide = to_wide_nul(&params);
 
     let mut sei = SHELLEXECUTEINFOW {
@@ -450,10 +489,11 @@ pub fn install_vdd_inf_via_pnputil(inf_path: &Path) -> Result<String, String> {
 
     // SAFETY: `sei.hProcess` is valid and closed unconditionally below.
     let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, PNPUTIL_TIMEOUT_MS) };
+    let mut code = u32::MAX;
     let outcome = if wait_rc == WAIT_OBJECT_0 {
-        let mut code = 0u32;
         match unsafe { GetExitCodeProcess(sei.hProcess, &mut code) } {
-            Ok(()) if code == 0 || code == 259 => Ok("虚拟显示器驱动已安装就绪".to_owned()),
+            Ok(()) if mtt => mtt_install_outcome(code as i32),
+            Ok(()) if code == 0 || code == 259 => Ok("虚拟显示器驱动安装命令已完成".to_owned()),
             Ok(()) if code == 3010 => Ok("虚拟显示器驱动已安装，重启系统后完全生效".to_owned()),
             Ok(()) => Err(format!("虚拟显示器驱动安装失败（pnputil 退出码 {code}）")),
             Err(err) => Err(format!("读取驱动安装退出码失败：{err}")),
@@ -467,7 +507,28 @@ pub fn install_vdd_inf_via_pnputil(inf_path: &Path) -> Result<String, String> {
     unsafe {
         let _ = CloseHandle(sei.hProcess);
     }
+    if mtt && code == 0 && outcome.is_ok() {
+        // Device installation can finish before the first monitor arrives.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !detect_vdd_driver().ready && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
     outcome
+}
+
+fn mtt_install_outcome(code: i32) -> Result<String, String> {
+    use crate::mtt_device::*;
+    match code {
+        0 => Ok("MttVDD 安装命令已完成".into()),
+        REBOOT => Ok("MttVDD 已安装，请重启系统后重新检测".into()),
+        INVALID_PACKAGE => Err("驱动文件校验失败，请重新下载 MttVDD".into()),
+        ENUM_FAILED => Err("无法枚举本机显示设备，已停止安装".into()),
+        REGISTER_FAILED => Err("无法创建 MttVDD 设备，请检查管理员权限与设备管理器".into()),
+        BIND_FAILED => Err("MttVDD 驱动绑定失败，请查看 Windows 的 setupapi.dev.log".into()),
+        ROLLBACK_FAILED => Err("驱动绑定和自动回滚失败，请在设备管理器中检查 MttVDD".into()),
+        _ => Err(format!("MttVDD 安装失败（退出码 {code}）")),
+    }
 }
 
 /// Pre-modification GDI `DEVMODEW` record persisted in `display_recovery.json`.
@@ -522,8 +583,8 @@ pub struct BackendDisplayOutput {
     pub is_virtual: bool,
 }
 
-/// Hardware abstraction over Win32 `EnumDisplayDevicesW`, `ChangeDisplaySettingsExW`,
-/// and `\\.\pipe\MttVDDPipe` so unit tests run 100% deterministically on
+/// Hardware abstraction over Win32 `EnumDisplayDevicesW` and
+/// `ChangeDisplaySettingsExW` so unit tests run deterministically on
 /// [`FakeVddBackend`] without ever touching the host developer's monitor.
 pub trait VirtualDisplayBackend: Send {
     fn detect_driver(&self) -> VddDriverInfo;
@@ -536,13 +597,23 @@ pub trait VirtualDisplayBackend: Send {
         refresh_hz: u16,
         extend_right_of: Option<(i32, i32)>,
     ) -> Result<BackendDisplayOutput, PlatformError>;
+    /// Only change the mode of an already attached, verified output. Never
+    /// create a screen, attach an adapter or reposition an existing display.
+    fn resize_existing(
+        &mut self,
+        _expected: &SavedDisplayMode,
+        _dims: (u16, u16),
+        _refresh_hz: u16,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("驱动不支持虚拟屏跟随".into()))
+    }
     fn restore_display_modes(
         &mut self,
         record: &DisplayRecoveryRecord,
     ) -> Result<(), PlatformError>;
 }
 
-/// Production Windows virtual display backend using `MttVDDPipe` and Win32 GDI
+/// Production Windows virtual display backend using Win32 GDI
 /// `DEVMODEW` operations scoped strictly to virtual display outputs.
 #[derive(Default)]
 pub struct Win32VddBackend;
@@ -561,6 +632,46 @@ struct GdiAdapterInfo {
     is_primary: bool,
     is_virtual: bool,
     vdd_backend: Option<&'static str>,
+    usable: bool,
+    monitor_path: Option<String>,
+}
+
+// Use the same choice for the handshake and the first manual switch. A
+// vendor may register many empty slots before another driver's real output.
+fn usable_virtual_adapter(
+    adapters: &[GdiAdapterInfo],
+) -> Result<Option<&GdiAdapterInfo>, PlatformError> {
+    let ambiguous = || PlatformError::Unsupported("无法唯一识别目标虚拟屏，保留当前布局".into());
+    let mut attached = adapters.iter().filter(|a| a.is_virtual && a.attached);
+    if let Some(current) = attached.next() {
+        if current.monitor_path.is_none() || attached.next().is_some() {
+            return Err(ambiguous());
+        }
+        return Ok(Some(current));
+    }
+    let mut usable = adapters.iter().filter(|a| a.is_virtual && a.usable);
+    let target = usable.next();
+    if usable.next().is_some() {
+        return Err(ambiguous());
+    }
+    Ok(target)
+}
+
+fn has_display_mode(device: PCWSTR) -> bool {
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        EnumDisplaySettingsW(
+            device,
+            windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(0),
+            &mut dm,
+        )
+    }
+    .as_bool()
+        && dm.dmPelsWidth > 0
+        && dm.dmPelsHeight > 0
 }
 
 fn enumerate_gdi_adapters() -> Vec<GdiAdapterInfo> {
@@ -579,8 +690,12 @@ fn enumerate_gdi_adapters() -> Vec<GdiAdapterInfo> {
         }
         let dev_str = wide_to_string(&dd.DeviceString);
         let dev_id = wide_to_string(&dd.DeviceID);
-        let mut vdd_backend =
-            classify_vdd_signature(&dev_str).or_else(|| classify_vdd_signature(&dev_id));
+        // A generic "Virtual Display" label can obscure an explicit MttVDD ID.
+        let label = classify_vdd_signature(&dev_str);
+        let mut vdd_backend = match label {
+            None | Some("VirtualDisplay") => classify_vdd_signature(&dev_id).or(label),
+            _ => label,
+        };
         if vdd_backend.is_none() {
             for mon_idx in 0..8u32 {
                 let mut mon = DISPLAY_DEVICEW {
@@ -603,10 +718,27 @@ fn enumerate_gdi_adapters() -> Vec<GdiAdapterInfo> {
                 }
             }
         }
+        let attached = (dd.StateFlags.0 & DD_ATTACHED_TO_DESKTOP) != 0;
+        let monitor_path = if vdd_backend.is_some() {
+            monitor_interface_for(&device_name, attached)
+        } else {
+            None
+        };
+        let usable = vdd_backend.is_some()
+            && if attached {
+                monitor_path.is_some()
+            } else {
+                // In clone mode MttVDD lists modes, but the monitor belongs
+                // to the physical GDI source. Never treat that as a target.
+                (vdd_backend != Some("MttVDD") || monitor_path.is_some())
+                    && has_display_mode(PCWSTR(dd.DeviceName.as_ptr()))
+            };
         out.push(GdiAdapterInfo {
             device_name,
             friendly_name: dev_str,
-            attached: (dd.StateFlags.0 & DD_ATTACHED_TO_DESKTOP) != 0,
+            attached,
+            usable,
+            monitor_path,
             is_primary: (dd.StateFlags.0 & DD_PRIMARY_DEVICE) != 0,
             is_virtual: vdd_backend.is_some(),
             vdd_backend,
@@ -616,6 +748,10 @@ fn enumerate_gdi_adapters() -> Vec<GdiAdapterInfo> {
 }
 
 fn monitor_interface(device_name: &str) -> Option<String> {
+    monitor_interface_for(device_name, true)
+}
+
+fn monitor_interface_for(device_name: &str, active_only: bool) -> Option<String> {
     let name = to_wide_nul(device_name);
     let mut interface = None;
     for idx in 0..8 {
@@ -635,7 +771,7 @@ fn monitor_interface(device_name: &str) -> Option<String> {
         {
             break;
         }
-        if monitor.StateFlags.0 & DD_ATTACHED_TO_DESKTOP == 0 {
+        if active_only && monitor.StateFlags.0 & DD_ATTACHED_TO_DESKTOP == 0 {
             continue;
         }
         let path = wide_to_string(&monitor.DeviceID);
@@ -658,21 +794,11 @@ fn read_current_devmode(device_name: &str) -> Option<DEVMODEW> {
     ok.then_some(dm)
 }
 
-fn try_write_mtt_vdd_pipe(command: &str) -> bool {
-    let pipe_wide = to_wide_nul(MTT_VDD_PIPE_PATH);
-    // Non-blocking readiness check (150 ms bound).
-    if !unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), 150) }.as_bool() {
-        return false;
-    }
-    let Ok(mut pipe) = std::fs::OpenOptions::new()
-        .write(true)
-        .open(MTT_VDD_PIPE_PATH)
-    else {
-        return false;
-    };
-    let utf16: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
-    pipe.write_all(&bytes).is_ok() && pipe.flush().is_ok()
+// MttVDD 26.12.3 exposes modes via GDI. It has no per-output
+// setresolution command. A device or a pipe alone cannot prove readiness.
+fn prepare_virtual_target(adapters: &[GdiAdapterInfo]) -> Result<&GdiAdapterInfo, PlatformError> {
+    usable_virtual_adapter(adapters)?
+        .ok_or_else(|| PlatformError::Unsupported("虚拟显示器驱动尚未提供可用的显示模式".into()))
 }
 
 fn stage_virtual_devmode(
@@ -703,6 +829,14 @@ fn stage_virtual_devmode(
     }
     dm.dmFields = fields;
 
+    // Prefer a live-only session change so uncommitted/failed virtual modes
+    // never leave dirty display registry entries behind across reboots.
+    let direct_rc = unsafe {
+        ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(&dm), None, CDS_TYPE(0), None)
+    };
+    if direct_rc == DISP_CHANGE_SUCCESSFUL {
+        return Ok(());
+    }
     let stage_rc = unsafe {
         ChangeDisplaySettingsExW(
             PCWSTR(wide.as_ptr()),
@@ -713,27 +847,56 @@ fn stage_virtual_devmode(
         )
     };
     if stage_rc != DISP_CHANGE_SUCCESSFUL {
-        // Fallback: try direct live mode change on this virtual display device.
-        let direct_rc = unsafe {
-            ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(&dm), None, CDS_TYPE(0), None)
-        };
-        if direct_rc != DISP_CHANGE_SUCCESSFUL {
-            return Err(PlatformError::Other(format!(
-                "ChangeDisplaySettingsExW({device_name} {width}x{height}@{refresh_hz}) failed: {}",
-                direct_rc.0
-            )));
-        }
-        return Ok(());
+        return Err(PlatformError::Other(format!(
+            "ChangeDisplaySettingsExW({device_name} {width}x{height}@{refresh_hz}) failed: live={}, stage={}",
+            direct_rc.0, stage_rc.0
+        )));
     }
     let commit_rc =
         unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
     if commit_rc != DISP_CHANGE_SUCCESSFUL {
+        // Best-effort clear staged registry entry when global commit fails.
+        let _ = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                None,
+            )
+        };
         return Err(PlatformError::Other(format!(
             "ChangeDisplaySettingsExW(commit) failed: {}",
             commit_rc.0
         )));
     }
     Ok(())
+}
+
+fn gdi_outputs(gdi: Vec<GdiAdapterInfo>) -> Vec<BackendDisplayOutput> {
+    let mut outputs = Vec::new();
+    for g in gdi.into_iter().filter(|g| g.attached) {
+        let Ok(display_id) = u8::try_from(outputs.len()) else {
+            break;
+        };
+        let Some(dm) = read_current_devmode(&g.device_name) else {
+            continue;
+        };
+        let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        outputs.push(BackendDisplayOutput {
+            display_id,
+            device_name: g.device_name,
+            friendly_name: g.friendly_name,
+            width: dm.dmPelsWidth.min(u32::from(u16::MAX)) as u16,
+            height: dm.dmPelsHeight.min(u32::from(u16::MAX)) as u16,
+            refresh_hz: dm.dmDisplayFrequency.clamp(1, u32::from(u16::MAX)) as u16,
+            pos_x: pos.x,
+            pos_y: pos.y,
+            is_primary: g.is_primary,
+            is_virtual: g.is_virtual,
+        });
+    }
+    outputs
 }
 
 impl VirtualDisplayBackend for Win32VddBackend {
@@ -810,29 +973,7 @@ impl VirtualDisplayBackend for Win32VddBackend {
         }
 
         // Fallback to GDI enumeration if DXGI device is unavailable (e.g. headless pre-mount).
-        let mut outputs = Vec::new();
-        for g in gdi.into_iter().filter(|g| g.attached) {
-            let Ok(display_id) = u8::try_from(outputs.len()) else {
-                break;
-            };
-            let Some(dm) = read_current_devmode(&g.device_name) else {
-                continue;
-            };
-            let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
-            outputs.push(BackendDisplayOutput {
-                display_id,
-                device_name: g.device_name,
-                friendly_name: g.friendly_name,
-                width: dm.dmPelsWidth.min(u32::from(u16::MAX)) as u16,
-                height: dm.dmPelsHeight.min(u32::from(u16::MAX)) as u16,
-                refresh_hz: dm.dmDisplayFrequency.clamp(1, u32::from(u16::MAX)) as u16,
-                pos_x: pos.x,
-                pos_y: pos.y,
-                is_primary: g.is_primary,
-                is_virtual: g.is_virtual,
-            });
-        }
-        Ok(outputs)
+        Ok(gdi_outputs(gdi))
     }
 
     fn capture_original_modes(&mut self) -> Result<Vec<SavedDisplayMode>, PlatformError> {
@@ -849,7 +990,11 @@ impl VirtualDisplayBackend for Win32VddBackend {
             })?;
             let mode = unsafe { dm.Anonymous1.Anonymous2 };
             saved.push(SavedDisplayMode {
-                monitor_path: monitor_interface(&g.device_name),
+                monitor_path: if g.is_virtual {
+                    g.monitor_path
+                } else {
+                    monitor_interface(&g.device_name)
+                },
                 orientation: dm
                     .dmFields
                     .contains(DM_DISPLAYORIENTATION)
@@ -883,33 +1028,29 @@ impl VirtualDisplayBackend for Win32VddBackend {
         refresh_hz: u16,
         extend_right_of: Option<(i32, i32)>,
     ) -> Result<BackendDisplayOutput, PlatformError> {
-        // 1. Notify MttVDDPipe when available so an unmounted virtual monitor wakes up.
-        let _ = try_write_mtt_vdd_pipe(&format!("setresolution {width} {height} {refresh_hz}"));
-
-        // 2. Locate an attached or attachable VIRTUAL display adapter (NEVER a physical monitor!).
-        let deadline = Instant::now() + Duration::from_millis(750);
-        let target_vdd = loop {
-            let adapters = enumerate_gdi_adapters();
-            if let Some(v) = adapters
-                .iter()
-                .find(|a| a.is_virtual && a.attached)
-                .or_else(|| adapters.iter().find(|a| a.is_virtual))
-                .cloned()
-            {
-                break v;
-            }
-            if Instant::now() >= deadline {
-                return Err(PlatformError::Unsupported(
-                    "虚拟显示器驱动未激活可用虚拟屏幕输出".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(120));
+        let adapters = enumerate_gdi_adapters();
+        let target_vdd = prepare_virtual_target(&adapters)?;
+        // The first window can be as non-standard as any later resize.
+        let (width, height) = if target_vdd.vdd_backend == Some("MttVDD") {
+            let name = to_wide_nul(&target_vdd.device_name);
+            follow::supported_size(PCWSTR(name.as_ptr()), (width, height), refresh_hz, 32)
+                .unwrap_or((width, height))
+        } else {
+            (width, height)
         };
 
-        // 3. Apply target resolution & desktop position strictly on the virtual output.
+        // Apply target resolution & desktop position strictly on the virtual output.
         let desired_pos = match extend_right_of {
             Some(pos) => Some(pos),
-            None if !target_vdd.attached => Some((0, 0)),
+            // A newly mounted virtual display must not overlap the physical
+            // primary. A shared origin can put Windows in clone mode.
+            None if !target_vdd.attached => Some(
+                self.capture_original_modes()?
+                    .iter()
+                    .map(|d| (d.pos_x.saturating_add(d.width as i32), d.pos_y))
+                    .max_by_key(|(x, _)| *x)
+                    .unwrap_or((0, 0)),
+            ),
             None => None,
         };
         stage_virtual_devmode(
@@ -920,10 +1061,11 @@ impl VirtualDisplayBackend for Win32VddBackend {
             desired_pos,
         )?;
 
-        // 4. Re-enumerate active outputs (polling briefly for DXGI attachment).
-        let dxgi_deadline = Instant::now() + Duration::from_millis(600);
+        // Record the mounted GDI identity before waiting for the capture
+        // device. Only configure_output_locked can assign a capture ID.
+        let gdi_deadline = Instant::now() + Duration::from_millis(600);
         loop {
-            let active = self.list_active_outputs()?;
+            let active = gdi_outputs(enumerate_gdi_adapters());
             if let Some(found) = active
                 .iter()
                 .find(|o| {
@@ -933,13 +1075,22 @@ impl VirtualDisplayBackend for Win32VddBackend {
             {
                 return Ok(found);
             }
-            if Instant::now() >= dxgi_deadline {
+            if Instant::now() >= gdi_deadline {
                 return Err(PlatformError::Other(
                     "虚拟屏幕已配置但尚未挂载到活跃桌面输出".into(),
                 ));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    fn resize_existing(
+        &mut self,
+        expected: &SavedDisplayMode,
+        dims: (u16, u16),
+        refresh_hz: u16,
+    ) -> Result<(), PlatformError> {
+        follow::resize_win32(self, expected, dims, refresh_hz)
     }
 
     fn restore_display_modes(
@@ -992,8 +1143,17 @@ impl VirtualDisplayBackend for Win32VddBackend {
                 dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION,
                 ..Default::default()
             };
-            stage_restore(owned, &dm, false)?;
-            commit_restore()?;
+            let detach_res = stage_restore(owned, &dm, false).and_then(|()| commit_restore());
+            if let Err(err) = detach_res {
+                if record.displays.is_empty() && current.len() <= 1 {
+                    tracing::warn!(
+                        error = %err,
+                        "headless host cannot detach the sole remaining virtual display; keeping output active"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -1031,6 +1191,9 @@ fn commit_restore() -> Result<(), PlatformError> {
     Ok(())
 }
 
+#[path = "virtual_display_follow.rs"]
+mod follow;
+pub use follow::VirtualResizeFailure;
 #[path = "virtual_display_recovery.rs"]
 mod recovery;
 use recovery::{acquire_lease, restore_verified};
@@ -1049,7 +1212,11 @@ fn write_display_recovery_file(
         .map_err(|e| PlatformError::Other(format!("serialize display recovery: {e}")))?;
     let final_path = display_recovery_path(data_dir);
     let tmp_path = data_dir.join(format!("display_recovery.{}.tmp", std::process::id()));
-    let mut file = File::create_new(&tmp_path)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)
         .map_err(|e| PlatformError::Other(format!("创建临时显示记录失败（{e}）")))?;
     let result = (|| -> std::io::Result<()> {
         file.write_all(&payload)?;
@@ -1198,7 +1365,7 @@ impl VirtualDisplayController {
         let driver = guard.backend.detect_driver();
         VirtualDisplayOutcomeState {
             mode: guard.mode,
-            driver_ready: driver.installed,
+            driver_ready: driver.ready,
             active_display_id: display_id,
             width: dims.0,
             height: dims.1,
@@ -1218,7 +1385,7 @@ impl VirtualDisplayController {
             return Ok(None);
         }
         let driver = guard.backend.detect_driver();
-        if !driver.installed {
+        if !driver.ready {
             return Ok(None);
         }
         self.ensure_recovery_persisted_locked(&mut guard, &driver.backend)?;
@@ -1258,7 +1425,7 @@ impl VirtualDisplayController {
                     guard.active_dims = current_dims;
                     return VirtualDisplayOutcome::of(
                         VirtualDisplayMode::Off,
-                        driver.installed,
+                        driver.ready,
                         current_display_id,
                         current_dims,
                         String::new(),
@@ -1285,7 +1452,7 @@ impl VirtualDisplayController {
                     guard.active_dims = dims;
                     return VirtualDisplayOutcome::of(
                         VirtualDisplayMode::Off,
-                        driver.installed,
+                        driver.ready,
                         vout.display_id,
                         dims,
                         "无物理显示器主机已恢复 1920×1080 保底虚拟屏",
@@ -1307,7 +1474,7 @@ impl VirtualDisplayController {
                 if let Err(err) = self.restore_locked(&mut guard) {
                     return VirtualDisplayOutcome::of(
                         guard.mode,
-                        driver.installed,
+                        driver.ready,
                         current_display_id,
                         current_dims,
                         format!("显示布局尚未恢复（{err}），已保留记录，可重新尝试退出"),
@@ -1333,7 +1500,7 @@ impl VirtualDisplayController {
                 guard.active_dims = restored_dims;
                 VirtualDisplayOutcome::of(
                     VirtualDisplayMode::Off,
-                    driver.installed,
+                    driver.ready,
                     restored_id,
                     restored_dims,
                     "已退出虚拟显示器，恢复被控端原生分辨率输出",
@@ -1342,7 +1509,17 @@ impl VirtualDisplayController {
             }
             VirtualDisplayMode::MatchClient | VirtualDisplayMode::ExtendSecond => {
                 let is_extend = requested_mode == VirtualDisplayMode::ExtendSecond;
-                if !driver.installed {
+                if driver.installed && !driver.ready {
+                    return VirtualDisplayOutcome::of(
+                        guard.mode,
+                        false,
+                        current_display_id,
+                        current_dims,
+                        driver.status_message,
+                        false,
+                    );
+                }
+                if !driver.ready {
                     guard.mode = VirtualDisplayMode::Off;
                     let msg = if is_extend {
                         EXTEND_NO_VDD_MSG
@@ -1398,7 +1575,12 @@ impl VirtualDisplayController {
                         guard.mode = requested_mode;
                         guard.active_display_id = vout.display_id;
                         guard.active_dims = dims;
-                        let msg = if is_extend {
+                        let msg = if dims != (width, height) {
+                            format!(
+                                "驱动已匹配临近分辨率 {}×{} @ {}Hz",
+                                vout.width, vout.height, vout.refresh_hz
+                            )
+                        } else if is_extend {
                             format!(
                                 "已开启无线扩展副屏（显示屏 {} · {}×{}）",
                                 u16::from(vout.display_id) + 1,
@@ -1420,14 +1602,24 @@ impl VirtualDisplayController {
                             changed,
                         )
                     }
-                    Err(err) => VirtualDisplayOutcome::of(
-                        guard.mode,
-                        driver.installed,
-                        current_display_id,
-                        current_dims,
-                        format!("虚拟显示器激活未确认（{err}），已保留恢复记录"),
-                        false,
-                    ),
+                    Err(err) => {
+                        let can_retry = guard.mode == VirtualDisplayMode::Off
+                            && !guard.headless_fallback_active
+                            && self.restore_locked(&mut guard).is_ok();
+                        let hint = if can_retry {
+                            "已确认原布局，可重试"
+                        } else {
+                            "已保留恢复记录"
+                        };
+                        VirtualDisplayOutcome::of(
+                            guard.mode,
+                            driver.ready,
+                            current_display_id,
+                            current_dims,
+                            format!("虚拟显示器激活未确认（{err}），{hint}"),
+                            false,
+                        )
+                    }
                 }
             }
         }
@@ -1504,7 +1696,31 @@ impl VirtualDisplayController {
         let current = guard.backend.capture_original_modes()?;
         record.note_output(&output, &current)?;
         write_display_recovery_file(&self.data_dir, record)?;
-        Ok(output)
+        let owned = record
+            .session_output
+            .as_ref()
+            .ok_or_else(|| PlatformError::Other("无法确认虚拟屏身份".into()))?;
+        let deadline = Instant::now() + Duration::from_millis(600);
+        loop {
+            if let Ok(active) = guard.backend.list_active_outputs()
+                && let Some(found) = active.into_iter().find(|d| {
+                    d.is_virtual
+                        && d.device_name.eq_ignore_ascii_case(&owned.device_name)
+                        && (d.width, d.height) == (output.width, output.height)
+                })
+                && guard
+                    .backend
+                    .capture_original_modes()?
+                    .iter()
+                    .any(|m| owned.matches(m))
+            {
+                return Ok(found);
+            }
+            if Instant::now() >= deadline {
+                return Err(PlatformError::Other("虚拟屏尚未同步至采集设备".into()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn restore_locked(&self, guard: &mut ControllerInner) -> Result<(), PlatformError> {
@@ -1653,6 +1869,12 @@ pub struct FakeVddState {
 pub struct FakeVddBackend {
     state: Arc<Mutex<FakeVddState>>,
     recovery_path: Option<PathBuf>,
+    #[cfg(test)]
+    delay_first_read: bool,
+    #[cfg(test)]
+    reject_next_mount: bool,
+    #[cfg(test)]
+    previous_outputs: Option<Vec<BackendDisplayOutput>>,
 }
 
 impl FakeVddBackend {
@@ -1706,6 +1928,12 @@ impl FakeVddBackend {
             Self {
                 state: Arc::clone(&state),
                 recovery_path,
+                #[cfg(test)]
+                delay_first_read: false,
+                #[cfg(test)]
+                reject_next_mount: false,
+                #[cfg(test)]
+                previous_outputs: None,
             },
             state,
         )
@@ -1723,6 +1951,10 @@ impl VirtualDisplayBackend for FakeVddBackend {
     }
 
     fn list_active_outputs(&mut self) -> Result<Vec<BackendDisplayOutput>, PlatformError> {
+        #[cfg(test)]
+        if let Some(stale) = self.previous_outputs.take() {
+            return Ok(stale);
+        }
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(guard.outputs.clone())
     }
@@ -1758,6 +1990,12 @@ impl VirtualDisplayBackend for FakeVddBackend {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !guard.driver_installed {
             return Err(PlatformError::Unsupported("FakeVddBackend: no VDD".into()));
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.reject_next_mount) {
+            return Err(PlatformError::Unsupported(
+                "unsupported display mode".into(),
+            ));
         }
         if let Some(path) = &self.recovery_path
             && path.exists()
@@ -1795,6 +2033,27 @@ impl VirtualDisplayBackend for FakeVddBackend {
         };
         guard.outputs.push(vout.clone());
         Ok(vout)
+    }
+
+    fn resize_existing(
+        &mut self,
+        expected: &SavedDisplayMode,
+        dims: (u16, u16),
+        refresh_hz: u16,
+    ) -> Result<(), PlatformError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if self.delay_first_read {
+            self.previous_outputs = Some(guard.outputs.clone());
+        }
+        let output = guard
+            .outputs
+            .iter_mut()
+            .find(|d| d.is_virtual && d.device_name.eq_ignore_ascii_case(&expected.device_name))
+            .ok_or_else(|| PlatformError::Other("虚拟屏已移除".into()))?;
+        (output.width, output.height) = dims;
+        output.refresh_hz = refresh_hz;
+        Ok(())
     }
 
     fn restore_display_modes(

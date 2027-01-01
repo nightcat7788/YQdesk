@@ -315,7 +315,8 @@ async fn a_file_travels_end_to_end_and_verifies() {
     let src_dir = tempdir().unwrap();
     let recv_dir = tempdir().unwrap();
     let scratch = tempdir().unwrap();
-    let path = src_dir.path().join("travel.bin");
+    let name = "桌面 回传-01.bin";
+    let path = src_dir.path().join(name);
     let src = synthetic_bytes(3 * 1024 * 1024 + 137);
     std::fs::write(&path, &src).unwrap();
 
@@ -335,7 +336,8 @@ async fn a_file_travels_end_to_end_and_verifies() {
     assert_eq!(view.error, None);
 
     // 接收目录出现同名文件且逐字节相等。
-    let got = std::fs::read(recv_dir.path().join("travel.bin")).unwrap();
+    let remote = recv_dir.path().join(name);
+    let got = std::fs::read(&remote).unwrap();
     assert_eq!(got, src);
 
     // 两侧 snapshot 各有一条 Done 的 TransferView。
@@ -353,7 +355,7 @@ async fn a_file_travels_end_to_end_and_verifies() {
     wait_seen(
         &r_seen,
         2,
-        |m| matches!(m, ControlMessage::FileOffer { name, .. } if name.as_str() == "travel.bin"),
+        |m| matches!(m, ControlMessage::FileOffer { name: offered, .. } if offered.as_str() == name),
     )
     .await;
     wait_seen(&c_seen, 2, |m| {
@@ -361,6 +363,18 @@ async fn a_file_travels_end_to_end_and_verifies() {
     })
     .await;
     wait_seen(&c_seen, 2, |m| matches!(m, ControlMessage::FileDone { .. })).await;
+
+    // Drag the same file back through the remote listing in the same session.
+    c_engine
+        .pull(remote.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let ControlMessage::FileOffer { transfer_id, .. } = wait_seen(&c_seen, 3, |m| {
+        matches!(m, ControlMessage::FileOffer { name: offered, .. } if offered.as_str() == name)
+    }).await else { unreachable!() };
+    let back = wait_update(&mut c_events, transfer_id, TransferState::Done, 3).await;
+    assert_eq!(back.dir, Direction::Recv);
+    assert_eq!(std::fs::read(scratch.path().join(name)).unwrap(), src);
 }
 
 #[tokio::test]

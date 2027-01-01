@@ -354,6 +354,36 @@ async fn over_50mb_remote_batch_waits_in_confirm_and_supports_cancel_or_dismiss(
     assert_eq!(state.snapshot().session.clipboard_sync.phase, "idle");
 }
 
+#[test]
+fn delayed_progress_and_timeout_cannot_overwrite_mount_ack() {
+    let state = Arc::new(AppState::default());
+    let coord = ControllerClipboardCoordinator::new(Arc::clone(&state));
+    for (batch_id, ok) in [(1, true), (2, false)] {
+        let progress = files_snap("syncing", "local_to_remote", batch_id, (1, 1), (8, 8), "");
+        let timeout = files_snap(
+            "error",
+            "local_to_remote",
+            batch_id,
+            (1, 1),
+            (8, 8),
+            "timeout",
+        );
+        coord.set_snapshot(progress.clone());
+        coord.lock().phase = CoordinatorPhase::MountUnconfirmed {
+            batch_id,
+            file_count: 1,
+            total_bytes: 8,
+        };
+        // The ACK arrives between calculating the timeout and publishing it.
+        coord.on_remote_files_mounted(batch_id, ok, String::new());
+        let ack = state.snapshot().session.clipboard_sync;
+        assert_eq!(ack.phase, if ok { "ready" } else { "error" });
+        coord.publish_file_progress(progress);
+        coord.publish_file_progress(timeout);
+        assert_eq!(state.snapshot().session.clipboard_sync, ack);
+    }
+}
+
 #[tokio::test]
 async fn drag_drop_mount_clipboard_pushes_and_mounts_on_controlled_without_echo() {
     let tmp = tempfile::tempdir().unwrap();
@@ -384,6 +414,39 @@ async fn drag_drop_mount_clipboard_pushes_and_mounts_on_controlled_without_echo(
         (h.controlled_clip.set_count(), h.controller_clip.set_count()),
         (1, 0)
     );
+
+    // Reuse the completed file to simulate a missing mount reply without
+    // relying on wall-clock sleeps or delaying real file transport.
+    let engine = &h._controller_engine;
+    let view = engine
+        .snapshot()
+        .into_iter()
+        .find(|v| v.dir == Direction::Send)
+        .unwrap();
+    let batch_id = ready.batch_id + 1;
+    h.coord.set_snapshot(ClipboardSyncSnapshot {
+        phase: "syncing".to_owned(),
+        batch_id,
+        ..ready.clone()
+    });
+    h.coord.lock().phase = CoordinatorPhase::SyncingLocalToRemote {
+        batch_id,
+        file_count: 1,
+        offered_ids: vec![view.id],
+        offers_complete: true,
+        all_done_since: Some(Instant::now() - MOUNT_ACK_TIMEOUT),
+        total_bytes: ready.total_bytes,
+    };
+    h.coord.reconcile_with_engine(engine);
+    let pending = h.state.snapshot().session.clipboard_sync;
+    assert_eq!(pending.phase, "error");
+    assert!(pending.message.contains("尚未收到"));
+    h.coord
+        .on_remote_files_mounted(ready.batch_id, true, String::new());
+    assert_eq!(h.state.snapshot().session.clipboard_sync.phase, "error");
+    h.coord
+        .on_remote_files_mounted(batch_id, true, String::new());
+    assert_eq!(h.state.snapshot().session.clipboard_sync.phase, "ready");
 }
 
 #[tokio::test]

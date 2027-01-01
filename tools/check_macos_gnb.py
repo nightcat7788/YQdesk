@@ -9,6 +9,7 @@ import sys
 
 
 BANNER = b"GNB version 1.7.0 protocol version 1.7.0"
+UTUN_MARKER = b"YQDESK_UTUN_FD_V1\0"
 REQUIRED = {
     "gnb": (b"node-detect-worker\0", b"multi-socket\0", b"port-detect\0"),
     "gnb_ctl": (b"GNB Ctl", b"status\0", b"address-secure\0"),
@@ -28,6 +29,8 @@ def check_pair(directory: Path):
             raise ValueError(f"{name}: expected {BANNER.decode('ascii')}")
         if not all(marker in data for marker in markers):
             raise ValueError(f"{name}: missing required command-line options")
+        if name == "gnb" and UTUN_MARKER not in data:
+            raise ValueError("gnb: missing inherited utun support. Rebuild with tools/build_macos_gnb_host.py")
 
 
 if __name__ == "__main__":
@@ -37,4 +40,4 @@ if __name__ == "__main__":
         check_pair(Path(sys.argv[1]))
     except (OSError, ValueError) as exc:
         sys.exit(str(exc))
-    print(f"gnb and gnb_ctl: {BANNER.decode('ascii')}")
+    print(f"gnb and gnb_ctl: {BANNER.decode('ascii')} (inherited utun)")

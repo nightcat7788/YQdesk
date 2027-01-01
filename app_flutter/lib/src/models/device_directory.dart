@@ -13,6 +13,22 @@ extension DeviceName on YqDeviceItem {
       alias.trim().isNotEmpty ? alias.trim() : remoteDisplayName.trim();
 }
 
+String desktopPeerTitle(YqState state) {
+  final peer = state.session.peerLabel;
+  final id = connectionTargetKey(peer);
+  if (RegExp(r'^\d{9}$').hasMatch(id)) {
+    final match = state.devices
+        .where(
+          (d) => d.accountBound && !d.isSelf && connectionTargetKey(d.id) == id,
+        )
+        .singleOrNull;
+    if (match != null && match.connectionName.isNotEmpty) {
+      return match.connectionName;
+    }
+  }
+  return peer;
+}
+
 extension RecentDeviceName on YqRecentDevice {
   String get connectionName {
     if (isMacPlatform(platform) && name.trim() == '本机') {
@@ -186,7 +202,6 @@ class DeviceListIndex {
       final left = directory.access(a);
       final right = directory.access(b);
       if (left.isSelf != right.isSelf) return left.isSelf ? -1 : 1;
-      if (a.controlled != b.controlled) return a.controlled ? -1 : 1;
       if (a.online && left.lan != right.lan) return left.lan ? -1 : 1;
       final ga = left.canConnect && left.gnbReady;
       final gb = right.canConnect && right.gnbReady;
@@ -271,8 +286,27 @@ class DeviceAccess {
 
   String get displayName => device.cardName(isSelf: isSelf);
 
+  String get displayHostname {
+    final host = device.hostname.trim();
+    // Legacy Macs registered the same fallback as both name and hostname.
+    if (!isSelf &&
+        isMacPlatform(device.platform) &&
+        host == '本机' &&
+        device.name.trim() == host &&
+        device.alias.trim().isEmpty) {
+      return '';
+    }
+    return host;
+  }
+
   String get target => connectionTargetKey(device.effectiveTarget);
   int get latencyMs => gnbReady ? node?.peer?.latencyMs ?? 0 : 0;
+
+  String get routeLabel => lan
+      ? '局域网已发现'
+      : gnbReady
+      ? gnbLabel
+      : '线路待确认';
 
   /// A GNB address can outlive its route policy or its verified assignment.
   /// Never label an available candidate as the selected session path.
@@ -295,6 +329,29 @@ class DeviceAccess {
   bool get needsPassword =>
       _directory.state.requiresAccountPassword ||
       (device.isLan && !device.accountBound);
+
+  /// Skip the discovery card's prompt only for an authenticated account peer.
+  /// The remote endpoint still decides whether a password is required.
+  bool get canTryAccountConnect {
+    final state = _directory.state;
+    if (!canConnect ||
+        gnbConflict ||
+        needsPassword ||
+        !state.account.loggedIn ||
+        !state.account.thisDeviceBound ||
+        !device.accountBound) {
+      return false;
+    }
+    // A directory row can merge by short ID. A LAN target also needs the
+    // native peer-key match for that specific discovered endpoint.
+    if (!target.startsWith('lan:')) return true;
+    return state.lanDevices
+            .where((lan) => connectionTargetKey(lan.id) == target)
+            .singleOrNull
+            ?.accountBound ==
+        true;
+  }
+
   // Permission to try the authenticated handshake, not a grant of screen access.
   bool get canDesktop => desktopUnavailable == null;
   bool get needsMacHandshake =>

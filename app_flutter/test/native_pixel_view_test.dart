@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -136,6 +137,12 @@ void main() {
       final canvas = tester.getSize(find.byType(YqTouchTrackpadLayer));
       expect(outline.width / outline.height, closeTo(16 / 9, 1e-6));
       bridge.clearMockInputLogs();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(video(tester).left, lessThan(original.left));
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(video(tester), original);
       final grab = outline.center + const Offset(11, -8);
       final drag = await tester.startGesture(
         grab,
@@ -150,6 +157,16 @@ void main() {
       await drag.moveTo(const Offset(30, 80));
       await tester.pump();
       expect(video(tester).topLeft, Offset.zero);
+      await tester.sendEventToBinding(
+        const PointerScrollEvent(
+          position: Offset(30, 80),
+          scrollDelta: Offset(0, 30),
+        ),
+      );
+      await tester.tapAt(const Offset(320, 360), pointer: 55);
+      await tester.pump();
+      expect(bridge.mockWheels, isEmpty);
+      expect(bridge.mockMouseButtons, isEmpty);
       await drag.cancel();
       await tester.pump();
       await tester.tapAt(outline.bottomRight - const Offset(1, 1));

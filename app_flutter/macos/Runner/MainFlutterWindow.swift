@@ -19,6 +19,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
         supported = false
       }
       result([
+        "appPath": Bundle.main.bundlePath,
         "supported": supported,
         "control": control,
         "screen": supported && CGPreflightScreenCaptureAccess(),
@@ -64,17 +65,29 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     super.awakeFromNib()
   }
 
+  private var pendingHideWork: DispatchWorkItem?
+
+  func windowDidBecomeKey(_ notification: Notification) {
+    pendingHideWork?.cancel()
+    pendingHideWork = nil
+  }
+
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     if let appDelegate = NSApp.delegate as? AppDelegate, appDelegate.allowQuit {
       return true
     }
     if sender.styleMask.contains(.fullScreen) {
+      pendingHideWork?.cancel()
       sender.toggleFullScreen(nil)
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+      let work = DispatchWorkItem { [weak self, weak sender] in
+        guard let self, let sender else { return }
+        self.pendingHideWork = nil
         if !sender.styleMask.contains(.fullScreen) {
           sender.orderOut(nil)
         }
       }
+      pendingHideWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
       return false
     }
     sender.orderOut(nil)

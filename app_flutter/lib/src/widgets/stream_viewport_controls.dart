@@ -11,7 +11,7 @@ const List<double> kYqViewportZoomPresets = <double>[1.0, 1.5, 2.0, 3.0];
 /// stream canvas.
 enum YqDropTarget {
   clipboard('clipboard', '剪贴板', '远端剪贴板 (Ctrl+V)'),
-  downloads('downloads', '下载目录', '远端下载目录 (Downloads/YQdesk)'),
+  downloads('downloads', '接收目录', '远端接收目录'),
   queue('queue', '文件队列', '传输队列并展开文件抽屉');
 
   const YqDropTarget(this.wireValue, this.shortLabel, this.description);
@@ -322,13 +322,14 @@ class YqDropTargetSelector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return Container(
       key: const Key('stream_drop_target_bar'),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
-        color: YqPalette.dark.cardSubtleBg,
+        color: p.cardSubtleBg,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: YqPalette.dark.border),
+        border: Border.all(color: p.border),
       ),
       child: Wrap(
         spacing: 8,
@@ -336,19 +337,19 @@ class YqDropTargetSelector extends StatelessWidget {
         crossAxisAlignment: WrapCrossAlignment.center,
         alignment: WrapAlignment.spaceBetween,
         children: [
-          const Row(
+          Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
                 Icons.file_upload_outlined,
                 size: 14,
-                color: Color(0xFFB1BDCC),
+                color: p.textSecondary,
               ),
-              SizedBox(width: 5),
+              const SizedBox(width: 5),
               Text(
                 '拖入落点',
                 style: TextStyle(
-                  color: Color(0xFFCDD6E2),
+                  color: p.textPrimary,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
@@ -365,7 +366,7 @@ class YqDropTargetSelector extends StatelessWidget {
                     message: target.description,
                     child: InkWell(
                       key: Key('drop_target_${target.wireValue}_chip'),
-                      borderRadius: BorderRadius.circular(999),
+                      borderRadius: BorderRadius.circular(6),
                       onTap: enabled ? () => onSelected(target) : null,
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 140),
@@ -374,24 +375,18 @@ class YqDropTargetSelector extends StatelessWidget {
                           vertical: 4,
                         ),
                         decoration: BoxDecoration(
-                          color: active
-                              ? const Color(0x33476997)
-                              : YqPalette.dark.cardBg,
-                          borderRadius: BorderRadius.circular(999),
+                          color: active ? p.infoBg : p.cardBg,
+                          borderRadius: BorderRadius.circular(6),
                           border: Border.all(
-                            color: active
-                                ? YqTheme.primary
-                                : YqPalette.dark.border,
+                            color: active ? p.infoBorder : p.border,
                           ),
                         ),
                         child: Text(
                           target.shortLabel,
                           style: TextStyle(
                             color: !enabled
-                                ? const Color(0xFF737E8F)
-                                : (active
-                                      ? YqPalette.dark.navActiveFg
-                                      : YqPalette.dark.textSecondary),
+                                ? p.textMuted
+                                : (active ? p.infoFg : p.textSecondary),
                             fontSize: 11,
                             fontWeight: active
                                 ? FontWeight.w700

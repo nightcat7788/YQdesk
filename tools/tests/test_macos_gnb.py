@@ -11,6 +11,7 @@ from check_macos_gnb import check_pair
 HEADER = b"\xcf\xfa\xed\xfe" + b"\0" * 8 + b"\x02" + b"\0" * 19
 VERSION = b"GNB version 1.7.0 protocol version 1.7.0\0"
 OLD = b"GNB version Dev 1.7.0  protocol version 1.7.0\0"
+UTUN = b"YQDESK_UTUN_FD_V1\0"
 
 
 class MacGnbTests(unittest.TestCase):
@@ -20,11 +21,19 @@ class MacGnbTests(unittest.TestCase):
         self.root = Path(work.name)
         self.engine = self.root / "gnb"
         self.ctl = self.root / "gnb_ctl"
-        self.engine.write_bytes(HEADER + VERSION + b"node-detect-worker\0multi-socket\0port-detect\0")
+        self.engine.write_bytes(HEADER + VERSION + UTUN + b"node-detect-worker\0multi-socket\0port-detect\0")
         self.ctl.write_bytes(HEADER + VERSION + b"GNB Ctl\0status\0address-secure\0")
 
     def test_release_pair(self):
         check_pair(self.root)
+
+    def test_requires_inherited_utun_in_engine(self):
+        original = self.engine.read_bytes()
+        self.ctl.write_bytes(self.ctl.read_bytes() + UTUN)
+        for marker in (b"", b"YQDESK_UTUN_FD_V10\0"):
+            self.engine.write_bytes(original.replace(UTUN, marker))
+            with self.assertRaisesRegex(ValueError, "inherited utun"):
+                check_pair(self.root)
 
     def test_rejects_missing_index_port_control(self):
         self.engine.write_bytes(self.engine.read_bytes().replace(b"port-detect\0", b""))

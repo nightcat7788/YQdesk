@@ -414,11 +414,16 @@ impl WrongCodeLimiter {
 /// Bounded fixed-window request rate limiter keyed by [`RateLimitKey`]
 /// (IPv4 `/32`, IPv6 `/64`) with a hard entry cap (`<= 8,192`) to prevent
 /// enumeration brute-forcing and memory exhaustion.
+struct SourceLimiterState {
+    entries: HashMap<RateLimitKey, (u32, Instant)>,
+    last_prune: Option<Instant>,
+}
+
 pub struct SourceRateLimiter {
     max_requests: u32,
     window: std::time::Duration,
     max_entries: usize,
-    entries: Mutex<HashMap<RateLimitKey, (u32, Instant)>>,
+    state: Mutex<SourceLimiterState>,
 }
 
 impl SourceRateLimiter {
@@ -435,14 +440,18 @@ impl SourceRateLimiter {
             max_requests,
             window,
             max_entries: max_entries.max(1),
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(SourceLimiterState {
+                entries: HashMap::new(),
+                last_prune: None,
+            }),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .len()
     }
 
@@ -453,25 +462,42 @@ impl SourceRateLimiter {
     /// Records one hit from `source` and returns `true` if within budget.
     pub fn check_and_record(&self, source: IpAddr, now: Instant) -> bool {
         let key = RateLimitKey::from_ip(source);
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|_, (_, start)| now.duration_since(*start) < self.window);
-        if !entries.contains_key(&key) {
-            while entries.len() >= self.max_entries {
-                let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, (_, start))| *start)
-                    .map(|(&k, _)| k)
-                else {
-                    break;
-                };
-                entries.remove(&oldest);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let SourceLimiterState {
+            entries,
+            last_prune,
+        } = &mut *guard;
+        let should_prune = entries.len() >= self.max_entries
+            || last_prune.is_some_and(|prev| now.saturating_duration_since(prev) >= self.window);
+        if should_prune {
+            entries.retain(|_, (_, start)| now.saturating_duration_since(*start) < self.window);
+            *last_prune = Some(now);
+        } else if last_prune.is_none() {
+            *last_prune = Some(now);
+        }
+        if let Some((count, start)) = entries.get_mut(&key) {
+            if now.saturating_duration_since(*start) >= self.window {
+                *count = 1;
+                *start = now;
+                return true;
             }
+            if *count >= self.max_requests {
+                return false;
+            }
+            *count += 1;
+            return true;
         }
-        let entry = entries.entry(key).or_insert((0, now));
-        if entry.0 >= self.max_requests {
-            return false;
+        while entries.len() >= self.max_entries {
+            let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (_, start))| *start)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            entries.remove(&oldest);
         }
-        entry.0 += 1;
+        entries.insert(key, (1, now));
         true
     }
 }

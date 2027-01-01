@@ -966,6 +966,13 @@ impl ControllerFileHost {
             return;
         };
 
+        // Clipboard capability can disappear between the drop and dispatch.
+        // Surface the actual destination and keep it stable on retries.
+        if mount_clipboard {
+            self.state.update(|s| {
+                s.session.notice = "远端文件剪贴板不可用，已改为发送到远端接收目录".to_owned();
+            });
+        }
         for (target_path, is_dir) in seen_targets {
             let engine = Arc::clone(&engine);
             let state = Arc::clone(&self.state);
@@ -991,7 +998,7 @@ impl ControllerFileHost {
             let mut guard = lock_shared(&self.shared);
             guard
                 .resume_registry
-                .record_send(tid, target_path, is_dir, mount_clipboard);
+                .record_send(tid, target_path, is_dir, false);
             let task = tokio::spawn(async move {
                 let res = offer.await;
                 // Keep a closed connection's source until the disconnect

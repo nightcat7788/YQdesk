@@ -64,10 +64,10 @@ YqState _defaultMockState() {
       statusKind: 'none',
       lastAuditSummary: '',
     ),
-    gnb: const YqGnbState(
+    gnb: YqGnbState(
       supported: true,
       binaryFound: true,
-      wintunFound: true,
+      wintunFound: defaultTargetPlatform != TargetPlatform.macOS,
       enabled: false,
       running: false,
       busy: false,
@@ -174,6 +174,10 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         return const YqCommandResult(ok: true);
 
       case 'prompt_answer':
+        final prompt = _state.prompt;
+        if (prompt == null || prompt.requestId != cmd['requestId']) {
+          return const YqCommandResult(ok: false, message: '该远程协助请求已失效');
+        }
         final action = (cmd['action'] ?? cmd['decision'] ?? 'reject')
             .toString();
         _state = _state.copyWith(
@@ -391,6 +395,12 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           defaultGamepadAutoEnable: cmd['defaultGamepadAutoEnable'] is bool
               ? (cmd['defaultGamepadAutoEnable'] as bool)
               : null,
+          prioritizeMotion: cmd['prioritizeMotion'] is bool
+              ? (cmd['prioritizeMotion'] as bool)
+              : null,
+          adaptiveText: cmd['adaptiveText'] is bool
+              ? (cmd['adaptiveText'] as bool)
+              : null,
         );
         return const YqCommandResult(ok: true);
 
@@ -431,6 +441,9 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             allowTerminal: allowTerminal,
             accountAutoTrust: accountAutoTrust,
             accountRequirePassword: accountRequirePassword,
+            accountPromptOnly: cmd.containsKey('accountPromptOnly')
+                ? cmd['accountPromptOnly'] == true
+                : null,
           ),
         );
         return const YqCommandResult(ok: true, message: '安全策略已更新');
@@ -714,7 +727,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           assistHint: '',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
-            peerLabel: peerLabel,
+            peerLabel: YqShareParseResult.safePeerLabel(peerLabel),
             notice: sessionNotice,
             readOnly: isReadOnly,
             signal: YqSignalLevel.good,
@@ -750,6 +763,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             portForwardSupported: !isReadOnly,
             virtualDisplayMode: YqVirtualDisplayMode.off,
             virtualDisplaySupported: true,
+            virtualDisplayFollowSupported: true,
             remoteVddReady: true,
             fileTransfer: const YqFileTransferState(
               receiveDir: r'C:\Users\Demo\Downloads\YQdesk',
@@ -841,6 +855,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         _state = _state.copyWith(
           session: _state.session.copyWith(
             displays: updatedDisplays,
+            displayReport: const YqDisplayReport(),
             frameSeq:
                 (defaultTargetPlatform == TargetPlatform.macOS ||
                     defaultTargetPlatform == TargetPlatform.windows)
@@ -1686,7 +1701,12 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           _state = _state.copyWith(vdd: vdd.copyWith(statusMessage: msg));
           return const YqCommandResult(ok: false, message: msg);
         }
-        if (vdd.installed) {
+        if (vdd.installed && !vdd.ready) {
+          const msg = '已检测到驱动，但暂无可用虚拟屏。请启用虚拟屏后重新检测，或安装 MttVDD。';
+          _state = _state.copyWith(vdd: vdd.copyWith(statusMessage: msg));
+          return const YqCommandResult(ok: true, message: msg);
+        }
+        if (vdd.ready) {
           final backend = vdd.backend.isNotEmpty ? vdd.backend : 'MttVDD';
           final msg =
               '已检测到虚拟显示器驱动（$backend），支持自适应零黑边分辨率、无屏兜底与无线扩展副屏';
@@ -1722,12 +1742,25 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         _state = _state.copyWith(
           vdd: vdd.copyWith(
             installed: true,
+            ready: true,
             busy: false,
             backend: 'MttVDD',
             statusMessage: installedMsg,
           ),
         );
         return const YqCommandResult(ok: true, message: installedMsg);
+
+      case 'resize_virtual_display':
+        if (followDisplayId == null ||
+            cmd['displayId'] != followDisplayId ||
+            (cmd['requestId'] as int? ?? 0) <=
+                _state.session.displayReport.requestId) {
+          return const YqCommandResult(ok: false, message: '无法确认跟随目标');
+        }
+        // As with a display switch, tests deliver the report and fresh frame
+        // independently through setMockState.
+        _state = _state.copyWith(session: _state.session.copyWith(frameSeq: 0));
+        return const YqCommandResult(ok: true);
 
       case 'set_virtual_display':
         if (_state.session.readOnly) {
@@ -1759,6 +1792,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           _state = _state.copyWith(
             session: _state.session.copyWith(
               virtualDisplayMode: YqVirtualDisplayMode.off,
+              displayReport: const YqDisplayReport(),
               width: 1920,
               height: 1080,
               notice: '已恢复被控端原屏物理分辨率 (1920×1080)',
@@ -1767,10 +1801,8 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           return const YqCommandResult(ok: true);
         }
 
-        if (mode == YqVirtualDisplayMode.extend &&
-            !_state.session.remoteVddReady) {
-          const fallbackNotice =
-              '被控端未安装虚拟显示器驱动（MttVDD），暂无法开启扩展副屏';
+        if (!_state.session.remoteVddReady) {
+          const fallbackNotice = '被控端暂无可用虚拟屏，请在被控端设置中重新检测驱动。';
           _state = _state.copyWith(
             session: _state.session.copyWith(
               virtualDisplayMode: YqVirtualDisplayMode.off,
@@ -1782,9 +1814,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
 
         final notice = mode == YqVirtualDisplayMode.extend
             ? '已挂载无线虚拟扩展副屏 ($evenW×$evenH@${refreshHz}Hz)'
-            : (_state.session.remoteVddReady
-                  ? '已开启虚拟屏自适应分辨率 ($evenW×$evenH@${refreshHz}Hz)'
-                  : '被控端未安装虚拟屏驱动，已按物理屏幕安全匹配分辨率 ($evenW×$evenH)');
+            : '已开启虚拟屏自适应分辨率 ($evenW×$evenH@${refreshHz}Hz)';
         _state = _state.copyWith(
           session: _state.session.copyWith(
             virtualDisplayMode: mode,
@@ -1881,6 +1911,11 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       case 'send_shortcut':
         return const YqCommandResult(ok: true);
       case 'send_text':
+        final failure = mockNextTextError;
+        if (failure != null) {
+          mockNextTextError = null;
+          return YqCommandResult(ok: false, message: failure);
+        }
         final txt = (cmd['text'] ?? '').toString();
         if (txt.isNotEmpty) {
           mockSentTexts.add(txt);
@@ -2667,7 +2702,8 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       'account' || '' => 'account',
       _ => '',
     };
-    if (mode.isEmpty) {
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    if (mode.isEmpty || (mac && enabled && mode == 'custom_conf')) {
       const badModeMsg = '不支持的 OpenGNB 组网模式';
       _state = _state.copyWith(
         gnb: gnb.copyWith(
@@ -2721,8 +2757,10 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       return const YqCommandResult(ok: true, message: stopMsg);
     }
 
-    if (!gnb.supported || !gnb.binaryFound || !gnb.wintunFound) {
-      const missingMsg = '未检测到完整的 OpenGNB (gnb.exe) 或 WinTun 签名驱动组件';
+    if (!gnb.supported || !gnb.binaryFound || (!mac && !gnb.wintunFound)) {
+      final missingMsg = mac
+          ? '请换用包含 OpenGNB 的 Mac 版。'
+          : '未检测到完整的 OpenGNB (gnb.exe) 或 WinTun 签名驱动组件';
       _state = _state.copyWith(
         gnb: gnb.copyWith(
           enabled: false,
@@ -2734,7 +2772,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           statusKind: 'error',
         ),
       );
-      return const YqCommandResult(ok: false, message: missingMsg);
+      return YqCommandResult(ok: false, message: missingMsg);
     }
 
     if (mode == 'room' && roomId.isEmpty) {
@@ -2854,11 +2892,11 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         enabled: true,
         running: true,
         busy: false,
-        serviceManaged: _state.service.running || gnb.serviceManaged,
+        serviceManaged: !mac && (_state.service.running || gnb.serviceManaged),
         mode: mode,
         roomId: mode == 'room' ? roomId : gnb.roomId,
         passcodeSet: mode == 'account' ? true : nextPasscodeSet,
-        customConfDir: mode == 'custom_conf'
+        customConfDir: mac || mode == 'custom_conf'
             ? customConfDir
             : gnb.customConfDir,
         indexAddr: indexAddr,
@@ -2894,8 +2932,11 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       );
       return YqCommandResult(ok: true, message: msg);
     }
-    final ready = gnb.supported && gnb.binaryFound && gnb.wintunFound;
-    final msg = ready
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    final ready = gnb.supported && gnb.binaryFound && (mac || gnb.wintunFound);
+    final msg = mac
+        ? (ready ? 'OpenGNB 组件就绪' : '请换用包含 OpenGNB 的 Mac 版。')
+        : ready
         ? 'OpenGNB 与 WinTun 签名驱动已就绪，开启后即可建立虚拟专网直连'
         : '未检测到完整的 OpenGNB 或 WinTun 驱动组件';
     _state = _state.copyWith(

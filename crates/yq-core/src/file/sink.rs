@@ -124,9 +124,21 @@ pub struct Sink {
 /// Opens a transfer artifact without following a final-component symlink or
 /// Windows reparse point. The OS-level flag is required: a metadata precheck
 /// alone would leave a path-swap race between inspection and `open`.
-fn open_artifact(path: &Path) -> std::io::Result<File> {
+pub(super) fn open_artifact(path: &Path) -> std::io::Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create(true).truncate(false);
+    open_no_follow(&mut options, path)
+}
+
+/// Opens an existing file read-only without following a final-component
+/// symlink or Windows reparse point.
+pub(super) fn open_artifact_readonly(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    open_no_follow(&mut options, path)
+}
+
+fn open_no_follow(options: &mut std::fs::OpenOptions, path: &Path) -> std::io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -145,7 +157,19 @@ fn open_artifact(path: &Path) -> std::io::Result<File> {
         const O_NOFOLLOW: i32 = 0x100;
         options.custom_flags(O_NOFOLLOW);
     }
-    options.open(path)
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing reparse point",
+            ));
+        }
+    }
+    Ok(file)
 }
 
 impl Sink {

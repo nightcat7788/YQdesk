@@ -217,6 +217,18 @@ pub trait Presenter: Send {
 /// mid-keystroke must not leave a key or button stuck down.
 pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError>;
+
+    /// Inject once and say whether this input warrants a receipt. Platforms
+    /// that silently filter events must report those as `Ok(false)`.
+    fn inject_for_receipt(&mut self, event: &InputKind) -> Result<bool, PlatformError> {
+        self.inject(event)?;
+        Ok(match event {
+            InputKind::Text(text) => !text.is_empty(),
+            InputKind::Wheel { dx: 0, dy: 0, .. } | InputKind::PointerMode { .. } => false,
+            _ => true,
+        })
+    }
+
     fn release_all(&mut self) -> Result<(), PlatformError>;
 }
 
@@ -225,6 +237,10 @@ pub trait InputInjector: Send {
 impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
     fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
         (**self).inject(event)
+    }
+
+    fn inject_for_receipt(&mut self, event: &InputKind) -> Result<bool, PlatformError> {
+        (**self).inject_for_receipt(event)
     }
 
     fn release_all(&mut self) -> Result<(), PlatformError> {

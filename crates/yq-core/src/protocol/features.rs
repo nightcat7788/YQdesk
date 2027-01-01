@@ -64,6 +64,11 @@ pub const FEATURE_MAC_HOST: u64 = 1 << 22;
 pub const FEATURE_MAC_SCREEN: u64 = 1 << 23;
 pub const FEATURE_MAC_INPUT: u64 = 1 << 24;
 pub const FEATURE_MAC_UNAVAILABLE: u64 = 1 << 25;
+/// Opt-in on the controller and Windows host only. Requires virtual display
+/// support and a control grant. The host never creates an output on resize.
+pub const FEATURE_VIRTUAL_DISPLAY_FOLLOW: u64 = 1 << 26;
+/// Controller opt-in: sampled injection times for input-to-frame telemetry.
+pub const FEATURE_INPUT_ECHO: u64 = 1 << 27;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to

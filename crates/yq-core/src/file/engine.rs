@@ -593,7 +593,10 @@ impl FileEngine {
         id: TransferId,
         dir_path: PathBuf,
     ) -> Result<TransferId, FileError> {
-        if !self.peer.has(FEATURE_FILE_TRANSFER) || !self.peer.has(FEATURE_FOLDER_TRANSFER) {
+        if !self.peer.has(FEATURE_FILE_TRANSFER)
+            || (!self.peer.has(FEATURE_FOLDER_TRANSFER)
+                && !self.peer.has(FEATURE_ULTRA_FILE_TRANSFER))
+        {
             debug!("directory offer refused: peer lacks file or folder transfer feature");
             return Err(FileError::FeatureOff);
         }

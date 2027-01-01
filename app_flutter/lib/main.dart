@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show FlutterView;
 
 import 'package:material_ui/material_ui.dart';
 
 import 'src/bridge/yq_ffi_bridge.dart';
+import 'src/models/device_directory.dart';
 import 'src/models/yq_state.dart';
 import 'src/screens/home_shell.dart';
 import 'src/screens/startup_error_screen.dart';
@@ -14,8 +16,14 @@ import 'src/widgets/dialogs.dart';
 void main() {
   YqFfiBridge.preloadWindowsImage();
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const YqDeskApp());
+  runApp(
+    YqDeskApp(
+      role: Platform.isWindows ? YqWindowRole.home : YqWindowRole.combined,
+    ),
+  );
 }
+
+enum YqWindowRole { combined, home }
 
 class YqDeskApp extends StatefulWidget {
   const YqDeskApp({
@@ -23,6 +31,7 @@ class YqDeskApp extends StatefulWidget {
     this.bridge,
     this.createBridge,
     this.initialThemeMode,
+    this.role = YqWindowRole.combined,
   }) : assert(bridge == null || createBridge == null);
 
   final YqFfiBridge? bridge;
@@ -30,6 +39,7 @@ class YqDeskApp extends StatefulWidget {
   /// A supplied bridge is caller-owned. A factory result is owned by the app.
   final FutureOr<YqFfiBridge> Function()? createBridge;
   final ThemeMode? initialThemeMode;
+  final YqWindowRole role;
 
   @override
   State<YqDeskApp> createState() => _YqDeskAppState();
@@ -42,8 +52,11 @@ ThemeMode _parseThemeModeWire(String raw) {
     case 'system':
       return ThemeMode.system;
     case 'dark':
-    default:
       return ThemeMode.dark;
+    default:
+      return Platform.isAndroid || Platform.isIOS
+          ? ThemeMode.system
+          : ThemeMode.light;
   }
 }
 
@@ -61,14 +74,17 @@ class _YqDeskAppState extends State<YqDeskApp> {
   YqRepairDestination? _repair;
   final _deviceSelection = HomeDeviceSelection();
   bool _lastSessionActive = false;
-  bool _lastHasPrompt = false;
-  bool _lastHasPinAlert = false;
+  YqPromptRequest? _lastPrompt;
+  Object? _lastPinAlert;
+  Object? _window;
+  Timer? _opening;
+  FlutterView? _sessionView;
 
   @override
   void initState() {
     super.initState();
     _ownsBridge = widget.bridge == null;
-    _themeMode = widget.initialThemeMode ?? ThemeMode.system;
+    _themeMode = widget.initialThemeMode ?? _parseThemeModeWire('');
     unawaited(_start());
   }
 
@@ -109,10 +125,14 @@ class _YqDeskAppState extends State<YqDeskApp> {
     _themeMode =
         widget.initialThemeMode ?? _parseThemeModeWire(_bridge.state.themeMode);
     _lastSessionActive = _bridge.state.session.isActive;
-    _lastHasPrompt = _bridge.state.prompt != null;
-    _lastHasPinAlert = _bridge.state.session.pinAlert != null;
+    _lastPrompt = _bridge.state.prompt;
+    _lastPinAlert = _bridge.state.session.pinAlert;
     _bridge.addListener(_onBridgeChanged);
     _ready = true;
+    if (widget.role == YqWindowRole.home) {
+      _bridge.videoTexture.onSessionWindow = _windowEvent;
+      _syncWindow();
+    }
     if (Platform.isWindows &&
         widget.bridge == null &&
         widget.createBridge == null) {
@@ -120,6 +140,88 @@ class _YqDeskAppState extends State<YqDeskApp> {
         if (mounted) unawaited(_bridge.videoTexture.markHomeFrame());
       });
     }
+  }
+
+  void _syncWindow() {
+    final session = _bridge.state.session;
+    if (!session.isActive) {
+      _opening?.cancel();
+      _opening = null;
+      if (_window != null) {
+        _window = null;
+        _sessionView = null;
+        _bridge.managingSessionWindow = false;
+        // Unmount the View and its input client before destroying its HWND.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            unawaited(_bridge.videoTexture.sessionWindowAction('close'));
+          }
+        });
+      }
+      return;
+    }
+    final id = WidgetsBinding.instance.platformDispatcher.engineId;
+    if (session.isHeadless || id == null) return;
+    _bridge.managingSessionWindow = true;
+    final token = _window = Object();
+    _opening = Timer(const Duration(seconds: 10), () => _useInline(token));
+    unawaited(_openView(id, token));
+  }
+
+  Future<void> _openView(int engineId, Object token) async {
+    final channel = _bridge.videoTexture;
+    final opened = await channel.sessionWindowAction('open:$engineId');
+    if (!mounted || token != _window) return;
+    final view = opened ? channel.sessionView : null;
+    if (view == null) return _useInline(token);
+    setState(() => _sessionView = view);
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || token != _window || view != _sessionView) return;
+    if (!await channel.sessionWindowAction('ready')) return _useInline(token);
+    if (!mounted || token != _window) return;
+    _opening?.cancel();
+    setState(() => _opening = null);
+  }
+
+  Future<void> _useInline(Object token) async {
+    if (!mounted || token != _window) return;
+    _opening?.cancel();
+    if (_sessionView != null) {
+      setState(() => _sessionView = null);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || token != _window) return;
+    }
+    await _bridge.videoTexture.sessionWindowAction('close');
+    if (!mounted || token != _window) return;
+    setState(() {
+      _window = null;
+      _opening = null;
+      _bridge.managingSessionWindow = false;
+    });
+  }
+
+  void _windowEvent(String event) {
+    final token = _window;
+    if (event == 'failed' && token != null) unawaited(_useInline(token));
+  }
+
+  Future<void> _windowAction(String action) async {
+    final token = _window;
+    if (token == null || _opening != null) return;
+    if (!await _bridge.videoTexture.sessionWindowAction(action)) {
+      await _useInline(token);
+    }
+  }
+
+  void _showDevices() {
+    unawaited(_bridge.videoTexture.sessionWindowAction('home'));
+  }
+
+  void _repairSession(YqRepairDestination destination) {
+    if (_bridge.state.session.phase != YqSessionPhase.error) return;
+    if (_window != null) _showDevices();
+    _repair = destination;
+    _bridge.disconnectSession();
   }
 
   Future<void> _retry() async {
@@ -136,8 +238,6 @@ class _YqDeskAppState extends State<YqDeskApp> {
   void _onBridgeChanged() {
     final st = _bridge.state;
     final isActive = st.session.isActive;
-    final hasPrompt = st.prompt != null;
-    final hasPinAlert = st.session.pinAlert != null;
     var needsRebuild = false;
 
     if (!_themeManuallySet && st.themeMode.isNotEmpty) {
@@ -150,6 +250,7 @@ class _YqDeskAppState extends State<YqDeskApp> {
 
     if (_lastSessionActive != isActive) {
       _lastSessionActive = isActive;
+      if (widget.role == YqWindowRole.home) _syncWindow();
       if (isActive) {
         _repair = null;
       } else if (_bridge.startInDesktopPreview &&
@@ -166,12 +267,21 @@ class _YqDeskAppState extends State<YqDeskApp> {
         );
       });
     }
-    if (hasPrompt ||
-        hasPinAlert ||
-        _lastHasPrompt != hasPrompt ||
-        _lastHasPinAlert != hasPinAlert) {
-      _lastHasPrompt = hasPrompt;
-      _lastHasPinAlert = hasPinAlert;
+    if (_lastPrompt != st.prompt || _lastPinAlert != st.session.pinAlert) {
+      final incoming = st.prompt?.requestId;
+      if (incoming != null &&
+          incoming != _lastPrompt?.requestId &&
+          _opening == null &&
+          (widget.role == YqWindowRole.home || Platform.isMacOS)) {
+        // A failed focus request must not close a live session window.
+        final action = _window == null ? 'home' : 'show';
+        unawaited(_bridge.videoTexture.sessionWindowAction(action));
+      } else if (st.session.pinAlert != null &&
+          _lastPinAlert != st.session.pinAlert) {
+        unawaited(_windowAction('show'));
+      }
+      _lastPrompt = st.prompt;
+      _lastPinAlert = st.session.pinAlert;
       needsRebuild = true;
     }
     if (needsRebuild && mounted) {
@@ -188,6 +298,13 @@ class _YqDeskAppState extends State<YqDeskApp> {
   @override
   void dispose() {
     if (_ready) {
+      _opening?.cancel();
+      if (widget.role == YqWindowRole.home) {
+        _bridge.videoTexture.onSessionWindow = null;
+        if (_window != null) {
+          unawaited(_bridge.videoTexture.sessionWindowAction('close'));
+        }
+      }
       _bridge.removeListener(_onBridgeChanged);
       if (_ownsBridge) _bridge.dispose();
     }
@@ -225,7 +342,7 @@ class _YqDeskAppState extends State<YqDeskApp> {
         ),
       );
     }
-    return MaterialApp(
+    final app = MaterialApp(
       navigatorKey: _navigatorKey,
       title: 'YQdesk',
       debugShowCheckedModeBanner: false,
@@ -242,27 +359,59 @@ class _YqDeskAppState extends State<YqDeskApp> {
             )
           : _buildHome(),
     );
+    if (widget.role != YqWindowRole.home) return app;
+    final view = _sessionView;
+    return ViewAnchor(
+      view: view == null
+          ? null
+          : View(
+              view: view,
+              child: MaterialApp(
+                title: 'YQdesk · 远控',
+                debugShowCheckedModeBanner: false,
+                theme: dark ? _darkTheme : _lightTheme,
+                home: _buildHome(inSession: true),
+              ),
+            ),
+      child: app,
+    );
   }
 
-  Widget _buildHome() {
+  Widget _buildHome({bool inSession = false}) {
     final state = _bridge.state;
-    final hasModal = state.prompt != null || state.session.pinAlert != null;
-    final activeScreen = state.session.isActive
-        ? StreamScreen(
-            bridge: _bridge,
-            onRepair: (destination) {
-              if (_bridge.state.session.phase != YqSessionPhase.error) return;
-              _repair = destination;
-              _bridge.disconnectSession();
-            },
-          )
-        : HomeShell(
-            initialRepair: _repair,
-            deviceSelection: _deviceSelection,
-            bridge: _bridge,
-            themeMode: _themeMode,
-            onThemeModeChanged: _handleThemeModeChanged,
-          );
+    final prompt = state.prompt;
+    // The session window owns the approval dialogs while it is open.
+    final hasModal =
+        (inSession || _window == null) &&
+        (prompt != null || state.session.pinAlert != null);
+    Widget activeScreen;
+    if (state.session.isActive && (inSession || _window == null)) {
+      activeScreen = StreamScreen(
+        bridge: _bridge,
+        onRepair: _repairSession,
+        onShowHome: inSession ? _showDevices : null,
+      );
+    } else if (inSession) {
+      return const SizedBox.shrink();
+    } else {
+      activeScreen = HomeShell(
+        key: ValueKey(_repair),
+        initialRepair: _repair,
+        deviceSelection: _deviceSelection,
+        bridge: _bridge,
+        themeMode: _themeMode,
+        onThemeModeChanged: _handleThemeModeChanged,
+      );
+      if (widget.role == YqWindowRole.home) {
+        activeScreen = Column(
+          children: [
+            if (_window != null)
+              ListenableBuilder(listenable: _bridge, builder: _sessionBanner),
+            Expanded(child: activeScreen),
+          ],
+        );
+      }
+    }
 
     return Stack(
       fit: StackFit.expand,
@@ -277,15 +426,19 @@ class _YqDeskAppState extends State<YqDeskApp> {
             ),
           ),
         ),
-        if (state.prompt != null)
+        if (hasModal && prompt != null)
           _ModalScrim(
             child: YqPromptApprovalDialog(
-              prompt: state.prompt!,
-              onDecision: (action, trust) =>
-                  _bridge.answerPrompt(action, trust: trust),
+              key: ValueKey(prompt),
+              prompt: prompt,
+              onDecision: (action, trust) => _bridge.answerPrompt(
+                action,
+                requestId: prompt.requestId,
+                trust: trust && prompt.trustOffered,
+              ),
             ),
           ),
-        if (state.session.pinAlert != null)
+        if (hasModal && state.session.pinAlert != null)
           _ModalScrim(
             child: YqPinAlertDialog(
               alert: state.session.pinAlert!,
@@ -294,6 +447,70 @@ class _YqDeskAppState extends State<YqDeskApp> {
             ),
           ),
       ],
+    );
+  }
+
+  Widget _sessionBanner(BuildContext context, Widget? _) {
+    final state = _bridge.state;
+    final session = state.session;
+    final label = desktopPeerTitle(state);
+    final status = switch (session.phase) {
+      YqSessionPhase.connected => session.desktopReadOnly ? '正在观看' : '正在控制',
+      YqSessionPhase.reconnecting => '正在重连',
+      YqSessionPhase.error => '连接失败',
+      _ => '正在连接',
+    };
+    final colors = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 560;
+    final failed = session.phase == YqSessionPhase.error;
+    final show = failed ? '查看详情' : '显示远控窗口';
+    return Material(
+      key: const Key('session_window_banner'),
+      color: colors.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        child: Row(
+          children: [
+            Icon(
+              Icons.cast_connected_rounded,
+              size: 19,
+              color: colors.onPrimaryContainer,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                '$status  ${label.isEmpty ? '远程桌面' : label}  ${failed ? '' : session.sessionTime}',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: colors.onPrimaryContainer),
+              ),
+            ),
+            if (_opening != null)
+              const Padding(
+                padding: EdgeInsets.all(10),
+                child: Text('正在打开远控窗口…'),
+              )
+            else ...[
+              if (compact)
+                IconButton(
+                  tooltip: show,
+                  onPressed: () => _windowAction('show'),
+                  icon: const Icon(Icons.desktop_windows_rounded),
+                )
+              else
+                FilledButton(
+                  onPressed: () => _windowAction('show'),
+                  child: Text(show),
+                ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: () => _windowAction('disconnect'),
+                style: TextButton.styleFrom(foregroundColor: colors.error),
+                child: Text(failed ? '关闭' : '断开'),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

@@ -94,7 +94,7 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                  color: Color(0xFFE9EEF5),
+                                  color: Color(0xFFFAFAFA),
                                   fontSize: 12,
                                   fontWeight: FontWeight.w700,
                                 ),
@@ -125,8 +125,8 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
                                 ),
                                 decoration: BoxDecoration(
                                   color: isDataSaver
-                                      ? const Color(0x2A65A795)
-                                      : const Color(0x33476997),
+                                      ? const Color(0x2A10B981)
+                                      : const Color(0x332563EB),
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
                                     color: isDataSaver
@@ -253,7 +253,7 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                               label: zoomLabel,
                               accent: zoomActive
                                   ? YqTheme.primaryHover
-                                  : const Color(0xFFDFE6EF),
+                                  : const Color(0xFFE5E5E5),
                               active: zoomActive,
                               onTap: onCycleZoom,
                             ),
@@ -292,7 +292,7 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                                 key: const Key('snug_right_click_btn'),
                                 icon: Icons.ads_click_rounded,
                                 label: '右键',
-                                accent: const Color(0xFFDFE6EF),
+                                accent: const Color(0xFFE5E5E5),
                                 onTap: onRightClick,
                               ),
                             ),
@@ -335,7 +335,7 @@ class _SnugDockBtn extends StatelessWidget {
       child: Container(
         margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
         decoration: BoxDecoration(
-          color: active ? const Color(0x29476997) : Colors.transparent,
+          color: active ? const Color(0x292563EB) : Colors.transparent,
           borderRadius: BorderRadius.circular(10),
         ),
         child: Row(
@@ -349,7 +349,7 @@ class _SnugDockBtn extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                  color: Color(0xFFE9EEF5),
+                  color: Color(0xFFFAFAFA),
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
                 ),

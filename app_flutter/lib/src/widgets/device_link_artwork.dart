@@ -1,81 +1,21 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../theme/yq_theme.dart';
+class DeviceDotPattern extends CustomPainter {
+  const DeviceDotPattern(this.color);
 
-/// Device pair shared by the welcome and device information screens.
-class YqDeviceLinkArtwork extends CustomPainter {
-  const YqDeviceLinkArtwork(this.dark);
-
-  final bool dark;
+  final Color color;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final palette = dark ? YqPalette.dark : YqPalette.light;
-    final ink = palette.navActiveFg;
-    final accent = dark ? YqTheme.primaryHover : YqTheme.primary;
-    final dot = Paint()..color = ink.withAlpha(44);
-    for (var y = 0.0; y < size.height; y += 13) {
-      for (var x = 10.0; x < size.width; x += 13) {
-        canvas.drawCircle(Offset(x, y), 0.95, dot);
+    final dot = Paint()..color = color.withAlpha(28);
+    for (var y = 7.0; y < size.height; y += 15) {
+      for (var x = 7.0; x < size.width; x += 15) {
+        canvas.drawCircle(Offset(x, y), 1, dot);
       }
     }
-    canvas.translate(0, (size.height - 146) / 2);
-    final line = Paint()
-      ..color = ink.withAlpha(170)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.6
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-    final body = Paint()..color = palette.cardBg;
-    void frame(Rect rect, double r) {
-      final panel = RRect.fromRectAndRadius(rect, Radius.circular(r));
-      canvas.drawRRect(panel, body);
-      canvas.drawRRect(panel, line);
-    }
-
-    const center = Offset(70, 72);
-    for (final r in [61.0, 78.0]) {
-      canvas.drawCircle(
-        center,
-        r,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..color = ink.withAlpha(47),
-      );
-    }
-    frame(const Rect.fromLTWH(14, 36, 97, 65), 7);
-    canvas.drawLine(const Offset(14, 89), const Offset(111, 89), line);
-    canvas.drawLine(const Offset(62, 102), const Offset(62, 113), line);
-    canvas.drawLine(const Offset(44, 113), const Offset(79, 113), line);
-    frame(const Rect.fromLTWH(89, 62, 36, 64), 7);
-    canvas.drawLine(const Offset(103, 68), const Offset(111, 68), line);
-    canvas.drawLine(const Offset(102, 120), const Offset(112, 120), line);
-    line
-      ..color = accent
-      ..strokeWidth = 2.4;
-    canvas.drawPath(
-      Path()
-        ..moveTo(43, 57)
-        ..lineTo(72, 57)
-        ..lineTo(65, 50)
-        ..moveTo(72, 69)
-        ..lineTo(43, 69)
-        ..lineTo(50, 76),
-      line,
-    );
-    canvas.drawCircle(const Offset(107, 94), 8, Paint()..color = accent);
-    canvas.drawPath(
-      Path()
-        ..moveTo(103, 94)
-        ..lineTo(106, 97)
-        ..lineTo(111, 91),
-      line
-        ..color = Colors.white
-        ..strokeWidth = 1.6,
-    );
   }
 
   @override
-  bool shouldRepaint(YqDeviceLinkArtwork oldDelegate) =>
-      oldDelegate.dark != dark;
+  bool shouldRepaint(DeviceDotPattern oldDelegate) =>
+      oldDelegate.color != color;
 }

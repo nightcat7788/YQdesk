@@ -55,7 +55,7 @@ use yq_platform_windows::vdd_installer::{
 #[cfg(windows)]
 use yq_platform_windows::virtual_display::{
     MISSING_BUNDLED_VDD_MSG, SessionVirtualDisplayGuard, VddDriverInfo, VirtualDisplayController,
-    VirtualDisplayOutcome, detect_vdd_driver, install_vdd_inf_via_pnputil,
+    VirtualDisplayOutcome, VirtualDisplayOutcomeState, detect_vdd_driver, install_vdd_inf,
 };
 
 #[cfg(windows)]
@@ -154,6 +154,7 @@ fn vdd_info_to_snapshot(info: VddDriverInfo) -> VddSnapshot {
     VddSnapshot {
         supported: info.supported,
         installed: info.installed,
+        ready: info.ready,
         busy: false,
         backend: info.backend,
         status_message: info.status_message,
@@ -174,7 +175,7 @@ pub(crate) fn probe_local_vdd_snapshot() -> VddSnapshot {
 
 /// Re-runs read-only VDD detection and updates `AppStateSnapshot.vdd`.
 /// Preserves `busy = true` and the live progress message while an online
-/// download or `pnputil` install is actively in flight.
+/// download or driver install is actively in flight.
 pub(crate) fn refresh_local_vdd(state: &AppState) -> VddSnapshot {
     #[cfg(windows)]
     if VDD_INSTALL_BUSY.load(Ordering::Acquire) {
@@ -198,7 +199,7 @@ fn resolve_exe_dir() -> PathBuf {
 /// (`YQDESK_VDD_DIR` -> `<exe_dir>\drivers\vdd` -> `<data_dir>\drivers\vdd`),
 /// falling back in production to SHA-256 verified automatic download and
 /// pure-Rust bounded ZIP extraction into `<data_dir>\drivers\vdd\`, then
-/// invokes UAC `pnputil` and refreshes `vdd`.
+/// requests administrator approval to install the driver and refreshes `vdd`.
 pub(crate) fn dispatch_vdd_install(
     state: &Arc<AppState>,
     data_dir: &Path,
@@ -213,7 +214,7 @@ pub(crate) fn dispatch_vdd_install(
             data_dir,
             None,
             allow_online,
-            install_vdd_inf_via_pnputil,
+            install_vdd_inf,
         )
     }
     #[cfg(not(windows))]
@@ -244,14 +245,7 @@ pub(crate) fn dispatch_vdd_install_from_dir(
         });
         return Err(msg);
     }
-    dispatch_vdd_install_with_runner(
-        state,
-        exe_dir,
-        exe_dir,
-        None,
-        false,
-        install_vdd_inf_via_pnputil,
-    )
+    dispatch_vdd_install_with_runner(state, exe_dir, exe_dir, None, false, install_vdd_inf)
 }
 
 #[cfg(windows)]
@@ -349,16 +343,12 @@ where
 
             let mut snap = vdd_info_to_snapshot(detect_vdd_driver());
             snap.busy = false;
-            match outcome {
-                Ok(ok_msg) => {
-                    if !snap.installed {
-                        snap.status_message = ok_msg;
-                    }
-                }
-                Err(err_msg) => {
-                    snap.status_message = err_msg;
-                }
-            }
+            // The installer can require a reboot or complete before a
+            // monitor is usable. Keep both its result and the fresh probe.
+            snap.status_message = match outcome {
+                Ok(msg) => format!("{msg}。{}", snap.status_message),
+                Err(err_msg) => err_msg,
+            };
             state_clone.update(|s| s.vdd = snap);
         });
 
@@ -435,7 +425,16 @@ pub(crate) fn reset_display_state(
     session.virtual_display_supported = controller.is_some_and(|c| {
         c.permission() == permission::CONTROL && c.peer_features().has(FEATURE_VIRTUAL_DISPLAY)
     });
+    session.virtual_display_follow_supported = controller.is_some_and(can_follow_display);
     displays
+}
+
+pub(crate) fn can_follow_display(controller: &ControllerSession) -> bool {
+    cfg!(any(windows, target_os = "macos"))
+        && controller.permission() == permission::CONTROL
+        && controller
+            .peer_features()
+            .has(FEATURE_VIRTUAL_DISPLAY | yq_core::protocol::FEATURE_VIRTUAL_DISPLAY_FOLLOW)
 }
 
 // The display may be larger than the decoded video. Only the receiver can
@@ -453,6 +452,7 @@ fn record_display_report(
         width: report.width,
         height: report.height,
         message,
+        ..DisplayReport::default()
     };
 }
 
@@ -461,11 +461,23 @@ pub(crate) fn apply_virtual_display_state(
     report: RemoteDisplayState,
     message: String,
 ) {
+    apply_display_report(state, report, message, 0, false);
+}
+
+pub(crate) fn apply_display_report(
+    state: &AppState,
+    report: RemoteDisplayState,
+    message: String,
+    request_id: u64,
+    accepted: bool,
+) {
     state.update(|s| {
         if !message.trim().is_empty() {
             s.session.notice.clone_from(&message);
         }
         record_display_report(&mut s.session, report, message);
+        s.session.display_report.request_id = request_id;
+        s.session.display_report.accepted = accepted;
     });
 }
 
@@ -516,7 +528,14 @@ pub(crate) type ControlledSenderParams = (Codec, u32, AdaptMode, u32, bool);
 pub(crate) struct ControlledVddSession {
     ctrl: Arc<VirtualDisplayController>,
     announced_initial: bool,
+    last_resize_id: u64,
 }
+
+#[cfg(windows)]
+#[path = "vdisplay_follow.rs"]
+mod follow;
+#[cfg(all(windows, test))]
+use follow::display_reply;
 
 #[cfg(windows)]
 impl ControlledVddSession {
@@ -541,6 +560,7 @@ impl ControlledVddSession {
             Self {
                 ctrl,
                 announced_initial: false,
+                last_resize_id: 0,
             },
             guard,
         )
@@ -620,7 +640,7 @@ impl ControlledVddSession {
     ) -> Result<VirtualDisplayOutcome, ControlMessage> {
         if session.granted() != permission::CONTROL {
             let ctrl = Arc::clone(&self.ctrl);
-            let driver_ready = tokio::task::spawn_blocking(move || ctrl.detect_driver().installed)
+            let driver_ready = tokio::task::spawn_blocking(move || ctrl.detect_driver().ready)
                 .await
                 .unwrap_or(false);
             return Err(ControlMessage::VirtualDisplayState {
@@ -652,127 +672,6 @@ impl ControlledVddSession {
             height: current_dims.1,
             message: format!("切换虚拟显示器任务异常：{err}"),
         })
-    }
-
-    /// Executes `SetVirtualDisplay` end-to-end on the controlled session:
-    /// refreshes `DisplayList`, updates `DisplayMap`, rebuilds `run_sender`,
-    /// and emits `DisplaySwitched` before `VirtualDisplayState` whenever the
-    /// active display or resolution changed (`[media/sender-rebuild-seq-reset]`).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn apply_and_sync_pipeline(
-        &self,
-        session: &Arc<ControlledSession>,
-        gpu: &Gpu,
-        entries: &mut Vec<DisplayEntry>,
-        display_map: &DisplayMap,
-        sender: &mut Option<SenderHandle>,
-        snapshot: &mut Option<watch::Receiver<SenderSnapshot>>,
-        current_display: &mut u8,
-        current_dims: &mut (u16, u16),
-        sender_params: ControlledSenderParams,
-        mode: VirtualDisplayMode,
-        width: u16,
-        height: u16,
-        refresh_hz: u16,
-    ) {
-        let outcome = match self
-            .handle_set_request(
-                session,
-                mode,
-                width,
-                height,
-                refresh_hz,
-                *current_display,
-                *current_dims,
-            )
-            .await
-        {
-            Ok(out) => out,
-            Err(refusal) => {
-                let _ = session.send_control(refusal).await;
-                return;
-            }
-        };
-
-        let mut st = outcome.state;
-        if outcome.should_switch_capture {
-            *entries = enumerate_display_entries(gpu).await;
-            let target_id = st.active_display_id;
-            let (w, h) = entries
-                .iter()
-                .find(|d| d.info.display_id == target_id)
-                .map(|d| (d.info.width, d.info.height))
-                .unwrap_or((st.width, st.height));
-            let _ = session
-                .send_control(ControlMessage::DisplayList {
-                    displays: entries.clone(),
-                })
-                .await;
-            let update_input_map = || {
-                if let (Some(rect), Some(desktop)) = (
-                    find_display_rect(target_id, entries),
-                    virtual_desktop_bounds().or_else(|| compute_desktop_bounds(entries)),
-                ) {
-                    display_map.set(rect, desktop);
-                }
-            };
-            if sender.is_some() {
-                let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) = sender_params;
-                if let Some(new_sender) = rebuild_sender_pipeline_with_retry(
-                    session,
-                    sender,
-                    target_id,
-                    codec,
-                    w,
-                    h,
-                    bitrate_kbps,
-                    adapt,
-                    max_fps,
-                    rebuild_shrinks,
-                )
-                .await
-                {
-                    *snapshot = Some(new_sender.snapshot.clone());
-                    *sender = Some(new_sender);
-                    *current_display = target_id;
-                    *current_dims = (w, h);
-                    st.active_display_id = target_id;
-                    st.width = w;
-                    st.height = h;
-                    update_input_map();
-                    let _ = session
-                        .send_control(ControlMessage::DisplaySwitched {
-                            display_id: target_id,
-                            width: w,
-                            height: h,
-                        })
-                        .await;
-                } else {
-                    st.mode = VirtualDisplayMode::Off;
-                    st.active_display_id = *current_display;
-                    st.width = current_dims.0;
-                    st.height = current_dims.1;
-                    st.message = "虚拟显示器采集管线重建失败，请重试".to_owned();
-                }
-            } else {
-                update_input_map();
-                *current_display = target_id;
-                *current_dims = (w, h);
-                st.active_display_id = target_id;
-                st.width = w;
-                st.height = h;
-            }
-        }
-        let _ = session
-            .send_control(ControlMessage::VirtualDisplayState {
-                mode: st.mode,
-                driver_ready: st.driver_ready,
-                active_display_id: st.active_display_id,
-                width: st.width,
-                height: st.height,
-                message: st.message,
-            })
-            .await;
     }
 }
 
@@ -823,6 +722,7 @@ pub(crate) async fn rebuild_sender_pipeline_with_retry(
     adapt: AdaptMode,
     max_fps: u32,
     rebuild_shrinks_frames: bool,
+    refinement: StaticRefineConfig,
 ) -> Option<SenderHandle> {
     for attempt in 0..3 {
         if let Some(h) = rebuild_sender_pipeline(
@@ -836,6 +736,7 @@ pub(crate) async fn rebuild_sender_pipeline_with_retry(
             adapt,
             max_fps,
             rebuild_shrinks_frames,
+            refinement,
         )
         .await
         {
@@ -861,6 +762,7 @@ pub(crate) async fn rebuild_sender_pipeline(
     adapt: AdaptMode,
     max_fps: u32,
     rebuild_shrinks_frames: bool,
+    refinement: StaticRefineConfig,
 ) -> Option<SenderHandle> {
     if let Some(old) = sender.take() {
         old.stop();
@@ -890,7 +792,7 @@ pub(crate) async fn rebuild_sender_pipeline(
                 intra_refresh: false,
                 fec: yq_core::media::fec::FecConfig::default(),
             },
-            StaticRefineConfig::desktop_default(),
+            refinement,
         ) {
             Ok(new_sender) => Some(new_sender),
             Err(err) => {
@@ -956,6 +858,10 @@ pub(crate) fn compute_desktop_bounds(displays: &[DisplayEntry]) -> Option<Displa
         height: bottom - top,
     })
 }
+
+#[cfg(all(windows, test))]
+#[path = "vdisplay_follow_tests.rs"]
+mod follow_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1060,7 +966,9 @@ mod tests {
     #[cfg(windows)]
     async fn exercise_late_virtual_display_announcement(grant: u8) {
         use std::time::{Duration, Instant};
-        use yq_core::protocol::{Capabilities, DisplayEntry, DisplayInfo, our_features};
+        use yq_core::protocol::{
+            Capabilities, DisplayEntry, DisplayInfo, FEATURE_VIRTUAL_DISPLAY_FOLLOW, our_features,
+        };
         use yq_core::ticket::{TICKET_TTL, new_ticket};
         use yq_core::transport::controlled::{AcceptOutcome, VideoOffer, accept_controller_within};
         use yq_core::transport::controller::connect_controller_within;
@@ -1116,7 +1024,7 @@ mod tests {
                     offer,
                     false,
                     Duration::from_secs(5),
-                    our_features(),
+                    our_features() | FEATURE_VIRTUAL_DISPLAY_FOLLOW,
                 )
                 .await
                 .unwrap()
@@ -1170,9 +1078,23 @@ mod tests {
             .announce_initial_if_needed(&controlled, 0, (1920, 1080))
             .await;
         assert!(!vdd_sess.announced_initial);
+        let resize = |request_id| ControlMessage::ResizeVirtualDisplay {
+            request_id,
+            display_id: 1,
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+        };
+        assert!(
+            vdd_sess
+                .handle_display_request(&controlled, resize(50), true, 1, (2560, 1600))
+                .await
+                .is_none()
+        );
+        assert_eq!(vdd_sess.last_resize_id, 0);
         controller
             .send_control(ControlMessage::Features {
-                flags: our_features(),
+                flags: our_features() | FEATURE_VIRTUAL_DISPLAY_FOLLOW,
             })
             .await
             .unwrap();
@@ -1250,7 +1172,23 @@ mod tests {
             initial.virtual_display_supported,
             grant == permission::CONTROL
         );
+        assert_eq!(
+            initial.virtual_display_follow_supported,
+            grant == permission::CONTROL
+        );
         if grant == permission::VIEW {
+            let denied = vdd_sess
+                .handle_display_request(&controlled, resize(1), true, 1, (2560, 1600))
+                .await;
+            assert!(matches!(
+                denied,
+                Some(Err(ControlMessage::VirtualDisplayResized {
+                    request_id: 1,
+                    accepted: false,
+                    ..
+                }))
+            ));
+            assert!(fake_state.lock().unwrap().ensure_calls.is_empty());
             controller_state.update(|s| {
                 assert!(reset_display_state(&mut s.session, None).is_empty());
                 assert!(s.session.displays.is_empty());
@@ -1413,7 +1351,94 @@ mod tests {
                 .contains("无线扩展副屏")
         );
 
-        // 3. Session teardown drops `vdd_guard` -> immediately restores physical topology & deletes recovery file!
+        // 3. Only a live, matching capture accepts window-follow requests.
+        for (id, live, screen) in [(0, true, 1), (1, false, 1), (2, true, 0)] {
+            assert!(matches!(vdd_sess.handle_display_request(
+                &controlled, resize(id), live, screen, (2560, 1600),
+            ).await, Some(Err(ControlMessage::VirtualDisplayResized {
+                request_id, accepted: false, .. })) if request_id == id));
+        }
+        let request_id = 3;
+        controller.send_control(resize(request_id)).await.unwrap();
+        let incoming = tokio::time::timeout(Duration::from_secs(2), controlled_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming, resize(request_id));
+        let resized = vdd_sess
+            .handle_display_request(&controlled, incoming, true, 1, (2560, 1600))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resized.should_switch_capture);
+        assert_eq!((resized.state.width, resized.state.height), (1280, 720));
+        controlled
+            .send_control(ControlMessage::DisplaySwitched {
+                display_id: 1,
+                width: resized.state.width,
+                height: resized.state.height,
+            })
+            .await
+            .unwrap();
+        controlled
+            .send_control(display_reply(resized.state, Some(request_id), true))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), controller_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::DisplaySwitched {
+                display_id: 1,
+                width: 1280,
+                height: 720
+            }
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), controller_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::VirtualDisplayResized {
+                request_id: 3,
+                accepted: true,
+                mode: VirtualDisplayMode::ExtendSecond,
+                driver_ready: true,
+                active_display_id: 1,
+                width: 1280,
+                height: 720,
+                ..
+            }
+        ));
+        assert!(matches!(
+            vdd_sess
+                .handle_display_request(&controlled, resize(request_id), true, 1, (1280, 720),)
+                .await,
+            Some(Err(ControlMessage::VirtualDisplayResized {
+                request_id: 3,
+                accepted: false,
+                ..
+            }))
+        ));
+        assert_eq!(fake_state.lock().unwrap().ensure_calls.len(), 1);
+
+        let restored = vdd_sess
+            .rollback_resize(1, (1280, 720), (2560, 1600), 120)
+            .await
+            .expect("return to last working virtual resolution");
+        assert_eq!((restored.width, restored.height), (2560, 1600));
+        assert_eq!(fake_state.lock().unwrap().outputs[1].refresh_hz, 120);
+        assert!(matches!(
+            display_reply(restored, Some(request_id), false),
+            ControlMessage::VirtualDisplayResized {
+                request_id: 3,
+                accepted: false,
+                ..
+            }
+        ));
+
+        // 4. Session teardown restores the physical topology and removes the recovery file.
         drop(vdd_guard);
         assert!(!rec_path.exists());
         assert_eq!(fake_state.lock().unwrap().outputs.len(), 1);
@@ -1720,6 +1745,13 @@ mod tests {
             .clone()
             .expect("pnp_runner invoked");
         assert!(landed_inf.is_file());
+        let result = state.snapshot().vdd;
+        assert!(
+            result
+                .status_message
+                .starts_with("模拟 pnputil 驱动安装成功。")
+        );
+        assert!(result.status_message.len() > "模拟 pnputil 驱动安装成功。".len());
         assert!(landed_inf.starts_with(data_dir.path().join("drivers").join("vdd")));
 
         // 2. Tampered SHA-256 download (fresh empty data_dir) -> rejected before `pnp_runner`, `busy = false`.

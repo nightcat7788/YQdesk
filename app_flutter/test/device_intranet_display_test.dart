@@ -106,10 +106,8 @@ void main() {
     ) async {
       final bridge = await _open(tester, size);
       for (final view in ['grid', 'list']) {
-        if (view == 'list') {
-          await tester.tap(find.byKey(const Key('devices_view_list_btn')));
-          await tester.pumpAndSettle();
-        }
+        await tester.tap(find.byKey(Key('devices_view_${view}_btn')));
+        await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(_onCard('310031137', '本机'), findsOneWidget);
         expect(_onCard('310031137', '192.168.31.81'), findsOneWidget);

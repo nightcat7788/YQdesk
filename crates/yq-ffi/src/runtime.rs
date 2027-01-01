@@ -180,6 +180,8 @@ fn load_startup_inputs(data_dir: &Path) -> Result<StartupInputs, String> {
             _ => 60,
         };
         s.default_gamepad_auto_enable = settings.default_gamepad_auto_enable;
+        s.prioritize_motion = settings.prioritize_motion;
+        s.adaptive_text = settings.adaptive_text;
         s.security = SecuritySnapshot {
             auth_code: security.code,
             auth_prompt: security.prompt,
@@ -188,6 +190,7 @@ fn load_startup_inputs(data_dir: &Path) -> Result<StartupInputs, String> {
             allow_terminal: security.allow_terminal,
             account_auto_trust: security.account_auto_trust,
             account_require_password: security.account_require_password,
+            account_prompt_only: security.account_prompt_only,
             password_status: String::new(),
             trusted_devices: trusted_list,
         };
@@ -463,6 +466,8 @@ enum Command {
     #[serde(alias = "disconnectControlled")]
     DisconnectControlled,
     PromptAnswer {
+        #[serde(rename = "requestId", default)]
+        request_id: String,
         #[serde(alias = "answer")]
         decision: String,
         #[serde(default)]
@@ -507,6 +512,10 @@ enum Command {
         default_target_fps: Option<u16>,
         #[serde(rename = "defaultGamepadAutoEnable", default)]
         default_gamepad_auto_enable: Option<bool>,
+        #[serde(rename = "prioritizeMotion", default)]
+        prioritize_motion: Option<bool>,
+        #[serde(rename = "adaptiveText", default)]
+        adaptive_text: Option<bool>,
     },
     #[serde(alias = "saveSecurity")]
     SaveSecurity {
@@ -524,6 +533,8 @@ enum Command {
         account_auto_trust: Option<bool>,
         #[serde(rename = "accountRequirePassword", default)]
         account_require_password: Option<bool>,
+        #[serde(rename = "accountPromptOnly", default)]
+        account_prompt_only: Option<bool>,
     },
     GeneratePassword,
     ChangePassword {
@@ -617,6 +628,9 @@ enum Command {
     },
     SetVideoPaused {
         paused: bool,
+    },
+    SetInputFeedback {
+        enabled: bool,
     },
     SetTouchMode {
         mode: String,
@@ -794,6 +808,22 @@ enum Command {
         )]
         refresh_hz: u16,
     },
+    #[cfg(any(windows, target_os = "macos"))]
+    #[serde(alias = "resizeVirtualDisplay")]
+    ResizeVirtualDisplay {
+        #[serde(rename = "requestId", alias = "request_id")]
+        request_id: u64,
+        #[serde(rename = "displayId", alias = "display_id")]
+        display_id: u8,
+        width: u16,
+        height: u16,
+        #[serde(
+            rename = "refreshHz",
+            alias = "refresh_hz",
+            default = "default_vdisplay_refresh"
+        )]
+        refresh_hz: u16,
+    },
     // 15-minute revocable read-only web screen share link
     #[serde(alias = "shareCreate")]
     ShareCreate {
@@ -958,7 +988,11 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             rt.service.notify_disconnect_controlled();
             DispatchResponse::ok().to_json()
         }
-        Command::PromptAnswer { decision, trust } => {
+        Command::PromptAnswer {
+            request_id,
+            decision,
+            trust,
+        } => {
             let answer = match decision.as_str() {
                 "control" => PromptAnswer::Control,
                 "view" => PromptAnswer::View,
@@ -967,8 +1001,22 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                     return DispatchResponse::err(format!("未知的授权决定：{other}")).to_json();
                 }
             };
-            rt.controlled.answer_prompt(answer, trust);
-            rt.state.update(|s| s.prompt = None);
+            let result = if rt.service.is_delegated() {
+                rt.service.answer_prompt(&request_id, answer, trust)
+            } else {
+                rt.controlled.answer_prompt(&request_id, answer, trust)
+            };
+            if let Err(err) = result {
+                return DispatchResponse::err(err).to_json();
+            }
+            rt.state.update(|s| {
+                if s.prompt
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == request_id)
+                {
+                    s.prompt = None;
+                }
+            });
             DispatchResponse::ok().to_json()
         }
         Command::SaveAlias { alias } => match save_alias(&rt.data_dir, &alias) {
@@ -1117,6 +1165,8 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             default_color_mode,
             default_target_fps,
             default_gamepad_auto_enable,
+            prioritize_motion,
+            adaptive_text,
         } => {
             let _rmw = crate::auth_store::lock_settings_rmw();
             let res = yq_core::settings::SettingsStore::open(&rt.data_dir).and_then(|store| {
@@ -1144,6 +1194,12 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 if let Some(gp) = default_gamepad_auto_enable {
                     f.default_gamepad_auto_enable = gp;
                 }
+                if let Some(value) = prioritize_motion {
+                    f.prioritize_motion = value;
+                }
+                if let Some(value) = adaptive_text {
+                    f.adaptive_text = value;
+                }
                 store.save(&f)?;
                 Ok(f)
             });
@@ -1162,6 +1218,8 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                             _ => 60,
                         };
                         s.default_gamepad_auto_enable = f.default_gamepad_auto_enable;
+                        s.prioritize_motion = f.prioritize_motion;
+                        s.adaptive_text = f.adaptive_text;
                     });
                     DispatchResponse::ok().to_json()
                 }
@@ -1176,20 +1234,23 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             allow_terminal,
             account_auto_trust,
             account_require_password,
+            account_prompt_only,
         } => {
             let refresh = mode_to_refresh(refresh_mode);
             let effective_prompt = auth_prompt || auth_dual;
-            let (cur_terminal, cur_auto_trust, cur_require_pw) = {
+            let (cur_terminal, cur_auto_trust, cur_require_pw, cur_account_prompt) = {
                 let guard = rt.state.lock();
                 (
                     guard.security.allow_terminal,
                     guard.security.account_auto_trust,
                     guard.security.account_require_password,
+                    guard.security.account_prompt_only,
                 )
             };
             let effective_terminal = allow_terminal.unwrap_or(cur_terminal);
             let effective_auto_trust = account_auto_trust.unwrap_or(cur_auto_trust);
             let effective_require_pw = account_require_password.unwrap_or(cur_require_pw);
+            let effective_account_prompt = account_prompt_only.unwrap_or(cur_account_prompt);
             let sec = SecuritySettings {
                 code: auth_code,
                 prompt: effective_prompt,
@@ -1198,6 +1259,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 allow_terminal: effective_terminal,
                 account_auto_trust: effective_auto_trust,
                 account_require_password: effective_require_pw,
+                account_prompt_only: effective_account_prompt,
             };
             match save_security(&rt.data_dir, &sec) {
                 Ok(()) => {
@@ -1211,6 +1273,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                         s.security.allow_terminal = effective_terminal;
                         s.security.account_auto_trust = effective_auto_trust;
                         s.security.account_require_password = effective_require_pw;
+                        s.security.account_prompt_only = effective_account_prompt;
                         s.account.auto_trust_peers = effective_auto_trust;
                         s.account.require_password = effective_require_pw;
                         s.auth_summary = summary;
@@ -1396,6 +1459,10 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
+        Command::SetInputFeedback { enabled } => match rt.controller.set_input_feedback(enabled) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
         Command::SetVideoPaused { paused } => match rt.controller.set_video_paused(paused) {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
@@ -1478,10 +1545,10 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
-        Command::SendText { text } => {
-            rt.controller.input.send_text(&text);
-            DispatchResponse::ok().to_json()
-        }
+        Command::SendText { text } => match rt.controller.input.send_text(&text) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
         Command::FileBrowseLocal { path } => match rt
             .controller
             .dispatch_file(FileHostCmd::BrowseLocal { path })
@@ -1710,6 +1777,25 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 return DispatchResponse::err(err).to_json();
             }
             match rt.controller.set_virtual_display(parsed_mode, w, h, hz) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        Command::ResizeVirtualDisplay {
+            request_id,
+            display_id,
+            width,
+            height,
+            refresh_hz,
+        } => {
+            if let Err(err) = check_control_session(&rt.state, "跟随窗口调整分辨率") {
+                return DispatchResponse::err(err).to_json();
+            }
+            match rt
+                .controller
+                .resize_virtual_display(request_id, display_id, width, height, refresh_hz)
+            {
                 Ok(()) => DispatchResponse::ok().to_json(),
                 Err(err) => DispatchResponse::err(err).to_json(),
             }
@@ -2015,7 +2101,10 @@ mod tests {
 
         let json_val = serde_json::to_value(&snap).expect("serialize AppStateSnapshot");
         let gnb = &json_val["gnb"];
-        assert_eq!(gnb["supported"], serde_json::json!(cfg!(windows)));
+        assert_eq!(
+            gnb["supported"],
+            serde_json::json!(cfg!(any(windows, target_os = "macos")))
+        );
         assert_eq!(gnb["binaryFound"], serde_json::json!(false));
         assert_eq!(gnb["wintunFound"], serde_json::json!(false));
         assert_eq!(gnb["enabled"], serde_json::json!(true));

@@ -7,6 +7,91 @@ use yq_core::transport::controlled::{AcceptOutcome, ZERO_TOKEN, accept_controlle
 use yq_core::transport::endpoint::NodeEndpoint;
 
 #[tokio::test]
+async fn disconnect_stops_the_host_overlay_before_media_drains_and_revokes_only_manual_resume() {
+    use yq_core::auth::GraceTrust;
+    use yq_core::transport::controller::{RESUME_GRACE, connect_controller_addr};
+
+    for upgrade in [false, true] {
+        let host = node(SecretKey::generate(), true, None).await;
+        let client = node(SecretKey::generate(), false, None).await;
+        let (shutdown, stop) = watch::channel(false);
+        let (events_tx, mut events) = mpsc::channel(4);
+        supervise_sessions(
+            {
+                let client = client.clone();
+                let addr = host.addr.clone();
+                move || {
+                    let client = client.clone();
+                    let addr = addr.clone();
+                    async move {
+                        connect_controller_addr(
+                            &client,
+                            &addr,
+                            caps(),
+                            permission::VIEW,
+                            None,
+                            None,
+                            || {},
+                            yq_core::protocol::our_features(),
+                        )
+                        .await
+                    }
+                }
+            },
+            events_tx,
+            stop,
+        );
+        let (event, accepted) = tokio::join!(
+            events.recv(),
+            accept_controller(&host, ZERO_TOKEN, offer(), false)
+        );
+        let Some(SessionEvent::Connected(viewer)) = event else {
+            panic!("expected a controller session")
+        };
+        let AcceptOutcome::Session(peer) = accepted.unwrap() else {
+            panic!("expected a controlled session")
+        };
+        let state = AppState::default();
+        state.update(|s| s.being_controlled = true);
+        let grace = GraceTrust::new();
+        grace.remember(&peer.remote_id(), peer.granted(), RESUME_GRACE);
+        // Simulate a join that cannot complete until the overlay is dismissed.
+        let (stopped, drain) = tokio::sync::oneshot::channel();
+        let observe = crate::controlled_host::observe_controlled_session(
+            &peer,
+            &state,
+            &grace,
+            async { drain.await.unwrap() },
+            || {
+                assert!(!state.lock().being_controlled);
+                assert_eq!(grace.granted(&client.addr.id).is_some(), upgrade);
+                stopped.send(()).unwrap();
+            },
+        );
+        if upgrade {
+            viewer.close_for_upgrade();
+        } else {
+            shutdown.send(true).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), observe)
+            .await
+            .expect("host must stop while the viewer and both endpoints still exist");
+        peer.close().await;
+        assert_eq!(peer.controller_disconnected(), !upgrade);
+        if upgrade {
+            assert!(matches!(
+                events.recv().await,
+                Some(SessionEvent::Down { .. })
+            ));
+            shutdown.send(true).unwrap();
+        } else {
+            assert!(events.recv().await.is_none());
+        }
+        tokio::join!(client.endpoint.close(), host.endpoint.close());
+    }
+}
+
+#[tokio::test]
 async fn known_peer_reconnects_over_lan_or_gnb_without_contacting_the_directory() {
     for overlay in [false, true] {
         // The directory accepts TCP but will never return an HTTP response.

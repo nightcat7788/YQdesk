@@ -54,6 +54,26 @@ void main() {
   String text(WidgetTester tester, String key) =>
       tester.widget<TextField>(byKey(key)).controller!.text;
 
+  testWidgets(
+    'settings index navigates to the password form and keeps drafts',
+    (tester) async {
+      await open(tester, 'security');
+      final password = byKey('settings_new_password');
+      expect(password.hitTestable(), findsNothing);
+      await tap(tester, 'settings_jump_password');
+      expect(password.hitTestable(), findsOneWidget);
+      await tester.enterText(password, 'password draft');
+      await tap(tester, 'settings_jump_service');
+      expect(password.hitTestable(), findsNothing);
+      expect(text(tester, 'settings_new_password'), 'password draft');
+      tester.view.physicalSize = const Size(360, 800);
+      await tester.pumpAndSettle();
+      expect(byKey('settings_jump_password'), findsNothing);
+      expect(byKey('settings_tab_network').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('leaving settings requires an explicit choice for drafts', (
     tester,
   ) async {
@@ -131,6 +151,67 @@ void main() {
       expect(byKey('alias_unsaved_badge'), findsNothing);
     },
   );
+
+  test('older security snapshots preserve local confirmation', () {
+    expect(const YqSecurityState().accountPromptOnly, isFalse);
+    expect(YqSecurityState.fromJson({}).accountPromptOnly, isFalse);
+    final old = YqSecurityState.fromJson({'authDual': true});
+    expect(old.accountPromptOnly, isTrue);
+    expect(old.copyWith(authDual: false).accountPromptOnly, isTrue);
+    final explicit = YqSecurityState.fromJson({
+      'authDual': true,
+      'accountPromptOnly': false,
+    });
+    expect(explicit.accountPromptOnly, isFalse);
+  });
+
+  testWidgets(
+    'same-account confirmation is independent of dual authentication',
+    (tester) async {
+      final bridge = await open(tester, 'security');
+      const prompt = 'security_account_prompt_only';
+      expect(find.text('同账号连接时弹窗确认'), findsOneWidget);
+      expect(find.textContaining('可免密直连'), findsOneWidget);
+      await tap(tester, 'security_auth_dual');
+      await tap(tester, 'security_allow_terminal_tile');
+      await tap(tester, prompt);
+      final command = bridge.mockDispatchedCommands.last;
+      expect(command['op'], 'save_security');
+      expect(command['accountPromptOnly'], isTrue);
+      expect(command['authDual'], isFalse);
+      expect(command['allowTerminal'], isTrue);
+      expect(byKey('security_unsaved_badge'), findsOneWidget);
+      expect(find.textContaining('无需验证码，只需本机弹窗确认'), findsOneWidget);
+
+      await tap(tester, 'save_security_button');
+      expect(bridge.state.security.accountPromptOnly, isTrue);
+      expect(bridge.state.security.authDual, isTrue);
+      expect(bridge.state.security.allowTerminal, isFalse);
+      expect(find.textContaining('其他设备仍需验证码和弹窗确认'), findsOneWidget);
+      await tap(tester, prompt);
+      expect(bridge.state.security.accountPromptOnly, isFalse);
+      expect(bridge.state.security.authDual, isTrue);
+      expect(find.textContaining('可免密直连'), findsOneWidget);
+    },
+  );
+
+  testWidgets('password or disabled trust takes priority over confirmation', (
+    tester,
+  ) async {
+    final bridge = await open(tester, 'security');
+    const prompt = 'security_account_prompt_only';
+    await tap(tester, prompt);
+    await tap(tester, 'security_account_require_password');
+    expect(byKey(prompt), findsNothing);
+    expect(find.textContaining('同账号设备也需输入本机固定访问密码'), findsOneWidget);
+    expect(find.textContaining('可免密直连'), findsNothing);
+    await tap(tester, 'security_account_require_password');
+    expect(tester.widget<YqCheckTile>(byKey(prompt)).value, isTrue);
+    await tap(tester, 'security_account_auto_trust');
+    expect(byKey(prompt), findsNothing);
+    expect(bridge.state.security.accountPromptOnly, isTrue);
+    expect(find.textContaining('无需验证码，只需本机弹窗确认'), findsNothing);
+  });
 
   testWidgets('account switches never commit a pending terminal policy', (
     tester,

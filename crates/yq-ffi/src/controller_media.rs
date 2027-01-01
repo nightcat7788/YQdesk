@@ -10,16 +10,15 @@ use yq_core::audio::opus::OpusCodec;
 use yq_core::audio::recv::AudioReceiverHandle;
 #[cfg(windows)]
 use yq_core::audio::recv::run_audio_receiver;
-#[cfg(windows)]
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::ReceiverHandle;
 #[cfg(any(windows, test))]
 use yq_core::media::recv::{ReceiverConfig, run_playback_receiver};
 #[cfg(windows)]
 use yq_core::platform::{CodedFrame, Decoder, PlatformError, Presenter, VideoTexture};
+use yq_core::protocol::ControlMessage;
 #[cfg(windows)]
-use yq_core::protocol::{AudioFormat, Codec, ControlMessage, FEATURE_AUDIO};
-#[cfg(windows)]
+use yq_core::protocol::{AudioFormat, Codec, FEATURE_AUDIO};
 use yq_core::transport::controller::ControllerSession;
 #[cfg(windows)]
 use yq_platform_windows::audio_playback::WasapiSink;
@@ -52,27 +51,43 @@ const RETRY_NOTICE: &str = "正在恢复画面…";
 const FAILURE_NOTICE: &str = "画面恢复失败，请重试画面或重新连接。";
 pub(crate) const SWITCH_TIMEOUT: &str = "切屏未确认，请重试画面或重新连接。";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FollowRecovery {
+    KeepQueuedIdr,
+    RestartSender,
+}
+
 /// Hold input independently of video size while a new screen is being
 /// negotiated. A timeout can offer recovery, but cannot release input.
 #[derive(Default)]
 pub(crate) struct DisplayWait {
     selected: Option<u8>,
     virtual_requests: u32,
+    follow_display: Option<u8>,
+    follow_switched: bool,
+    follow_retry_at: Option<u64>,
+    last_follow_id: u64,
     deadline: u64,
 }
 
 impl DisplayWait {
     pub(crate) fn select(&mut self, id: u8, now: u64) {
+        self.follow_display = None;
+        self.follow_retry_at = None;
         self.selected = Some(id);
         self.deadline = now.saturating_add(5_000_000_000);
     }
 
     pub(crate) fn resize(&mut self, now: u64) {
+        self.follow_display = None;
+        self.follow_retry_at = None;
         self.virtual_requests = self.virtual_requests.saturating_add(1);
         self.deadline = now.saturating_add(5_000_000_000);
     }
 
     pub(crate) fn switched(&mut self, id: u8) {
+        self.follow_switched = self.follow_display == Some(id);
+        self.follow_retry_at = None;
         if self.selected == Some(id) {
             self.selected = None;
         }
@@ -82,8 +97,99 @@ impl DisplayWait {
         self.virtual_requests = self.virtual_requests.saturating_sub(1);
     }
 
+    pub(crate) fn follow(&mut self, request_id: u64, display_id: u8, now: u64) -> bool {
+        if self.waiting() || request_id <= self.last_follow_id {
+            return false;
+        }
+        self.follow_display = Some(display_id);
+        self.follow_switched = false;
+        self.follow_retry_at = None;
+        self.last_follow_id = request_id;
+        self.deadline = now.saturating_add(5_000_000_000);
+        true
+    }
+
+    pub(crate) fn following(&self) -> bool {
+        self.follow_display.is_some()
+    }
+
+    /// A refusal can restore the previous screen through a fresh receiver.
+    /// A late or misdirected reply needs an explicit recovery instead.
+    pub(crate) fn confirm_follow(
+        &mut self,
+        request_id: u64,
+        display_id: u8,
+        now: u64,
+    ) -> Option<FollowRecovery> {
+        if self.follow_display != Some(display_id)
+            || self.last_follow_id != request_id
+            || self.timed_out(now)
+        {
+            return None;
+        }
+        self.follow_display = None;
+        Some(if self.follow_switched {
+            FollowRecovery::KeepQueuedIdr
+        } else {
+            FollowRecovery::RestartSender
+        })
+    }
+
+    /// A switched sender's only static IDR can precede the numbered ACK.
+    /// We already drained the old generation before sending the request.
+    /// A refusal or unchanged mode, on the other hand, leaves the sender
+    /// running at seq > 0. A keyframe request alone cannot wake idle capture.
+    pub(crate) async fn recover_follow(
+        &mut self,
+        action: FollowRecovery,
+        session: &ControllerSession,
+        receiver: &mut Option<ReceiverHandle>,
+        resumed: &mut ResumeAck,
+        (id, dims): (u8, (u16, u16)),
+        build: impl FnOnce() -> Result<ReceiverHandle, String>,
+    ) -> Result<(), String> {
+        if action == FollowRecovery::KeepQueuedIdr {
+            rebuild_desktop_receiver(receiver, build).await?;
+            self.follow_retry_at = Some(monotonic_ns().saturating_add(1_200_000_000));
+            return Ok(());
+        }
+        // Require a fresh DisplaySwitched in addition to a presented frame.
+        self.select(id, monotonic_ns());
+        session
+            .send_control(ControlMessage::SetVideoPaused { paused: true })
+            .await
+            .map_err(|err| err.to_string())?;
+        stop_desktop_receiver(receiver).await;
+        session.discard_queued_video();
+        *receiver = Some(build()?);
+        resumed.arm(id, dims, monotonic_ns());
+        session
+            .send_control(ControlMessage::SetVideoPaused { paused: false })
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Retry a lost initial IDR once, only on the original live receiver.
+    pub(crate) fn follow_retry(&mut self, now: u64, still_waiting: bool) -> Option<FollowRecovery> {
+        if !still_waiting {
+            self.follow_retry_at = None;
+        }
+        if now < self.follow_retry_at? {
+            return None;
+        }
+        self.follow_retry_at = None;
+        Some(FollowRecovery::RestartSender)
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        *self = Self {
+            last_follow_id: self.last_follow_id,
+            ..Self::default()
+        };
+    }
+
     pub(crate) fn waiting(&self) -> bool {
-        self.selected.is_some() || self.virtual_requests > 0
+        self.selected.is_some() || self.virtual_requests > 0 || self.following()
     }
 
     pub(crate) fn timed_out(&self, now: u64) -> bool {
@@ -95,6 +201,11 @@ impl FrameStats {
     pub(crate) fn from_receiver(s: &yq_core::media::recv::ReceiverSnapshot) -> Self {
         Self {
             video_seq: s.latest_trace_ns,
+            input_ack_rtt_ns: s.input_ack_rtt_ns,
+            input_echo_ns: s.input_echo_ns,
+            last_submit_age_ns: s.last_submit_ns.and_then(|t| monotonic_ns().checked_sub(t)),
+            submit_interval_p95_ns: s.submit_interval_p95_ns,
+            submit_interval_samples: s.submit_interval_samples,
             capture_to_recv_p50_ns: s.capture_to_recv_p50_ns,
             decode_p50_ns: s.decode_p50_ns,
             render_p50_ns: s.render_p50_ns,
@@ -267,15 +378,18 @@ pub(crate) fn build_windows_receiver(
     session: &Arc<ControllerSession>,
     state: &Arc<AppState>,
     codec: Codec,
-    width: u16,
-    height: u16,
+    (width, height): (u16, u16),
     display_id: u8,
+    hd: bool,
 ) -> Result<ReceiverHandle, String> {
     tracing::info!(?codec, width, height, "启动主控端视频解码管线");
     let decoder = controller_decoder_for(gpu, codec, width, height).map_err(|e| e.to_string())?;
     let pool = VideoSurfaceBridge::global().pool();
-    let presenter = FlutterDxgiPresenter::new(gpu, pool, u32::from(width), u32::from(height))
+    let mut presenter = FlutterDxgiPresenter::new(gpu, pool, u32::from(width), u32::from(height))
         .map_err(|e| e.to_string())?;
+    if hd && codec == Codec::H264 {
+        presenter.enable_hd_text(u32::from(width), u32::from(height));
+    }
     run_playback_receiver(
         Arc::clone(session),
         BoxedDecoder(decoder, Some(MediaObserver::new(state)), display_id),
@@ -411,6 +525,176 @@ mod tests {
     use super::*;
     use yq_core::protocol::InputKind;
     use yq_core::testutil::{FakeDecoder, FakePresenter, connected_pair};
+
+    #[test]
+    fn submission_age_is_local_and_cleared_with_video() {
+        let snap = yq_core::media::recv::ReceiverSnapshot {
+            input_ack_rtt_ns: Some(18_000_000),
+            last_submit_ns: Some(monotonic_ns()),
+            submit_interval_p95_ns: Some(17_000_000),
+            submit_interval_samples: 11,
+            ..Default::default()
+        };
+        let mut stats = FrameStats::from_receiver(&snap);
+        assert_eq!(stats.input_ack_rtt_ns, Some(18_000_000));
+        assert!(stats.input_echo_ns.is_none());
+        assert!(stats.last_submit_age_ns.is_some());
+        assert_eq!(stats.submit_interval_samples, 11);
+        assert_eq!(stats.submit_interval_p95_ns, Some(17_000_000));
+        assert_eq!(stats.video_seq, 0);
+        stats.clear_video();
+        assert_eq!(stats, FrameStats::default());
+    }
+
+    #[test]
+    fn follow_requires_a_fresh_numbered_report_for_the_same_display() {
+        let mut wait = DisplayWait::default();
+        assert!(!wait.follow(0, 1, 0));
+        assert!(wait.follow(7, 1, 10));
+        assert!(!wait.follow(8, 1, 20));
+        wait.switched(1);
+        wait.observed();
+        assert_eq!(wait.confirm_follow(6, 1, 30), None);
+        assert_eq!(wait.confirm_follow(7, 2, 40), None);
+        assert!(wait.waiting());
+        assert_eq!(
+            wait.confirm_follow(7, 1, 50),
+            Some(FollowRecovery::KeepQueuedIdr)
+        );
+        assert!(!wait.waiting());
+        assert_eq!(wait.confirm_follow(7, 1, 60), None);
+        assert!(!wait.follow(7, 1, 70));
+        assert!(wait.follow(8, 1, 80));
+        assert_eq!(wait.confirm_follow(8, 1, 5_000_000_080), None);
+        assert!(wait.waiting());
+        wait.cancel();
+        assert!(!wait.follow(8, 1, 90));
+        assert!(wait.follow(9, 1, 100));
+        wait.select(2, 110);
+        assert_eq!(wait.confirm_follow(9, 1, 120), None);
+        assert!(wait.waiting());
+        wait.switched(2);
+        assert!(wait.follow(10, 2, 140));
+        wait.resize(150);
+        assert_eq!(wait.confirm_follow(10, 2, 160), None);
+        assert!(wait.waiting());
+        wait.observed();
+        assert!(!wait.waiting());
+    }
+
+    #[tokio::test]
+    async fn follow_recovers_static_desktops_with_and_without_a_sender_restart() {
+        use yq_core::protocol::{Codec, FLAG_KEYFRAME, FrameHeader, permission};
+        use yq_core::testutil::connected_pair_with_permission;
+
+        // Only a control grant can issue the pause/resume used on a no-op.
+        let (remote, session) = connected_pair_with_permission(permission::CONTROL).await;
+        let mut control = remote.subscribe_control();
+        let mut wait = DisplayWait::default();
+        let mut resumed = ResumeAck::default();
+        let mut receiver = None;
+        let build = || {
+            run_playback_receiver(
+                Arc::clone(&session),
+                FakeDecoder {
+                    delay: Duration::ZERO,
+                },
+                FakePresenter::default(),
+                ReceiverConfig::default(),
+            )
+            .map_err(|err| err.to_string())
+        };
+        let send_idr = async |seq| {
+            let mut writer = remote
+                .open_video(&FrameHeader {
+                    seq,
+                    capture_ns: monotonic_ns(),
+                    codec: Codec::H264.as_u8(),
+                    flags: FLAG_KEYFRAME,
+                    display_id: 0,
+                    width: 1920,
+                    height: 1080,
+                    payload_len: 8,
+                })
+                .await
+                .unwrap();
+            writer.write_payload(&seq.to_le_bytes()).await.unwrap();
+            writer.finish().unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (request, switched) in [(1, true), (2, false)] {
+                assert!(wait.follow(request, 0, monotonic_ns()));
+                stop_desktop_receiver(&mut receiver).await;
+                session.discard_queued_video();
+                if switched {
+                    // The static sender has already finished its one IDR before
+                    // DisplaySwitched and the numbered report reach the UI.
+                    send_idr(0).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    wait.switched(0);
+                }
+                let action = wait.confirm_follow(request, 0, monotonic_ns()).unwrap();
+                wait.recover_follow(
+                    action,
+                    &session,
+                    &mut receiver,
+                    &mut resumed,
+                    (0, (1920, 1080)),
+                    build,
+                )
+                .await
+                .unwrap();
+                if !switched {
+                    // No-op / rejection: a normal keyframe request cannot
+                    // produce another frame from the idle sender.
+                    for expected in [true, false] {
+                        loop {
+                            if let ControlMessage::SetVideoPaused { paused } =
+                                control.recv().await.unwrap()
+                            {
+                                assert_eq!(paused, expected);
+                                break;
+                            }
+                        }
+                    }
+                    send_idr(0).await;
+                }
+                let mut snapshots = receiver.as_ref().unwrap().snapshot.clone();
+                snapshots.wait_for(|s| s.report.decoded == 1).await.unwrap();
+                if !switched {
+                    assert!(wait.waiting());
+                    wait.switched(0);
+                    assert!(resumed.consume(0, (1920, 1080), monotonic_ns(), true));
+                }
+                assert!(!wait.waiting());
+                assert_eq!(wait.follow_retry(monotonic_ns(), false), None);
+                assert_eq!(wait.follow_retry(u64::MAX, true), None);
+            }
+        })
+        .await
+        .expect("a static desktop must recover without another captured frame");
+        stop_desktop_receiver(&mut receiver).await;
+    }
+
+    #[test]
+    fn follow_retries_a_missing_idr_once_and_cancels_on_other_transitions() {
+        let mut wait = DisplayWait {
+            follow_retry_at: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(wait.follow_retry(99, true), None);
+        assert_eq!(
+            wait.follow_retry(100, true),
+            Some(FollowRecovery::RestartSender)
+        );
+        assert_eq!(wait.follow_retry(110, true), None);
+        wait.follow_retry_at = Some(200);
+        wait.select(1, 120);
+        assert_eq!(wait.follow_retry(210, true), None);
+        wait.follow_retry_at = Some(300);
+        wait.resize(220);
+        assert_eq!(wait.follow_retry(310, true), None);
+    }
 
     #[test]
     fn screen_wait_never_unlocks_on_wrong_display_timer_or_intermediate_report() {

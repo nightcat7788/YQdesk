@@ -1,0 +1,46 @@
+{
+  "binary": "6744ce4186275a022903945f2a33bd0147aaaccb5e9238dca57c44112fc5430a",
+  "measurements": {
+    "synth": {
+      "success": false,
+      "measurements": [
+        "synth 3840x2160@60 plain: warm-up 417.39ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+        "synth 3840x2160@60 rich: 120 frames in 2.12s = 56.7 fps, 77.4 Mbit/s; generate µs/frame p50 1448 max 2341; encode ms/frame p50 14.67 p99 24.16; keyframes 1"
+      ],
+      "outcomes": [
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 10.68s",
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.88s"
+      ]
+    },
+    "isolated1": {
+      "success": false,
+      "measurements": [
+        "synth 3840x2160@60 plain: warm-up 434.32ms; 120 frames in 2.09s = 57.3 fps; keyframes 1",
+        "synth 3840x2160@60 rich: 120 frames in 2.26s = 53.0 fps, 72.3 Mbit/s; generate µs/frame p50 1778 max 17480; encode ms/frame p50 14.96 p99 32.40; keyframes 1"
+      ],
+      "outcomes": [
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.49s"
+      ]
+    },
+    "isolated2": {
+      "success": true,
+      "measurements": [
+        "synth 3840x2160@60 rich: 120 frames in 2.00s = 59.9 fps, 81.8 Mbit/s; generate µs/frame p50 1587 max 5507; encode ms/frame p50 13.77 p99 17.65; keyframes 1",
+        "synth 3840x2160@60 plain: warm-up 432.12ms; 120 frames in 2.00s = 60.0 fps; keyframes 1"
+      ],
+      "outcomes": [
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.73s"
+      ]
+    },
+    "isolated3": {
+      "success": false,
+      "measurements": [
+        "synth 3840x2160@60 plain: warm-up 398.17ms; 120 frames in 2.00s = 60.0 fps; keyframes 1",
+        "synth 3840x2160@60 rich: 120 frames in 2.08s = 57.6 fps, 78.7 Mbit/s; generate µs/frame p50 1603 max 16036; encode ms/frame p50 13.87 p99 23.49; keyframes 1"
+      ],
+      "outcomes": [
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.70s"
+      ]
+    }
+  }
+}

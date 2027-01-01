@@ -29,6 +29,7 @@ class YqTouchTrackpadLayer extends StatefulWidget {
     required this.onReleaseAll,
     this.onLocalPointerUpdate,
     this.onLocalPointerDown,
+    this.localDragActive,
     required this.child,
   });
 
@@ -49,6 +50,9 @@ class YqTouchTrackpadLayer extends StatefulWidget {
   final VoidCallback onReleaseAll;
   final ValueChanged<Offset>? onLocalPointerUpdate;
   final ValueChanged<Offset>? onLocalPointerDown;
+  // Wheel signals and other pointers are hit-tested independently of the
+  // drag. Read this synchronously, including events between rendered frames.
+  final bool Function()? localDragActive;
   final Widget child;
 
   /// Maps the 14 protocol `CursorShape` wire names to zero-latency local
@@ -119,6 +123,9 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
   // Virtual cursor normalized position in [0.0, 1.0].
   double _cursorNx = 0.5;
   double _cursorNy = 0.5;
+  final ValueNotifier<Offset> _virtualCursorNorm = ValueNotifier<Offset>(
+    const Offset(0.5, 0.5),
+  );
 
   // Touch gesture tracking.
   final Map<int, _TouchPoint> _touches = {};
@@ -146,7 +153,10 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
   double? _prevPinchDist;
   Offset? _prevPinchMid;
 
-  bool get _canSendInput => widget.connected && !widget.readOnly;
+  bool get _canSendInput =>
+      widget.connected &&
+      !widget.readOnly &&
+      widget.localDragActive?.call() != true;
 
   @override
   void didUpdateWidget(covariant YqTouchTrackpadLayer oldWidget) {
@@ -185,6 +195,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
     }
     _cancelTouchGestures(releaseHeldDrag: true);
     _transformController.dispose();
+    _virtualCursorNorm.dispose();
     super.dispose();
   }
 
@@ -515,10 +526,9 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
 
       final nextNx = (_cursorNx + (delta.dx * accel) / vw).clamp(0.0, 1.0);
       final nextNy = (_cursorNy + (delta.dy * accel) / vh).clamp(0.0, 1.0);
-      setState(() {
-        _cursorNx = nextNx;
-        _cursorNy = nextNy;
-      });
+      _cursorNx = nextNx;
+      _cursorNy = nextNy;
+      _virtualCursorNorm.value = Offset(nextNx, nextNy);
       if (_canSendInput) {
         widget.onMouseMove(_cursorNx, _cursorNy);
       }
@@ -678,9 +688,6 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
 
   @override
   Widget build(BuildContext context) {
-    final cursorX = widget.videoRect.left + _cursorNx * widget.videoRect.width;
-    final cursorY = widget.videoRect.top + _cursorNy * widget.videoRect.height;
-
     return MouseRegion(
       cursor: _resolveDesktopCursor(),
       onEnter: (e) {
@@ -706,6 +713,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
       child: Listener(
         behavior: HitTestBehavior.opaque,
         onPointerDown: (e) {
+          if (widget.localDragActive?.call() == true) return;
           if (_isTouchKind(e.kind)) {
             _handleTouchDown(e);
           } else {
@@ -747,9 +755,17 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
             if (widget.touchMode == YqTouchMode.pointer &&
                 widget.videoRect.width > 0 &&
                 widget.videoRect.height > 0)
-              Positioned(
-                left: cursorX - 4,
-                top: cursorY - 4,
+              ValueListenableBuilder<Offset>(
+                valueListenable: _virtualCursorNorm,
+                builder: (context, norm, child) {
+                  final cx = widget.videoRect.left + norm.dx * widget.videoRect.width;
+                  final cy = widget.videoRect.top + norm.dy * widget.videoRect.height;
+                  return Positioned(
+                    left: cx - 4,
+                    top: cy - 4,
+                    child: child!,
+                  );
+                },
                 child: IgnorePointer(
                   child: SizedBox(
                     key: const Key('virtual_touch_cursor'),
@@ -769,7 +785,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                 left: 14,
                 child: SafeArea(
                   child: Material(
-                    color: const Color(0xE61B2027),
+                    color: const Color(0xE6171717),
                     borderRadius: BorderRadius.circular(999),
                     elevation: 8,
                     child: InkWell(
@@ -794,7 +810,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                             const Icon(
                               Icons.zoom_out_map_rounded,
                               size: 14,
-                              color: Color(0xFFB4CEEF),
+                              color: Color(0xFFBFDBFE),
                             ),
                             const SizedBox(width: 6),
                             Text(
@@ -828,7 +844,7 @@ class _VirtualCursorPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (dragging) {
       final glowPaint = Paint()
-        ..color = const Color(0x66476997)
+        ..color = const Color(0x662563EB)
         ..style = PaintingStyle.fill;
       canvas.drawCircle(const Offset(6, 6), 10, glowPaint);
     }
@@ -852,7 +868,7 @@ class _VirtualCursorPainter extends CustomPainter {
       ..color = dragging ? YqPalette.dark.navActiveFg : Colors.white
       ..style = PaintingStyle.fill;
     final strokePaint = Paint()
-      ..color = const Color(0xFF1B2027)
+      ..color = const Color(0xFF171717)
       ..strokeWidth = 1.8
       ..strokeJoin = StrokeJoin.round
       ..style = PaintingStyle.stroke;

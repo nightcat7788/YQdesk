@@ -8945,7 +8945,7 @@ dependencies = [
 
 [[package]]
 name = "yq-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -8994,7 +8994,7 @@ dependencies = [
 
 [[package]]
 name = "yq-ffi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",
@@ -9064,7 +9064,7 @@ dependencies = [
 
 [[package]]
 name = "yq-service"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "iroh",
  "serde",

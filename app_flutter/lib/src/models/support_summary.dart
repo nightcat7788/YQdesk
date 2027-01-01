@@ -2,8 +2,8 @@ import 'package:flutter/foundation.dart';
 
 import 'yq_state.dart';
 
-const clientVersion = '0.7.0';
-const clientBuild = 34;
+const clientVersion = '0.8.0';
+const clientBuild = 46;
 
 String directoryType(YqState state) {
   final server = state.serverUrl.trim();

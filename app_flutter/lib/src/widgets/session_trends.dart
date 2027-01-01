@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
+import '../theme/yq_theme.dart';
 
 /// One sample per second from the active desktop. Keep this mounted when
 /// the popover closes so opening it shows the preceding minute.
@@ -40,6 +41,7 @@ class _SessionTrendsState extends State<SessionTrends> {
   int _lastTick = 0;
   _Receipt? _lastReceipt;
   Widget? _chart;
+  bool _hintsMuted = false;
 
   @override
   void initState() {
@@ -48,18 +50,26 @@ class _SessionTrendsState extends State<SessionTrends> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _chart = null;
+  }
+
+  @override
   void didUpdateWidget(SessionTrends oldWidget) {
     super.didUpdateWidget(oldWidget);
     final s = widget.session;
     final old = oldWidget.session;
+    final restarted =
+        s.sessionTime != old.sessionTime &&
+        _elapsed(s.sessionTime) < _elapsed(old.sessionTime);
+    if (s.peerLabel != old.peerLabel || restarted) _hintsMuted = false;
     if (s.phase != old.phase ||
         s.peerLabel != old.peerLabel ||
         s.frameStats.supported != old.frameStats.supported ||
         (!identical(s.displays, old.displays) &&
-            s.displays.where((d) => d.active).firstOrNull?.rawId !=
-                old.displays.where((d) => d.active).firstOrNull?.rawId) ||
-        (s.sessionTime != old.sessionTime &&
-            _elapsed(s.sessionTime) < _elapsed(old.sessionTime))) {
+            s.activeDisplay?.rawId != old.activeDisplay?.rawId) ||
+        restarted) {
       _restart(previous: old);
     }
   }
@@ -133,40 +143,63 @@ class _SessionTrendsState extends State<SessionTrends> {
   @override
   Widget build(BuildContext context) {
     if (!widget.visible) return const SizedBox.shrink();
+    final p = YqTheme.paletteOf(context);
     // High frequency HUD updates should not rebuild the chart between ticks.
     final chart = _chart ??= RepaintBoundary(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (widget.session.frameStats.supported &&
-              widget.session.phase == YqSessionPhase.connected)
-            _FrameTimings(
-              times: _history.lastOrNull?.times,
-              hint: _diagnose(_history, widget.session.targetFps),
-            ),
+          if (widget.session.phase == YqSessionPhase.connected) ...[
+            if (_diagnose(_history, widget.session.targetFps) case final hint?)
+              Row(
+                children: [
+                  Expanded(
+                    child: _hintsMuted
+                        ? const Text('本次会话已关闭性能提示', style: _caption)
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                hint.title,
+                                style: _caption.copyWith(color: p.warnFg),
+                              ),
+                              Text(hint.action, style: _caption),
+                            ],
+                          ),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _hintsMuted = !_hintsMuted;
+                      _chart = null;
+                    }),
+                    child: Text(_hintsMuted ? '恢复提醒' : '本次不再提醒'),
+                  ),
+                ],
+              ),
+            if (widget.session.frameStats.supported)
+              _FrameTimings(times: _history.lastOrNull?.times),
+          ],
           _TrendRow(
             label: '往返延迟',
-            color: (_history.lastOrNull?.rtt ?? 0) >= 150
-                ? const Color(0xFFFFBD6A)
-                : const Color(0xFF4CD9AC),
+            color: (_history.lastOrNull?.rtt ?? 0) >= 150 ? p.warnFg : p.okFg,
             values: [for (final s in _history) s.rtt],
             format: (v) => v == 1 ? '≤1 ms' : '$v ms',
           ),
           _TrendRow(
             label: '画面帧率',
-            color: const Color(0xFF75B6FF),
+            color: p.infoFg,
             values: [for (final s in _history) s.fps],
             format: (v) => '$v FPS',
           ),
           _TrendRow(
             label: '解码码率',
-            color: const Color(0xFFB6A3FF),
+            color: p.textPrimary,
             values: [for (final s in _history) s.kbps],
             format: (v) =>
                 v < 1000 ? '$v kbps' : '${(v / 1000).toStringAsFixed(1)} Mbps',
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           Text(switch (widget.session.phase) {
             YqSessionPhase.connected => '最近 60 秒 · 每秒采样 · 缺测留空',
             YqSessionPhase.reconnecting => '正在重连，等待新数据',
@@ -175,11 +208,62 @@ class _SessionTrendsState extends State<SessionTrends> {
         ],
       ),
     );
-    return widget.panelBuilder?.call(chart) ?? chart;
+    // Receipts and the age of a still desktop update independently of the chart.
+    final stats = widget.session.frameStats;
+    final interval = _reading(
+      stats.submitIntervalP95Ns,
+      stats.submitIntervalSamples,
+    );
+    final content = DefaultTextStyle.merge(
+      style: TextStyle(color: p.textSecondary),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.session.phase == YqSessionPhase.connected) ...[
+            _metric('输入确认往返', '含回程  ${_duration(stats.inputAckRttNs)}'),
+            _metric('操作后首帧', '最近一次  ${_duration(stats.inputEchoNs)}'),
+            if (stats.supported) ...[
+              _metric(
+                '提交间隔 P95',
+                interval == null
+                    ? '—'
+                    : '${interval.count} 次  ${interval.ms.toStringAsFixed(1)} ms',
+              ),
+              _metric('距末次提交', _duration(stats.lastSubmitAgeNs)),
+            ],
+          ],
+          chart,
+        ],
+      ),
+    );
+    return widget.panelBuilder?.call(content) ??
+        SingleChildScrollView(child: content);
   }
+
+  static String _duration(int? ns) {
+    if (ns == null || ns < 0) return '—';
+    if (ns >= 1000000000) return '${(ns / 1e9).toStringAsFixed(1)} 秒';
+    return '${(ns / 1e6).toStringAsFixed(1)} ms';
+  }
+
+  Widget _metric(String label, String value) => Row(
+    children: [
+      Expanded(child: Text(label, style: _caption)),
+      Flexible(
+        child: Text(
+          value,
+          style: _caption.copyWith(
+            color: YqTheme.paletteOf(context).textPrimary,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+          textAlign: TextAlign.end,
+        ),
+      ),
+    ],
+  );
 }
 
-const _caption = TextStyle(color: Color(0xFFA4B2C8), fontSize: 12, height: 1.3);
+const _caption = TextStyle(fontSize: 12, height: 1.3);
 
 typedef _Reading = ({double ms, int count});
 typedef _Times = ({
@@ -220,10 +304,18 @@ _Change _change(Iterable<double?> values, {double floor = 0}) {
   return _Change.uncertain;
 }
 
-String? _diagnose(ListQueue<_Sample> history, int targetFps) {
-  if (history.length < 13) return null;
+({String title, String action})? _diagnose(
+  ListQueue<_Sample> history,
+  int targetFps,
+) {
+  final networkHint =
+      history.length >= 3 &&
+          history.skip(history.length - 3).every((s) => s.rtt >= 150)
+      ? (title: '网络往返延迟持续偏高', action: '检查两端网络，操作回显请看「操作后首帧」。')
+      : null;
+  if (history.length < 13) return networkHint;
   final window = history.skip(history.length - 13);
-  if (window.any((s) => s.times == null || s.rtt <= 0)) return null;
+  if (window.any((s) => s.times == null || s.rtt <= 0)) return networkHint;
   final rtt = _change(window.map((s) => s.rtt.toDouble()));
   // Match the desktop quality menu's default for automatic frame rate.
   final frameMs = 1000 / (targetFps > 0 ? targetFps : 60);
@@ -235,16 +327,17 @@ String? _diagnose(ListQueue<_Sample> history, int targetFps) {
       !decode &&
       !render &&
       _change(window.map((s) => s.times?.receive?.ms)) == _Change.up) {
-    return '网络往返变慢，收帧耗时上升';
+    return (title: '网络往返变慢，收帧耗时上升', action: '暂停大文件传输，或切换至流畅画质。');
   }
-  if (rtt != _Change.stable || decode == render) return null;
-  return decode ? '本机解码等待较长' : '本机显示等待较长';
+  if (rtt != _Change.stable || decode == render) return networkHint;
+  return decode
+      ? (title: '本机解码等待较长', action: '尝试降低目标帧率或视频分辨率。')
+      : (title: '本机显示等待较长', action: '关闭本机占用显卡的程序，或降低目标帧率。');
 }
 
 class _FrameTimings extends StatefulWidget {
-  const _FrameTimings({required this.times, required this.hint});
+  const _FrameTimings({required this.times});
   final _Times? times;
-  final String? hint;
 
   @override
   State<_FrameTimings> createState() => _FrameTimingsState();
@@ -256,12 +349,11 @@ class _FrameTimingsState extends State<_FrameTimings> {
   @override
   Widget build(BuildContext context) {
     final times = widget.times;
+    final p = YqTheme.paletteOf(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (widget.hint case final hint?)
-          Text(hint, style: _caption.copyWith(color: const Color(0xFFFFBD6A))),
         InkWell(
           key: const Key('session_frame_timings'),
           onTap: () => setState(() => _expanded = !_expanded),
@@ -269,9 +361,9 @@ class _FrameTimingsState extends State<_FrameTimings> {
             padding: const EdgeInsets.symmetric(vertical: 12),
             child: Row(
               children: [
-                const Text(
+                Text(
                   '帧耗时',
-                  style: TextStyle(color: Colors.white, fontSize: 14),
+                  style: TextStyle(color: p.textPrimary, fontSize: 14),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -286,7 +378,7 @@ class _FrameTimingsState extends State<_FrameTimings> {
                       ? Icons.expand_less_rounded
                       : Icons.expand_more_rounded,
                   size: 20,
-                  color: _caption.color,
+                  color: p.textSecondary,
                 ),
               ],
             ),
@@ -298,17 +390,20 @@ class _FrameTimingsState extends State<_FrameTimings> {
           _row('渲染', times?.render),
           _row('整帧', times?.total),
           const SizedBox(height: 4),
-          const Text('解码含等待时间，整帧独立统计。', style: _caption),
+          const Text(
+            '两项操作耗时从同一输入发出算起。确认往返计至收到远端注入回执，首帧计至注入后的新画面在本机提交，无法确认应用已处理。提交间隔取最近 32 次，静屏时可长时间无新画面。解码含等待，整帧单独统计。',
+            style: _caption,
+          ),
           const SizedBox(height: 10),
         ],
-        const Divider(height: 1, color: Color(0x24FFFFFF)),
+        Divider(height: 1, color: p.border),
       ],
     );
   }
 
   Widget _row(String label, _Reading? reading) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.only(bottom: 4),
       child: Row(
         children: [
           Expanded(child: Text(label, style: _caption)),
@@ -321,10 +416,10 @@ class _FrameTimingsState extends State<_FrameTimings> {
               alignment: Alignment.centerRight,
               child: Text(
                 reading == null ? '—' : '${reading.ms.toStringAsFixed(1)} ms',
-                style: const TextStyle(
-                  color: Colors.white,
+                style: TextStyle(
+                  color: YqTheme.paletteOf(context).textPrimary,
                   fontSize: 14,
-                  fontFeatures: [FontFeature.tabularFigures()],
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
             ),
@@ -358,8 +453,10 @@ class _TrendRow extends StatelessWidget {
         : (measured.reduce((a, b) => a + b) / measured.length).round();
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 9),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: Color(0x24FFFFFF))),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: YqTheme.paletteOf(context).border),
+        ),
       ),
       child: Row(
         children: [
@@ -434,7 +531,7 @@ class _Sparkline extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final pen = Paint()
-      ..color = const Color(0x21FFFFFF)
+      ..color = color.withAlpha(40)
       ..strokeWidth = 1;
     final bottom = size.height - 3;
     canvas.drawLine(Offset(0, bottom), Offset(size.width, bottom), pen);
@@ -464,5 +561,6 @@ class _Sparkline extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_Sparkline oldDelegate) => oldDelegate.values != values;
+  bool shouldRepaint(_Sparkline oldDelegate) =>
+      oldDelegate.values != values || oldDelegate.color != color;
 }

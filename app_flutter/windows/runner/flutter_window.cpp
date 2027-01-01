@@ -3,10 +3,13 @@
 #include <flutter_windows.h>
 #include <shellapi.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -26,6 +29,16 @@ constexpr UINT kTrayCmdQuit = 1003;
 
 using YqGetStateJsonFn = char* (*)();
 using YqFreeStringFn = void (*)(char*);
+
+// Optional Windows embedder ABI from flutter_windows_internal.h. Older
+// runtimes without these two exports keep using the inline session.
+struct ViewProperties {
+  int width;
+  int height;
+};
+using EngineForId = FlutterDesktopEngineRef (*)(int64_t);
+using CreateView = FlutterDesktopViewControllerRef (*)(
+    FlutterDesktopEngineRef, const ViewProperties*);
 
 std::wstring Utf8ToWide(const std::string& utf8) {
   if (utf8.empty()) {
@@ -79,6 +92,14 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
 
+  if (home_window_) {
+    // The owner attaches its second view after sizing the top-level HWND.
+    shutdown_pending_ = true;
+    session_active_ = true;
+    ::DragAcceptFiles(GetHandle(), TRUE);
+    return true;
+  }
+
   RECT frame = GetClientArea();
 
   // The size here must match the window dimensions to avoid unnecessary surface
@@ -87,18 +108,20 @@ bool FlutterWindow::OnCreate() {
       frame.right - frame.left, frame.bottom - frame.top, project_);
   // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
+    flutter_controller_.reset();
     return false;
   }
   // Win32Window::Create calls Destroy even before the first window exists.
   // Arm shutdown only once an engine has actually started.
   shutdown_pending_ = true;
   allow_quit_ = false;
+  session_active_ = false;
   tray_balloon_shown_ = false;
   RegisterPlugins(flutter_controller_->engine());
 
   HWND hwnd = GetHandle();
+  ::DragAcceptFiles(hwnd, TRUE);
   if (hwnd != nullptr) {
-    ::DragAcceptFiles(hwnd, TRUE);
     taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
     show_window_msg_ = ::RegisterWindowMessageW(L"YQdeskShowMainWindow");
     quit_window_msg_ = ::RegisterWindowMessageW(L"YQdeskQuitMainWindow");
@@ -117,9 +140,12 @@ bool FlutterWindow::OnCreate() {
 
   video_texture_bridge_ = std::make_unique<YqVideoTextureBridge>(
       flutter_controller_->engine(), hwnd,
-      [this](bool enabled) { return SetFullscreen(enabled); },
-      [this](bool enabled) { return SetBorderless(enabled); },
-      [this](bool locked) { return SetCursorLocked(locked); });
+      [this](bool enabled) { return SessionTarget().SetFullscreen(enabled); },
+      [this](bool enabled) { return SessionTarget().SetBorderless(enabled); },
+      [this](bool locked) { return SessionTarget().SetCursorLocked(locked); },
+      [this](const std::string& method, const std::string& value) {
+        return HandleSessionWindow(method, value);
+      });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
@@ -147,17 +173,35 @@ void FlutterWindow::OnDestroy() {
   }
   shutdown_pending_ = false;
 
+  CloseSessionWindow();
   ReleaseCursorClip();
-  RemoveTrayIcon();
+  if (!home_window_) RemoveTrayIcon();
 
   HWND hwnd = GetHandle();
   if (hwnd != nullptr) {
-    ::RemovePropW(hwnd, L"YQdesk.FirstFrameTicks");
-    ::RemovePropW(hwnd, L"YQdesk.HomeFrameTicks");
+    if (home_window_) {
+      const HWND focus = ::GetFocus();
+      if (focus && ::IsChild(hwnd, focus)) ::SetFocus(nullptr);
+    } else {
+      ::RemovePropW(hwnd, L"YQdesk.FirstFrameTicks");
+      ::RemovePropW(hwnd, L"YQdesk.HomeFrameTicks");
+    }
     ::DragAcceptFiles(hwnd, FALSE);
     // Hide the window immediately so the user never sees a frozen frame while
     // `ShutdownFfi()` flushes disconnect frames and restores host state.
     ::ShowWindow(hwnd, SW_HIDE);
+  }
+
+  if (home_window_) {
+    if (session_view_) {
+      if (auto* bridge = Bridge()) bridge->SetSessionView(nullptr, 0);
+      FlutterDesktopViewControllerDestroy(std::exchange(session_view_, nullptr));
+    }
+    if (home_window_->session_window_.get() == this && Bridge()) {
+      Bridge()->NotifySessionWindow("failed");
+    }
+    Win32Window::OnDestroy();
+    return;
   }
 
   // Unregister external GPU textures and detach MethodChannel callbacks while
@@ -189,6 +233,177 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+FlutterWindow& FlutterWindow::SessionTarget() {
+  return session_window_ ? *session_window_ : *this;
+}
+
+YqVideoTextureBridge* FlutterWindow::Bridge() {
+  return (home_window_ ? home_window_ : this)->video_texture_bridge_.get();
+}
+
+void FlutterWindow::NotifySessionState(const char* state) {
+  if (!home_window_ || !shutdown_pending_ || session_state_ == state ||
+      home_window_->session_window_.get() != this || !Bridge()) {
+    return;
+  }
+  session_state_ = state;
+  Bridge()->NotifySessionWindow(state);
+}
+
+bool FlutterWindow::OpenSessionWindow(const std::string& arguments) {
+  if (home_window_ || session_window_ || arguments.empty() ||
+      !shutdown_pending_ || !flutter_controller_ || !video_texture_bridge_) {
+    return false;
+  }
+  int64_t id = 0;
+  const auto end = arguments.data() + arguments.size();
+  const auto parsed = std::from_chars(arguments.data(), end, id);
+  if (parsed.ec != std::errc() || parsed.ptr != end || id <= 0) return false;
+  const auto module = ::GetModuleHandleW(L"flutter_windows.dll");
+  if (!module) return false;
+  const auto engine_for_id = reinterpret_cast<EngineForId>(
+      ::GetProcAddress(module, "FlutterDesktopEngineForId"));
+  const auto create_view = reinterpret_cast<CreateView>(
+      ::GetProcAddress(module, "FlutterDesktopEngineCreateViewController"));
+  if (!engine_for_id || !create_view) return false;
+  const auto engine = engine_for_id(id);
+  // The current engine maps the ID directly to an address. Check it against
+  // our registrar's owner (Windows window_state.h) before dereferencing it.
+  const auto registrar =
+      flutter_controller_->engine()->GetRegistrarForPlugin("YqVideoTextureBridge");
+  if (!registrar || !engine) return false;
+  FlutterDesktopEngineRef owner = nullptr;
+  std::memcpy(&owner, registrar, sizeof(owner));
+  if (owner != engine) return false;
+
+  auto session = std::make_unique<FlutterWindow>(project_);
+  session->home_window_ = this;
+  if (!session->Create(L"YQdesk - \u8fdc\u63a7", {50, 50}, {1280, 760})) {
+    return false;
+  }
+
+  // Keep the new window on the home monitor, including negative coordinates.
+  RECT home{};
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  const HMONITOR display =
+      ::MonitorFromWindow(GetHandle(), MONITOR_DEFAULTTONEAREST);
+  if (::GetWindowRect(GetHandle(), &home) && ::GetMonitorInfo(display, &monitor)) {
+    const RECT& work = monitor.rcWork;
+    const UINT monitor_dpi = FlutterDesktopGetDpiForMonitor(display);
+    const int dpi = monitor_dpi ? static_cast<int>(monitor_dpi) : 96;
+    const LONG width =
+        std::min<LONG>(work.right - work.left, ::MulDiv(1280, dpi, 96));
+    const LONG height =
+        std::min<LONG>(work.bottom - work.top, ::MulDiv(760, dpi, 96));
+    const LONG offset = ::MulDiv(36, dpi, 96);
+    ::SetWindowPos(session->GetHandle(), nullptr,
+                   std::clamp(home.left + offset, work.left, work.right - width),
+                   std::clamp(home.top + offset, work.top, work.bottom - height),
+                   width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+  }
+  const RECT frame = session->GetClientArea();
+  const ViewProperties properties{static_cast<int>(frame.right - frame.left),
+                                  static_cast<int>(frame.bottom - frame.top)};
+  const auto controller = create_view(engine, &properties);
+  if (!controller) return false;
+  session->session_view_ = controller;
+  const auto view = FlutterDesktopViewControllerGetView(controller);
+  const HWND content = view ? FlutterDesktopViewGetHWND(view) : nullptr;
+  if (!content) return false;
+  const HWND previous_focus = ::GetFocus();
+  session->SetChildContent(content);
+  if (previous_focus && ::IsWindow(previous_focus)) ::SetFocus(previous_focus);
+  if (::GetParent(content) != session->GetHandle()) return false;
+  video_texture_bridge_->SetSessionView(
+      session->GetHandle(), FlutterDesktopViewControllerGetViewId(controller));
+  session_window_ = std::move(session);
+  FlutterDesktopViewControllerForceRedraw(controller);
+  return true;
+}
+
+void FlutterWindow::CloseSessionWindow() {
+  // Drop ownership before WM_DESTROY so normal closure is not a failure.
+  auto session = std::move(session_window_);
+  if (session) session->Destroy();
+}
+
+bool FlutterWindow::HandleSessionWindow(const std::string& method,
+                                        const std::string& value) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return false;
+  if (method == "sessionWindowAction") {
+    if (!home_window_) {
+      if (value.rfind("open:", 0) == 0) {
+        try {
+          return OpenSessionWindow(value.substr(5));
+        } catch (...) {
+          return false;
+        }
+      }
+      if (value == "close") {
+        CloseSessionWindow();
+        return true;
+      }
+      if (value == "home") {
+        RestoreFromTray();
+        return true;
+      }
+      if (value == "show" || value == "disconnect" || value == "ready") {
+        if (!session_window_ || !session_window_->GetHandle()) return false;
+        session_window_->RestoreFromTray();
+        return value != "disconnect" ||
+               ::PostMessage(session_window_->GetHandle(), WM_CLOSE, 0, 0) != FALSE;
+      }
+      if (value == "failed" && session_window_ && Bridge()) {
+        Bridge()->NotifySessionWindow("failed");
+        return true;
+      }
+    }
+    if (session_window_) return session_window_->HandleSessionWindow(method, value);
+    if (!session_active_ || is_fullscreen_ || is_borderless_) return false;
+    if (value == "minimize") {
+      return ::PostMessage(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0) != FALSE;
+    }
+    if (value == "toggleMaximize") {
+      const auto command = ::IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE;
+      return ::PostMessage(hwnd, WM_SYSCOMMAND, command, 0) != FALSE;
+    }
+    POINT point{};
+    if (value == "drag" && ::GetKeyState(VK_LBUTTON) < 0 &&
+        ::GetCursorPos(&point)) {
+      ::ReleaseCapture();
+      return ::PostMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION,
+                           MAKELPARAM(point.x, point.y)) != FALSE;
+    }
+    return false;
+  }
+
+  if (session_window_) return session_window_->HandleSessionWindow(method, value);
+  if (value != "home" && value != "session" && value != "bar") return false;
+  // A standalone session will be destroyed. Changing chrome here would
+  // resize a Flutter view whose widget subtree is already unmounted.
+  if (home_window_ && value == "home") return true;
+  session_active_ = home_window_ != nullptr || value != "home";
+  if (value == "home") {
+    SetFullscreen(false);
+    SetBorderless(false);
+  }
+  // Immersive modes own the live frame. Only change what they restore.
+  const bool immersive = is_fullscreen_ || is_borderless_;
+  const LONG style = immersive ? saved_style_ : ::GetWindowLong(hwnd, GWL_STYLE);
+  const LONG next = value == "bar" ? style & ~WS_CAPTION : style | WS_CAPTION;
+  if (immersive) {
+    saved_style_ = next;
+  } else if (style != next) {
+    if (!::SetWindowLong(hwnd, GWL_STYLE, next)) return false;
+    return ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                              SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
+  }
+  return true;
+}
+
 bool FlutterWindow::SetFullscreen(bool enabled) {
   HWND hwnd = GetHandle();
   if (hwnd == nullptr) {
@@ -203,14 +418,13 @@ bool FlutterWindow::SetFullscreen(bool enabled) {
       saved_style_ = ::GetWindowLong(hwnd, GWL_STYLE);
       saved_ex_style_ = ::GetWindowLong(hwnd, GWL_EXSTYLE);
       ::GetWindowRect(hwnd, &saved_rect_);
-    } else {
-      is_borderless_ = false;
     }
 
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     if (::GetMonitorInfo(::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
                          &mi)) {
+      is_borderless_ = false;
       ::SetWindowLong(hwnd, GWL_STYLE,
                       saved_style_ & ~(WS_CAPTION | WS_THICKFRAME));
       ::SetWindowLong(
@@ -396,6 +610,7 @@ void FlutterWindow::UpdateCursorClip() {
 }
 
 void FlutterWindow::ReleaseCursorClip() {
+  if (!cursor_locked_ && !raw_input_registered_ && !cursor_hidden_) return;
   cursor_locked_ = false;
   UnregisterRawMouseInput();
   SetSystemCursorHidden(false);
@@ -403,8 +618,7 @@ void FlutterWindow::ReleaseCursorClip() {
 }
 
 void FlutterWindow::HandleRawMouseInput(HRAWINPUT raw_input_handle) {
-  if (!cursor_locked_ || raw_input_handle == nullptr ||
-      !video_texture_bridge_) {
+  if (!cursor_locked_ || raw_input_handle == nullptr || !Bridge()) {
     return;
   }
 
@@ -441,7 +655,7 @@ void FlutterWindow::HandleRawMouseInput(HRAWINPUT raw_input_handle) {
   const int32_t dx = static_cast<int32_t>(raw->data.mouse.lLastX);
   const int32_t dy = static_cast<int32_t>(raw->data.mouse.lLastY);
   if (dx != 0 || dy != 0) {
-    video_texture_bridge_->SendMouseRel(dx, dy);
+    Bridge()->SendMouseRel(dx, dy);
     CenterCursorInClient();
   }
 }
@@ -471,8 +685,8 @@ void FlutterWindow::HandleDropFiles(HDROP hdrop) {
   }
   ::DragFinish(hdrop);
 
-  if (video_texture_bridge_ && !paths.empty()) {
-    video_texture_bridge_->NotifyFilesDropped(paths);
+  if (Bridge() && !paths.empty() && !session_window_) {
+    Bridge()->NotifyFilesDropped(paths);
   }
 }
 
@@ -546,7 +760,10 @@ void FlutterWindow::RestoreFromTray() {
     ::ShowWindow(hwnd, SW_SHOW);
   }
   ::SetForegroundWindow(hwnd);
-  if (flutter_controller_) {
+  if (session_view_) {
+    FlutterDesktopViewControllerForceRedraw(session_view_);
+    NotifySessionState(::GetActiveWindow() == hwnd ? "resumed" : "inactive");
+  } else if (flutter_controller_) {
     flutter_controller_->ForceRedraw();
   }
 }
@@ -644,6 +861,12 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // During teardown the base runner still has its original content HWND.
+  // Never forward focus or resize to a view as its controller is released.
+  if (home_window_ && !shutdown_pending_ &&
+      (message == WM_ACTIVATE || message == WM_SIZE)) {
+    return 0;
+  }
   if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
     tray_icon_added_ = false;
     AddTrayIcon();
@@ -661,7 +884,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
-  if (message == kWmTrayCallback) {
+  if (!home_window_ && message == kWmTrayCallback) {
     const UINT evt = LOWORD(lparam);
     if (evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK) {
       RestoreFromTray();
@@ -671,11 +894,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
-  if (message == WM_CLOSE && !allow_quit_ && tray_icon_added_) {
+  if (message == WM_CLOSE && !allow_quit_ &&
+      (session_active_ || tray_icon_added_)) {
     const bool was_locked = cursor_locked_;
     ReleaseCursorClip();
-    if (was_locked && video_texture_bridge_) {
-      video_texture_bridge_->NotifyCursorUnlocked();
+    if (was_locked && Bridge()) {
+      Bridge()->NotifyCursorUnlocked();
+    }
+    if (session_active_ && Bridge()) {
+      if (::IsIconic(hwnd)) RestoreFromTray();
+      Bridge()->NotifySessionClose();
+      return 0;
     }
     ::ShowWindow(hwnd, SW_HIDE);
     if (!tray_balloon_shown_) {
@@ -695,10 +924,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (message == kWmYqPickFilesComplete) {
     std::unique_ptr<YqPickFilesPayload> payload(
         reinterpret_cast<YqPickFilesPayload*>(lparam));
-    if (payload && video_texture_bridge_) {
-      video_texture_bridge_->CompletePickFiles(payload->request_id,
-                                               payload->paths);
+    if (payload && Bridge()) {
+      Bridge()->CompletePickFiles(payload->request_id, payload->paths);
     }
+    return 0;
+  }
+
+  if (message == kWmYqRunFileDrag) {
+    if (video_texture_bridge_) video_texture_bridge_->RunFileDrag();
     return 0;
   }
 
@@ -723,13 +956,34 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       (message == WM_SIZE && wparam == SIZE_MINIMIZED)) {
     const bool was_locked = cursor_locked_;
     ReleaseCursorClip();
-    if (was_locked && video_texture_bridge_) {
-      video_texture_bridge_->NotifyCursorUnlocked();
+    if (was_locked && Bridge()) {
+      Bridge()->NotifyCursorUnlocked();
+    }
+  }
+
+  // Flutter's application lifecycle is shared across both top-level HWNDs.
+  // The remote canvas also needs focus and visibility for its own window.
+  if (session_view_) {
+    if ((message == WM_SHOWWINDOW && !wparam) ||
+        (message == WM_SIZE && wparam == SIZE_MINIMIZED)) {
+      NotifySessionState("hidden");
+    } else if (message == WM_ACTIVATE) {
+      NotifySessionState(::IsIconic(hwnd) ? "hidden"
+                         : LOWORD(wparam) == WA_INACTIVE ? "inactive"
+                                                       : "resumed");
+    } else if (message == WM_SIZE && session_state_ == "hidden") {
+      NotifySessionState(::GetActiveWindow() == hwnd ? "resumed" : "inactive");
     }
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages.
-  if (flutter_controller_) {
+  if (session_view_) {
+    LRESULT result = 0;
+    if (FlutterDesktopViewControllerHandleTopLevelWindowProc(
+            session_view_, hwnd, message, wparam, lparam, &result)) {
+      return result;
+    }
+  } else if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
                                                       lparam);
@@ -739,9 +993,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_ACTIVATE:
+      // The base runner always focuses its view, even on deactivation.
+      if (LOWORD(wparam) == WA_INACTIVE) return 0;
+      break;
     case WM_DESTROY: {
       ReleaseCursorClip();
-      RemoveTrayIcon();
+      if (!home_window_) RemoveTrayIcon();
       if (hwnd != nullptr) {
         ::DragAcceptFiles(hwnd, FALSE);
         ::ShowWindow(hwnd, SW_HIDE);

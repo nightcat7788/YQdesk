@@ -45,10 +45,15 @@ void main() {
         ),
       );
       await _open(tester, devices);
-      if (view == 'list') {
-        await tester.tap(find.byKey(const Key('devices_view_list_btn')));
+      if (view == 'grid') {
+        await tester.tap(find.byKey(const Key('devices_view_grid_btn')));
         await tester.pumpAndSettle();
       }
+      expect(find.byKey(Key('devices_${view}_view')), findsOneWidget);
+      expect(
+        find.byKey(const Key('devices_list_header')),
+        view == 'list' ? findsOneWidget : findsNothing,
+      );
 
       // Include cached and offstage widgets so clipping 500 live cards
       // cannot pass the same test as building a few visible rows.
@@ -107,6 +112,7 @@ void main() {
         lanAddr: '192.168.31.92:65057',
       ),
     ], compact: true);
+    expect(find.byKey(const Key('devices_grid_view')), findsOneWidget);
     expect(find.text('局域网已发现'), findsOneWidget);
     expect(find.text('局域网直连'), findsNothing);
     await tester.tap(find.text('会议室'));

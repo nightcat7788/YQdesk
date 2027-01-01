@@ -207,6 +207,62 @@ void main() {
   );
 
   testWidgets(
+    'LAN uses the verified account endpoint and preserves view-only selection',
+    (tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '482910635',
+          account: YqAccountState(
+            loggedIn: true,
+            username: 'owner',
+            thisDeviceBound: true,
+          ),
+        ),
+      );
+      addTearDown(bridge.dispose);
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      bridge.refreshLan();
+      final peer = bridge.state.lanDevices.singleWhere((d) => d.accountBound);
+      final card = find.byKey(Key('assist_lan_card_${peer.endpointId}'));
+      // A directory match by short ID alone does not verify the LAN key.
+      bridge.setMockState(
+        bridge.state.copyWith(lanDevices: [peer.copyWith(accountBound: false)]),
+      );
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('nav_item_assist')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('仅观看'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(card);
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('password_connect_dialog')), findsOneWidget);
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+        isEmpty,
+      );
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+
+      bridge.setMockState(bridge.state.copyWith(lanDevices: [peer]));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(card);
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('password_connect_dialog')), findsNothing);
+      final command = bridge.mockDispatchedCommands.singleWhere(
+        (c) => c['op'] == 'connect',
+      );
+      expect(command['target'], peer.id);
+      expect(command['permission'], 'view');
+      expect(command['code'], isEmpty);
+    },
+  );
+
+  testWidgets(
     'AssistScreen covers all 4 LAN discovery states, code login dialog, and account-bound direct connect',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock(

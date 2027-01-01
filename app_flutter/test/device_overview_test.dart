@@ -7,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+import 'package:yqdesk_flutter/src/screens/devices_screen.dart';
+import 'package:yqdesk_flutter/src/widgets/device_cover.dart';
 
 const _pc = YqDeviceItem(
   id: '710001002',
@@ -69,6 +71,100 @@ void main() {
   final windows = TargetPlatformVariant.only(TargetPlatform.windows);
   final mac = TargetPlatformVariant.only(TargetPlatform.macOS);
   const controlEnabled = bool.fromEnvironment('YQ_MAC_CONTROL');
+
+  testWidgets(
+    'the active device raises its window without starting another session',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 860);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '710001000',
+          devices: [_pc, _mac],
+        ),
+      )..managingSessionWindow = true;
+      addTearDown(bridge.dispose);
+      const channel = MethodChannel('com.yqdesk/video_texture');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final actions = <Object?>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'sessionWindowAction') actions.add(call.arguments);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      Future<void> show(YqDeviceItem? selected) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DevicesScreen(
+                bridge: bridge,
+                selected: selected,
+                onSelectDevice: (_) {},
+                onOpenNetworkSettings: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      bridge.connect(target: _pc.id, code: '', permission: 'control');
+      bridge.setMockState(
+        bridge.state.copyWith(
+          session: bridge.state.session.copyWith(peerLabel: _mac.name),
+        ),
+      );
+      await show(_pc);
+      expect(find.text('显示远控窗口'), findsOneWidget);
+      await tester.tap(_key('device_enter'));
+      for (final key in [
+        'device_preview',
+        'device_overview_files',
+        'device_overview_terminal',
+      ]) {
+        final button = find.descendant(
+          of: _key(key),
+          matching: find.byType(TextButton),
+        );
+        expect(tester.widget<TextButton>(button).onPressed, isNull);
+      }
+      await show(_mac);
+      expect(find.text('显示远控窗口'), findsNothing);
+      expect(
+        tester.widget<FilledButton>(_key('device_enter')).onPressed,
+        isNull,
+      );
+      await show(null);
+      expect(find.text('显示远控窗口'), findsOneWidget);
+      await tester.tap(_key('device_desktop_${_pc.id}'));
+      expect(
+        tester
+            .widget<FilledButton>(_key('device_desktop_${_mac.id}'))
+            .onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<OutlinedButton>(_key('device_terminal_${_pc.id}'))
+            .onPressed,
+        isNull,
+      );
+      expect(actions, ['show', 'show']);
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+        hasLength(1),
+      );
+      bridge.disconnectSession();
+      await show(_pc);
+      expect(find.text('进入桌面'), findsOneWidget);
+      expect(
+        tester.widget<FilledButton>(_key('device_enter')).onPressed,
+        isNotNull,
+      );
+    },
+    variant: windows,
+  );
 
   testWidgets(
     'Mac preview paints a submitted texture before its first receipt',
@@ -302,6 +398,87 @@ void main() {
   }
 
   testWidgets(
+    'a stale directory flag cannot keep a disconnected desktop active',
+    (tester) async {
+      final bridge = await _openDevices(tester, showAll: false, devices: [_pc]);
+      await tester.tap(_key('device_enter'));
+      await tester.pumpAndSettle();
+      expect(bridge.state.session.phase, YqSessionPhase.connected);
+      expect(_key('device_overview'), findsNothing);
+
+      // The directory may still describe the last session after it ends.
+      bridge.setMockState(
+        bridge.state.copyWith(devices: [_pc.copyWith(controlled: true)]),
+      );
+      bridge.disconnectSession();
+      await tester.pumpAndSettle();
+      expect(bridge.state.devices.single.controlled, isTrue);
+      expect(
+        find.descendant(
+          of: _key('device_overview'),
+          matching: find.text('在线 · 线路待确认'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('远控中'), findsNothing);
+      expect(
+        find.descendant(
+          of: _key('sidebar_device_${_pc.id}'),
+          matching: find.byIcon(Icons.cast_connected_rounded),
+        ),
+        findsNothing,
+      );
+
+      await tester.tap(_key('sidebar_all_devices'));
+      await tester.pumpAndSettle();
+      expect(_key('device_presence_${_pc.id}'), findsOneWidget);
+      expect(find.text('远控中'), findsNothing);
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+        hasLength(1),
+      );
+    },
+    variant: windows,
+  );
+
+  testWidgets('a remote Mac only shows its hostname once known', (
+    tester,
+  ) async {
+    final peer = _mac.copyWith(platform: 'macos', name: '本机', hostname: '本机');
+    final bridge = await _openDevices(tester, showAll: false, devices: [peer]);
+    expect(_key('device_overview'), findsOneWidget);
+    expect(find.text('主机名'), findsNothing);
+    expect(bridge.state.devices.single.hostname, '本机');
+    bridge.setMockState(
+      bridge.state.copyWith(devices: [peer.copyWith(hostname: 'Studio-Mac')]),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('主机名'), findsOneWidget);
+    expect(find.text('Studio-Mac'), findsOneWidget);
+  }, variant: windows);
+
+  testWidgets('directory presence alone cannot confirm the desktop route', (
+    tester,
+  ) async {
+    final mac = _mac.copyWith(gnbIp: '10.199.0.3');
+    final bridge = await _openDevices(tester, showAll: false, devices: [mac]);
+    expect(find.text('在线 · 线路待确认', findRichText: true), findsNWidgets(2));
+    expect(_key('device_preview'), findsOneWidget);
+    bridge.setMockState(
+      bridge.state.copyWith(
+        devices: [mac.copyWith(isLan: true, lanAddr: '192.168.1.6:65057')],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('在线 · 局域网已发现', findRichText: true), findsNWidgets(2));
+    expect(find.text('在线 · 线路待确认', findRichText: true), findsNothing);
+    expect(
+      bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+      isEmpty,
+    );
+  }, variant: windows);
+
+  testWidgets(
     'sidebar follows desktop availability without hiding offline management',
     (tester) async {
       final offline = _mac.copyWith(online: false);
@@ -385,6 +562,43 @@ void main() {
       await tester.pumpAndSettle();
       expect(_key('sidebar_desktop_devices'), findsNothing);
       expect(_key('sidebar_all_devices'), findsOneWidget);
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'sidebar search filters online desktops locally and preserves selection',
+    (tester) async {
+      final bridge = await _openDevices(
+        tester,
+        showAll: false,
+        devices: [
+          _pc,
+          _mac.copyWith(name: 'Studio Mac', alias: '编辑室'),
+        ],
+      );
+      final search = _key('sidebar_device_search');
+      final first = _key('sidebar_device_${_pc.id}');
+      final second = _key('sidebar_device_${_mac.id}');
+      for (final term in ['STUDIO mac', '编辑室', '710 001 003']) {
+        await tester.enterText(search, term);
+        await tester.pumpAndSettle();
+        expect(first, findsNothing);
+        expect(second, findsOneWidget);
+      }
+      await tester.enterText(search, 'no results');
+      await tester.pumpAndSettle();
+      expect(find.text('没有匹配的在线桌面'), findsOneWidget);
+      expect(_key('sidebar_all_devices'), findsOneWidget);
+      await tester.tap(_key('sidebar_search_clear'));
+      await tester.pumpAndSettle();
+      expect(first, findsOneWidget);
+      expect(second, findsOneWidget);
+      expect(find.text(_pc.name), findsOneWidget);
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+        isEmpty,
+      );
     },
     variant: windows,
   );
@@ -621,6 +835,17 @@ void main() {
         await tester.pumpAndSettle();
         expect(_key('device_overview'), findsOneWidget);
         expect(find.byType(Texture), findsNothing);
+        expect(
+          find.descendant(
+            of: _key('device_enter'),
+            matching: find.byIcon(device == _mac ? Icons.apple : Icons.window),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          tester.getRect(find.byType(DeviceCover)).right,
+          lessThan(tester.getRect(_key('device_enter')).left),
+        );
         expect(connects, isEmpty);
       }
 
@@ -631,6 +856,10 @@ void main() {
       expect(_key('live_device_overview'), findsOneWidget);
       expect(_key('device_live_texture'), findsOneWidget);
       expect(tester.widget<Texture>(find.byType(Texture)).textureId, 77);
+      expect(
+        tester.getRect(_key('device_live_texture')).right,
+        lessThan(tester.getRect(_key('device_disconnect')).left),
+      );
 
       await tester.tap(_key('device_enter'));
       await tester.pumpAndSettle();
@@ -695,6 +924,10 @@ void main() {
       tester.view.physicalSize = const Size(360, 800);
       await tester.pumpAndSettle();
       expect(_key('device_live_texture'), findsOneWidget);
+      expect(
+        tester.getRect(_key('device_live_texture')).bottom,
+        lessThan(tester.getRect(_key('device_enter')).top),
+      );
       expect(tester.takeException(), isNull);
 
       // A reconnect can still carry the old frame dimensions and sequence.

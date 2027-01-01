@@ -77,7 +77,7 @@ use yq_core::protocol::DisplayInfo;
 
 use crate::gpu::{Gpu, map_gpu_error};
 use crate::gpu_wait::GpuSync;
-use crate::hdr_tonemap::{HdrTonemapper, is_supported_capture_format, query_monitor_inv_white};
+use crate::hdr_tonemap::{BgraPass, is_supported_capture_format, query_monitor_inv_white};
 use crate::texture::WinTexture;
 use crate::texture_pool::{PooledTexture, TexturePool};
 
@@ -189,7 +189,7 @@ struct DxgiSession {
     /// `B8G8R8A8_UNORM` or HDR/ACM/10-bit converted on GPU via `tonemapper`).
     source_format: DXGI_FORMAT,
     /// Present whenever `source_format != DXGI_FORMAT_B8G8R8A8_UNORM`.
-    tonemapper: Option<HdrTonemapper>,
+    tonemapper: Option<BgraPass>,
     /// SDR white divisor (`1.0` for ACM/SDR, `< 1.0` when Windows HDR is on).
     inv_white: f32,
     /// `true` when `source_format == R10G10B10A2_UNORM` and output color space
@@ -385,7 +385,7 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<DxgiSession, PlatformError>
                         == windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                 });
         let (pool, tonemapper, inv_white) = if needs_tonemap {
-            let mapper = HdrTonemapper::new(&gpu.device)?;
+            let mapper = BgraPass::for_capture(&gpu.device)?;
             let inv_w = query_monitor_inv_white(&out_desc.DeviceName);
             info!(
                 display_id,

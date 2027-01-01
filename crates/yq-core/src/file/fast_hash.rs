@@ -112,9 +112,10 @@ pub fn hash_file_range(file: &mut File, offset: u64, len: u64) -> io::Result<[u8
     Ok(hasher.finalize().into())
 }
 
-/// Opens `path` read-only and computes the SHA-256 of `[offset, offset + len)`.
+/// Opens `path` read-only without following symlinks/reparse points and
+/// computes the SHA-256 of `[offset, offset + len)`.
 pub fn hash_path_range(path: &Path, offset: u64, len: u64) -> io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
+    let mut file = super::sink::open_artifact_readonly(path)?;
     hash_file_range(&mut file, offset, len)
 }
 

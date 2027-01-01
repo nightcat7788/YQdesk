@@ -212,6 +212,60 @@ void main() {
     }
   });
 
+  const owner = YqAccountState(
+    loggedIn: true,
+    username: 'owner',
+    thisDeviceBound: true,
+  );
+  Future<YqFfiBridge> tapGnbPeer(
+    WidgetTester tester,
+    YqAccountState account, {
+    required bool bound,
+  }) async {
+    final bridge = await _pump(
+      tester,
+      _state.copyWith(
+        account: account,
+        devices: [_device.copyWith(accountBound: bound)],
+      ),
+    );
+    await tester.tap(find.byKey(const Key('nav_item_gnb')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(_connectKey));
+    await tester.pumpAndSettle();
+    return bridge;
+  }
+
+  testWidgets(
+    'GNB starts an authenticated dial for a bound account peer without asking for a code',
+    (tester) async {
+      final bridge = await tapGnbPeer(tester, owner, bound: true);
+      expect(find.byKey(const Key('password_connect_dialog')), findsNothing);
+      final command = bridge.mockDispatchedCommands.singleWhere(
+        (c) => c['op'] == 'connect',
+      );
+      expect(command['target'], _device.id);
+      expect(command['code'], isEmpty);
+      expect(command['permission'], 'control');
+    },
+  );
+
+  for (final (reason, account, bound) in [
+    ('signed out', owner.copyWith(loggedIn: false), true),
+    ('unbound controller', owner.copyWith(thisDeviceBound: false), true),
+    ('unbound peer', owner, false),
+    ('explicit password policy', owner.copyWith(requirePassword: true), true),
+  ]) {
+    testWidgets('GNB keeps the connection prompt for $reason', (tester) async {
+      final bridge = await tapGnbPeer(tester, account, bound: bound);
+      expect(find.byKey(const Key('password_connect_dialog')), findsOneWidget);
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+        isEmpty,
+      );
+    });
+  }
+
   testWidgets(
     'GNB-first opens directly. Filter and submit through normal authentication',
     (tester) async {
@@ -308,6 +362,121 @@ void main() {
       expect(bridge.state.networkRouteMode, 'standard');
     },
   );
+
+  testWidgets(
+    'Mac can join a room without Wintun or a legacy custom configuration',
+    (tester) async {
+      final bridge = await _pump(
+        tester,
+        _state.copyWith(
+          gnb: const YqGnbState(
+            supported: true,
+            binaryFound: true,
+            mode: 'custom_conf',
+            customConfDir: '/old/conf',
+          ),
+        ),
+      );
+      expect(find.text('配置内网'), findsOneWidget);
+      expect(find.textContaining('自定义'), findsNothing);
+      await tester.tap(find.byKey(const Key('gnb_refresh_status')));
+      await tester.pumpAndSettle();
+      expect(bridge.state.gnb.statusKind, 'info');
+      await tester.tap(find.byKey(const Key('gnb_setup')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('管理员授权'), findsOneWidget);
+      expect(find.textContaining('utun'), findsOneWidget);
+      expect(find.textContaining('WinTun'), findsNothing);
+      expect(find.text('自定义 conf 目录'), findsNothing);
+      expect(find.byKey(const Key('gnb_conf_dir_field')), findsNothing);
+      expect(find.byKey(const Key('gnb_account_mode_info')), findsOneWidget);
+      await tester.tap(find.text('房间号组网'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('gnb_room_id_field')), 'mac');
+      final apply = find.byKey(const Key('gnb_apply_btn'));
+      await tester.ensureVisible(apply);
+      await tester.tap(apply);
+      await tester.pumpAndSettle();
+      final command = bridge.mockDispatchedCommands.last;
+      expect(command['mode'], 'room');
+      expect(command['customConfDir'], '');
+      expect(bridge.state.gnb.customConfDir, isEmpty);
+      expect(bridge.state.gnb.running, isTrue);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
+  testWidgets('Mac distinguishes saved GNB settings from a running tunnel', (
+    tester,
+  ) async {
+    const ready = YqGnbState(supported: true, binaryFound: true);
+    final bridge = await _pump(tester, _state.copyWith(gnb: ready));
+    await tester.tap(find.byKey(const Key('gnb_setup')));
+    await tester.pumpAndSettle();
+    expect(find.text('OpenGNB 组件就绪 · 未启用'), findsOneWidget);
+
+    final saved = ready.copyWith(enabled: true);
+    bridge.setMockState(bridge.state.copyWith(gnb: saved));
+    await tester.pumpAndSettle();
+    final toggle = find.byKey(const Key('gnb_enable_switch'));
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    expect(find.text('配置已保存 · GNB 尚未运行'), findsOneWidget);
+
+    bridge.setMockState(bridge.state.copyWith(gnb: saved.copyWith(busy: true)));
+    await tester.pump();
+    expect(find.text('GNB 正在启动'), findsOneWidget);
+    expect(tester.widget<Switch>(toggle).onChanged, isNull);
+
+    const error = 'Mac 虚拟网卡创建或路由配置失败，请检查现有 VPN';
+    bridge.setMockState(
+      bridge.state.copyWith(
+        gnb: saved.copyWith(statusKind: 'error', statusMessage: error),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('配置已保存 · GNB 尚未运行'), findsOneWidget);
+    expect(find.text(error), findsOneWidget);
+
+    bridge.setMockState(
+      bridge.state.copyWith(
+        gnb: saved.copyWith(running: true, virtualIp: '10.199.0.1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已启用 · 本机 10.199.0.1'), findsOneWidget);
+    expect(find.text('配置已保存 · GNB 尚未运行'), findsNothing);
+    expect(find.text(error), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('Mac without bundled tools can stop GNB but cannot start it', (
+    tester,
+  ) async {
+    final bridge = await _pump(
+      tester,
+      _state.copyWith(
+        gnb: const YqGnbState(
+          supported: true,
+          enabled: true,
+          mode: 'custom_conf',
+          customConfDir: '/old/conf',
+        ),
+      ),
+    );
+    expect(find.textContaining('包含 OpenGNB 的 Mac 版'), findsOneWidget);
+    expect(find.textContaining('.exe'), findsNothing);
+    await tester.tap(find.byKey(const Key('gnb_setup')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('包含 OpenGNB 的 Mac 版'), findsOneWidget);
+    final apply = find.byKey(const Key('gnb_apply_btn'));
+    expect(tester.widget<FilledButton>(apply).onPressed, isNull);
+    final toggle = find.byKey(const Key('gnb_enable_switch'));
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(bridge.state.gnb.enabled, isFalse);
+    expect(bridge.state.gnb.mode, 'custom_conf');
+    expect(bridge.state.gnb.customConfDir, '/old/conf');
+    expect(tester.widget<Switch>(toggle).onChanged, isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets(
     'Missing components link to GNB configuration without starting a service',

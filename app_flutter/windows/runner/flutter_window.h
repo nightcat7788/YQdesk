@@ -26,6 +26,12 @@ class FlutterWindow : public Win32Window {
  private:
   bool SetFullscreen(bool enabled);
   bool SetBorderless(bool enabled);
+  bool OpenSessionWindow(const std::string& arguments);
+  void CloseSessionWindow();
+  FlutterWindow& SessionTarget();
+  YqVideoTextureBridge* Bridge();
+  void NotifySessionState(const char* state);
+  bool HandleSessionWindow(const std::string& method, const std::string& value);
   bool SetCursorLocked(bool locked);
   bool RegisterRawMouseInput(HWND hwnd);
   void UnregisterRawMouseInput();
@@ -45,6 +51,13 @@ class FlutterWindow : public Win32Window {
   // The project to run.
   flutter::DartProject project_;
 
+  // Both windows live on the runner thread. Only the home owns the session.
+  FlutterWindow* home_window_ = nullptr;
+  std::unique_ptr<FlutterWindow> session_window_;
+  // Only the secondary HWND has a borrowed-engine view controller.
+  FlutterDesktopViewControllerRef session_view_ = nullptr;
+  std::string session_state_;
+
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
@@ -59,6 +72,7 @@ class FlutterWindow : public Win32Window {
   bool tray_icon_added_ = false;
   bool tray_balloon_shown_ = false;
   bool allow_quit_ = false;
+  bool session_active_ = false;
   bool is_fullscreen_ = false;
   bool is_borderless_ = false;
   bool cursor_locked_ = false;

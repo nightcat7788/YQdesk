@@ -202,6 +202,8 @@ pub async fn run_input_with_gamepad(
     let mut last_seq: u32 = 0;
     let mut stats = InputStats::default();
     let mut receipt_sent = false;
+    let mut last_motion_sample = None;
+    let mut last_echo = None;
     let mut ready = ReadyInput::default();
     // The whole run holds the injector in the drop guard: the two `recv()`
     // awaits below are where a cancellation lands, and the guard is what
@@ -221,8 +223,34 @@ pub async fn run_input_with_gamepad(
             last_seq = last_seq.max(event.seq);
         }
         match injector.inject(&event.kind) {
-            Ok(()) => {
+            Ok(applied) => {
                 stats.injected += 1;
+                // An intentional no-op reached the injector but earns neither
+                // a receipt nor a slot in the input-to-frame sampler.
+                if !applied {
+                    continue;
+                }
+                if matches!(
+                    event.kind,
+                    InputKind::KeyDown { .. }
+                        | InputKind::Text(_)
+                        | InputKind::Wheel { .. }
+                        | InputKind::MouseButton { .. }
+                ) {
+                    let now = crate::clock::monotonic_ns();
+                    // Activity while the monitor is closed must not consume
+                    // the first echo slot when the user opens it.
+                    let due = |t| now.saturating_sub(t) >= 500_000_000;
+                    if last_motion_sample.is_none_or(due) {
+                        session
+                            .last_action_ns
+                            .store(now, std::sync::atomic::Ordering::Relaxed);
+                        last_motion_sample = Some(now);
+                    }
+                    if last_echo.is_none_or(due) && session.try_echo_input(event.t_ns, now) {
+                        last_echo = Some(now);
+                    }
+                }
                 if !receipt_sent
                     && !matches!(
                         event.kind,
@@ -283,7 +311,7 @@ struct ReleaseAllOnDrop {
 
 impl ReleaseAllOnDrop {
     /// Injects one event through the held injector (or gamepad injector).
-    fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
+    fn inject(&mut self, event: &InputKind) -> Result<bool, PlatformError> {
         if let InputKind::GamepadState { pad_index, .. } = event {
             let Some(snap) = GamepadSnapshot::from_input(event) else {
                 return Err(PlatformError::Other(format!(
@@ -291,15 +319,15 @@ impl ReleaseAllOnDrop {
                 )));
             };
             return match self.gamepad.as_mut() {
-                Some(gp) => gp.inject_gamepad(&snap),
-                None => Ok(()),
+                Some(gp) => gp.inject_gamepad(&snap).map(|_| true),
+                None => Ok(false),
             };
         }
         let inj_res = match self.injector.as_mut() {
             // The slot is only emptied by `release_now`, which runs after the
             // loop (or from `Drop`), so it is always `Some` here.
-            Some(injector) => injector.inject(event),
-            None => Ok(()),
+            Some(injector) => injector.inject_for_receipt(event),
+            None => Ok(false),
         };
         if matches!(event, InputKind::ReleaseAll)
             && let Some(gp) = self.gamepad.as_mut()
@@ -510,6 +538,61 @@ mod tests {
             },
         };
         assert!(should_apply(&click, 4));
+    }
+
+    #[tokio::test]
+    async fn empty_input_does_not_consume_the_first_echo_sample() {
+        use crate::protocol::{ControlMessage, FEATURE_INPUT_ECHO, permission};
+        use crate::testutil::{connected_pair_announcing, start_fake_input};
+
+        let (host, client) =
+            connected_pair_announcing(permission::CONTROL, FEATURE_INPUT_ECHO, 0).await;
+        let mut features = host.subscribe_peer_features();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            features.wait_for(|f| f.has(FEATURE_INPUT_ECHO)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut receipts = client.subscribe_control();
+        let (_, task) = start_fake_input(&host);
+        let input = client.open_input().await.unwrap();
+        for (i, kind) in [
+            InputKind::Text(String::new()),
+            InputKind::Wheel {
+                dx: 0,
+                dy: 0,
+                x: 0,
+                y: 0,
+            },
+            InputKind::Text("中".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            input
+                .send(InputEvent {
+                    seq: i as u32 + 1,
+                    t_ns: i as u64 + 1,
+                    kind,
+                })
+                .unwrap();
+        }
+        drop(input);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), receipts.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ControlMessage::InputApplied { sent_ns: 3, .. }
+        ));
+        let stats = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(stats.failed, 0);
     }
 
     struct StubInput;

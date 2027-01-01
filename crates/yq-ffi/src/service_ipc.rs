@@ -2,6 +2,7 @@
 //! reparse-point guards, service-agent lock-screen / user-profile / private-path
 //! security enforcement, and local/remote hardware health + device tag state sync.
 
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -13,7 +14,7 @@ use yq_core::settings::{
 };
 
 use crate::auth_store::{lock_settings_rmw, save_overlay_show};
-use crate::controlled_host::ControlledBridge;
+use crate::controlled_host::{ControlledBridge, PromptAnswer};
 use crate::service_host::{
     program_data_root, service_gnb_dir, service_private_dir, write_preserving_dacl,
 };
@@ -96,6 +97,12 @@ pub struct OwnerAccountSync {
     pub account_auto_trust: bool,
     #[serde(default, alias = "account_require_password")]
     pub account_require_password: bool,
+    #[serde(
+        default,
+        alias = "account_prompt_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account_prompt_only: Option<bool>,
     #[serde(default, alias = "auth_dual")]
     pub auth_dual: bool,
     #[serde(default, alias = "peer_endpoint_ids")]
@@ -112,6 +119,7 @@ impl OwnerAccountSync {
             && self.this_device_bound == other.this_device_bound
             && self.account_auto_trust == other.account_auto_trust
             && self.account_require_password == other.account_require_password
+            && self.account_prompt_only == other.account_prompt_only
             && self.auth_dual == other.auth_dual
             && self.peer_endpoint_ids == other.peer_endpoint_ids
     }
@@ -140,8 +148,19 @@ pub struct OwnerControlFile {
     pub network_route_mode: Option<String>,
     #[serde(default, alias = "account_sync")]
     pub account_sync: Option<OwnerAccountSync>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_reply: Option<OwnerPromptReply>,
     #[serde(default, alias = "updated_unix_ms")]
     pub updated_unix_ms: u64,
+}
+
+/// An explicit, one-shot answer. The agent never accepts persistent trust over IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnerPromptReply {
+    pub request_id: String,
+    pub answer: PromptAnswer,
+    answered_unix_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,25 +243,26 @@ fn is_metadata_reparse_or_symlink(md: &std::fs::Metadata) -> bool {
     }
 }
 
-/// Reads `%ProgramData%\YQdesk\owner_control.json` with a short retry for
-/// concurrent in-place truncation writes.
+/// Hard cap for cross-process IPC JSON reads (`owner_control.json`,
+/// `service_status.json`, `owner_code.json`, `gnb_status.json`).
+pub(crate) const MAX_IPC_JSON_BYTES: u64 = 256 * 1024;
+
+/// Reads `%ProgramData%\YQdesk\owner_control.json` under an OS shared file lock
+/// with a strict byte cap so concurrent in-place writes never cause torn reads.
 pub fn read_owner_control(root: &Path) -> Option<OwnerControlFile> {
     ensure_not_reparse_point(root).ok()?;
     let path = owner_control_path(root);
     ensure_not_reparse_point(&path).ok()?;
-    for attempt in 0..2 {
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => return None,
-        };
-        if let Ok(parsed) = serde_json::from_slice(&bytes) {
-            return Some(parsed);
-        }
-        if attempt == 0 {
-            std::thread::sleep(Duration::from_millis(15));
-        }
+    let file = std::fs::File::open(&path).ok()?;
+    let _ = file.lock_shared();
+    let mut buf = Vec::new();
+    file.take(MAX_IPC_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_IPC_JSON_BYTES {
+        return None;
     }
-    None
+    serde_json::from_slice(&buf).ok()
 }
 
 /// Writes `owner_control.json` in-place via [`write_preserving_dacl`] so the
@@ -254,23 +274,151 @@ pub fn write_owner_control(root: &Path, ctrl: &OwnerControlFile) -> Result<(), S
 }
 
 /// Atomically reads, mutates, stamps `updated_unix_ms`, and writes
-/// `owner_control.json` in-place preserving its DACL.
+/// `owner_control.json` in-place under a cross-process exclusive OS file lock,
+/// preserving its DACL and refusing to wipe existing corrupted/unreadable state.
 pub fn update_owner_control(
     root: &Path,
     mutate: impl FnOnce(&mut OwnerControlFile),
 ) -> Result<OwnerControlFile, String> {
+    update_owner_control_checked(root, true, |control| {
+        mutate(control);
+        Ok(())
+    })
+}
+
+fn update_owner_control_checked(
+    root: &Path,
+    create: bool,
+    mutate: impl FnOnce(&mut OwnerControlFile) -> Result<(), String>,
+) -> Result<OwnerControlFile, String> {
     let _guard = OWNER_CONTROL_RMW_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut current = read_owner_control(root).unwrap_or_default();
-    mutate(&mut current);
+    ensure_not_reparse_point(root)?;
+    let path = owner_control_path(root);
+    ensure_not_reparse_point(&path)?;
+
+    let (mut file, created) = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    {
+        Ok(f) => (f, false),
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("无法创建目录 {}：{err}", parent.display()))?;
+                ensure_not_reparse_point(parent)?;
+            }
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|err| format!("无法打开 {}：{err}", path.display()))?;
+            (f, true)
+        }
+        Err(e) => return Err(format!("无法打开 {}：{e}", path.display())),
+    };
+    file.lock()
+        .map_err(|e| format!("锁定 owner_control.json 失败：{e}"))?;
+
+    let mut buf = Vec::new();
+    (&file)
+        .take(MAX_IPC_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取 owner_control.json 失败：{e}"))?;
+    if buf.len() as u64 > MAX_IPC_JSON_BYTES {
+        return Err("owner_control.json 体积超过安全上限".to_owned());
+    }
+    let mut current = if buf.is_empty() || (created && buf.iter().all(|b| b.is_ascii_whitespace()))
+    {
+        OwnerControlFile::default()
+    } else {
+        serde_json::from_slice::<OwnerControlFile>(&buf)
+            .map_err(|e| format!("解析 owner_control.json 失败，已中止更新以防覆写原配置：{e}"))?
+    };
+
+    mutate(&mut current)?;
     current.updated_unix_ms = unix_ms_now();
-    write_owner_control(root, &current)?;
+    let json = serde_json::to_vec_pretty(&current)
+        .map_err(|e| format!("序列化 owner_control.json 失败：{e}"))?;
+    if json.len() as u64 > MAX_IPC_JSON_BYTES {
+        return Err("owner_control.json 体积超过安全上限".to_owned());
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("重置 owner_control.json 偏移失败：{e}"))?;
+    file.set_len(0)
+        .map_err(|e| format!("截断 owner_control.json 失败：{e}"))?;
+    file.write_all(&json)
+        .map_err(|e| format!("写入 owner_control.json 失败：{e}"))?;
+    file.flush()
+        .map_err(|e| format!("刷新 owner_control.json 失败：{e}"))?;
     Ok(current)
 }
 
+pub(crate) fn record_owner_prompt_reply(
+    root: &Path,
+    request_id: &str,
+    answer: PromptAnswer,
+) -> Result<(), String> {
+    // A prompt may only use the pre-existing installer-protected owner channel.
+    update_owner_control_checked(root, false, |control| {
+        if request_id.trim().is_empty()
+            || control.allow_remote == Some(false)
+            || control
+                .prompt_reply
+                .as_ref()
+                .is_some_and(|r| r.request_id == request_id)
+        {
+            return Err("远程连接请求已失效或已答复".to_owned());
+        }
+        control.prompt_reply = Some(OwnerPromptReply {
+            request_id: request_id.to_owned(),
+            answer,
+            answered_unix_ms: unix_ms_now(),
+        });
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Consume under the same file lock used by GUI writers. A concurrent replacement
+/// belongs to a different poll and must not be erased or applied here.
+pub(crate) fn consume_owner_prompt_reply(
+    root: &Path,
+    reply: &OwnerPromptReply,
+    published_id: Option<&str>,
+    controlled: &ControlledBridge,
+) -> Result<(), String> {
+    let current = update_owner_control_checked(root, false, |control| {
+        if control.prompt_reply.as_ref() != Some(reply) {
+            return Err("远程连接请求已更新".to_owned());
+        }
+        control.prompt_reply = None;
+        Ok(())
+    })?;
+    if current.allow_remote == Some(false)
+        || reply.request_id.trim().is_empty()
+        || Some(reply.request_id.as_str()) != published_id
+        || unix_ms_now()
+            .checked_sub(reply.answered_unix_ms)
+            .is_none_or(|age| age > crate::service_host::STATUS_FRESHNESS_MS)
+    {
+        return Err("远程连接请求已失效".to_owned());
+    }
+    // The active host also checks its pending request ID and consumes a oneshot.
+    controlled.answer_prompt(&reply.request_id, reply.answer, false)
+}
+
 pub fn record_owner_allow_remote(root: &Path, allow: bool) -> Result<OwnerControlFile, String> {
-    update_owner_control(root, |c| c.allow_remote = Some(allow))
+    update_owner_control(root, |c| {
+        c.allow_remote = Some(allow);
+        if !allow {
+            c.prompt_reply = None;
+        }
+    })
 }
 
 pub fn record_owner_overlay_show(root: &Path, show: bool) -> Result<OwnerControlFile, String> {
@@ -280,6 +428,7 @@ pub fn record_owner_overlay_show(root: &Path, show: bool) -> Result<OwnerControl
 pub fn record_owner_disconnect(root: &Path) -> Result<OwnerControlFile, String> {
     update_owner_control(root, |c| {
         c.disconnect_seq = c.disconnect_seq.saturating_add(1);
+        c.prompt_reply = None;
     })
 }
 
@@ -287,6 +436,7 @@ pub fn record_owner_logout(root: &Path) -> Result<OwnerControlFile, String> {
     update_owner_control(root, |c| {
         c.logout_seq = c.logout_seq.saturating_add(1);
         c.account_sync = None;
+        c.prompt_reply = None;
         if c.gnb.as_ref().is_some_and(|spec| spec.mode == "account") {
             c.gnb_bindings = None;
         }
@@ -389,6 +539,7 @@ pub fn sync_owner_account_from_user_dir(user_data_dir: &Path, status_root: &Path
         this_device_bound,
         account_auto_trust: settings.account_auto_trust,
         account_require_password: settings.account_require_password,
+        account_prompt_only: settings.account_prompt_only,
         auth_dual: settings.auth_dual,
         peer_endpoint_ids: peer_ids,
     };
@@ -549,6 +700,7 @@ pub fn apply_owner_control_actions(
         controlled.reload_presence();
     }
     if let Some(ref sync) = actions.account_sync {
+        let account_prompt_only = sync.account_prompt_only.unwrap_or(sync.auth_dual);
         {
             let _rmw = lock_settings_rmw();
             if let Ok(store) = SettingsStore::open(private_dir) {
@@ -570,6 +722,10 @@ pub fn apply_owner_control_actions(
                 }
                 if settings.account_require_password != sync.account_require_password {
                     settings.account_require_password = sync.account_require_password;
+                    changed = true;
+                }
+                if settings.account_prompt_only != Some(account_prompt_only) {
+                    settings.account_prompt_only = Some(account_prompt_only);
                     changed = true;
                 }
                 if settings.auth_dual != sync.auth_dual {
@@ -624,6 +780,7 @@ pub fn apply_owner_control_actions(
                 s.registration_code = sync.registration_code.clone();
             }
             s.security.auth_dual = sync.auth_dual;
+            s.security.account_prompt_only = account_prompt_only;
         });
         crate::account_host::sync_account_state_from_disk(private_dir, state);
         controlled.reload_presence();
@@ -1221,7 +1378,6 @@ pub fn cache_remote_health_and_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use tokio::sync::{mpsc, watch};
     use yq_core::settings::AccountSessionFile;
 
@@ -1233,14 +1389,12 @@ mod tests {
     ) {
         let (allow_tx, allow_rx) = watch::channel(true);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (prompt_tx, _prompt_rx) = mpsc::channel(1);
         let (presence_reload_tx, presence_reload_rx) = watch::channel(0u64);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let bridge = ControlledBridge {
             allow_tx,
             cmd_tx,
-            prompt_tx,
-            prompt_trust: Arc::new(AtomicBool::new(false)),
+            pending_prompt: Default::default(),
             presence_reload_tx,
             shutdown_tx,
             host_task: Mutex::new(None),
@@ -1248,6 +1402,81 @@ mod tests {
             overlay: None,
         };
         (bridge, allow_rx, cmd_rx, presence_reload_rx)
+    }
+
+    #[test]
+    fn prompt_reply_is_bound_to_one_pending_request_and_never_grants_trust() {
+        use crate::controlled_host::PendingPrompt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (controlled, ..) = dummy_controlled_bridge();
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        *controlled.pending_prompt.lock().unwrap() = Some(PendingPrompt {
+            request_id: "current".to_owned(),
+            reply,
+        });
+        assert!(record_owner_prompt_reply(root, "current", PromptAnswer::Control).is_err());
+        write_owner_control(root, &OwnerControlFile::default()).unwrap();
+        record_owner_prompt_reply(root, "old", PromptAnswer::Control).unwrap();
+        let old = read_owner_control(root).unwrap().prompt_reply.unwrap();
+        assert!(consume_owner_prompt_reply(root, &old, Some("current"), &controlled).is_err());
+        assert!(read_owner_control(root).unwrap().prompt_reply.is_none());
+        assert!(rx.try_recv().is_err());
+
+        record_owner_prompt_reply(root, "current", PromptAnswer::View).unwrap();
+        assert!(record_owner_prompt_reply(root, "current", PromptAnswer::Control).is_err());
+        // A delayed reader cannot erase a newer answer or unrelated owner changes.
+        record_owner_overlay_show(root, false).unwrap();
+        assert!(consume_owner_prompt_reply(root, &old, Some("old"), &controlled).is_err());
+        let answer = read_owner_control(root).unwrap().prompt_reply.unwrap();
+        consume_owner_prompt_reply(root, &answer, Some("current"), &controlled).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), (PromptAnswer::View, false));
+        let saved = read_owner_control(root).unwrap();
+        assert!(saved.prompt_reply.is_none());
+        assert_eq!(saved.overlay_show, Some(false));
+        assert!(consume_owner_prompt_reply(root, &answer, Some("current"), &controlled).is_err());
+
+        // A replay with an otherwise valid timestamp cannot answer a new request.
+        let (reply, mut next) = tokio::sync::oneshot::channel();
+        *controlled.pending_prompt.lock().unwrap() = Some(PendingPrompt {
+            request_id: "next".to_owned(),
+            reply,
+        });
+        update_owner_control(root, |c| c.prompt_reply = Some(answer.clone())).unwrap();
+        assert!(consume_owner_prompt_reply(root, &answer, Some("current"), &controlled).is_err());
+        assert!(next.try_recv().is_err());
+        let expired = OwnerPromptReply {
+            request_id: "next".to_owned(),
+            answer: PromptAnswer::Control,
+            answered_unix_ms: 1,
+        };
+        update_owner_control(root, |c| c.prompt_reply = Some(expired.clone())).unwrap();
+        assert!(consume_owner_prompt_reply(root, &expired, Some("next"), &controlled).is_err());
+        assert!(next.try_recv().is_err());
+        record_owner_prompt_reply(root, "next", PromptAnswer::Reject).unwrap();
+        let reject = read_owner_control(root).unwrap().prompt_reply.unwrap();
+        consume_owner_prompt_reply(root, &reject, Some("next"), &controlled).unwrap();
+        assert_eq!(next.try_recv().unwrap(), (PromptAnswer::Reject, false));
+    }
+
+    #[test]
+    fn owner_revocation_withdraws_unconsumed_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_owner_control(root, &OwnerControlFile::default()).unwrap();
+        for revoke in [record_owner_disconnect, record_owner_logout] {
+            record_owner_prompt_reply(root, "request", PromptAnswer::Control).unwrap();
+            assert!(revoke(root).unwrap().prompt_reply.is_none());
+        }
+        record_owner_prompt_reply(root, "request", PromptAnswer::Control).unwrap();
+        assert!(
+            record_owner_allow_remote(root, false)
+                .unwrap()
+                .prompt_reply
+                .is_none()
+        );
+        assert!(record_owner_prompt_reply(root, "request", PromptAnswer::Control).is_err());
     }
 
     #[test]
@@ -1479,7 +1708,7 @@ mod tests {
                 server_url: "https://desktop.homedns.net".to_owned(),
                 username: "nightcat".to_owned(),
                 session_token: "tok-nightcat".to_owned(),
-                expires_unix_ms: 9_999_999_999,
+                expires_unix_ms: u64::MAX / 2,
                 device_bound: true,
             })
             .unwrap();
@@ -1519,5 +1748,48 @@ mod tests {
         assert!(snap.account.this_device_bound);
         assert_eq!(snap.account.peer_count, 1);
         assert!(*reload_rx.borrow_and_update() > 0);
+    }
+
+    #[test]
+    fn owner_sync_migrates_and_tracks_same_account_prompt_independently() {
+        let root = tempfile::tempdir().unwrap();
+        let user_dir = tempfile::tempdir().unwrap();
+        let private_dir = service_private_dir(root.path());
+        write_owner_control(root.path(), &OwnerControlFile::default()).unwrap();
+        let gui = SettingsStore::open(user_dir.path()).unwrap();
+        let service = SettingsStore::open(&private_dir).unwrap();
+        let state = Arc::new(AppState::default());
+        let (controlled, _allow_rx, _cmd_rx, _reload_rx) = dummy_controlled_bridge();
+        let mut tracker = OwnerControlTracker::from_initial(None, true, true);
+        let mut settings = gui.load().unwrap();
+        settings.auth_dual = true;
+        for (choice, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+            settings.account_prompt_only = choice;
+            gui.save(&settings).unwrap();
+            sync_owner_account_from_user_dir(user_dir.path(), root.path());
+            let ctrl = read_owner_control(root.path()).unwrap();
+            let actions = tracker.diff(&ctrl);
+            assert_eq!(
+                actions.account_sync.as_ref().unwrap().account_prompt_only,
+                choice
+            );
+            apply_owner_control_actions(&actions, &private_dir, &state, &controlled);
+            let saved = service.load().unwrap();
+            assert!(saved.auth_dual);
+            assert_eq!(saved.account_prompt_only, Some(expected));
+            assert_eq!(state.snapshot().security.account_prompt_only, expected);
+        }
+    }
+
+    #[test]
+    fn update_owner_control_refuses_to_wipe_corrupted_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(owner_control_path(root.path()), b"{corrupted-json").unwrap();
+        let err = record_owner_allow_remote(root.path(), false).unwrap_err();
+        assert!(err.contains("已中止更新"), "unexpected err: {err}");
+        assert_eq!(
+            std::fs::read_to_string(owner_control_path(root.path())).unwrap(),
+            "{corrupted-json"
+        );
     }
 }

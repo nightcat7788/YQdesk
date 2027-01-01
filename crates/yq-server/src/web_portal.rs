@@ -692,6 +692,29 @@ fn spawn_session_pump(
         let mut needs_keyframe = false;
         let mut last_kf_req_at: Option<Instant> = None;
         let mut audio_handle: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
+        let (frame_tx, mut frame_rx) =
+            tokio::sync::mpsc::channel::<Result<(yq_core::protocol::FrameHeader, Vec<u8>), ()>>(2);
+        let reader_ctrl = Arc::clone(&controller);
+        let frame_reader = tokio::spawn(async move {
+            loop {
+                let Ok(Some(stream)) = reader_ctrl.next_frame_stream().await else {
+                    break;
+                };
+                let header = stream.header.clone();
+                let budget = if header.is_keyframe() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(120)
+                };
+                let item = match stream.read_payload(Instant::now() + budget).await {
+                    Ok(data) => Ok((header, data)),
+                    Err(_) => Err(()),
+                };
+                if frame_tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
 
         loop {
             if *closed_rx.borrow() {
@@ -807,20 +830,14 @@ fn spawn_session_pump(
                         );
                     }
                 }
-                frame_res = controller.next_frame_stream() => {
-                    let Some(stream) = frame_res.ok().flatten() else {
+                frame_res = frame_rx.recv() => {
+                    let Some(outcome) = frame_res else {
                         let _ = registry.remove(&session.session_id);
                         session.shutdown_transport("视频传输连接已结束").await;
                         break;
                     };
-                    let header = stream.header.clone();
-                    let budget = if header.is_keyframe() {
-                        Duration::from_secs(2)
-                    } else {
-                        Duration::from_millis(120)
-                    };
-                    match stream.read_payload(Instant::now() + budget).await {
-                        Ok(data) => {
+                    match outcome {
+                        Ok((header, data)) => {
                             received_frames += 1;
                             completed_bytes += data.len() as u64;
                             last_seq = header.seq;
@@ -855,13 +872,14 @@ fn spawn_session_pump(
                                 needs_keyframe = true;
                             }
                         }
-                        Err(_) => {
+                        Err(()) => {
                             needs_keyframe = true;
                         }
                     }
                 }
             }
         }
+        frame_reader.abort();
         if let Some((handle, _tx)) = audio_handle.take() {
             handle.stop();
         }

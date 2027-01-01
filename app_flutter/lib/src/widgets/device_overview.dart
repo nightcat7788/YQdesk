@@ -7,15 +7,26 @@ import '../models/device_directory.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import 'device_cover.dart';
+import 'device_link_artwork.dart';
 
 IconData devicePlatformIcon(String platform) {
   final os = platform.toLowerCase();
-  if (os.contains('mac')) return Icons.laptop_mac_rounded;
-  if (os.contains('linux')) return Icons.terminal_rounded;
-  if (os.contains('android')) return Icons.phone_android_rounded;
-  if (os.contains('ios')) return Icons.phone_iphone_rounded;
-  return Icons.desktop_windows_rounded;
+  if (os.startsWith('win')) return Icons.window;
+  if (isMacPlatform(os)) return Icons.apple;
+  if (os.contains('linux')) return Icons.terminal_outlined;
+  if (os.contains('android')) return Icons.android_outlined;
+  if (os.contains('ios')) return Icons.phone_iphone_outlined;
+  return Icons.desktop_windows_outlined;
 }
+
+String devicePlatformLabel(String platform) => switch (platform.toLowerCase()) {
+  'windows' => 'Windows',
+  'linux' => 'Linux',
+  'android' => 'Android',
+  'ios' => 'iOS',
+  '' => '桌面设备',
+  _ => DeviceAccess.platformLabel(platform),
+};
 
 class DeviceSidebarList extends StatelessWidget {
   const DeviceSidebarList({
@@ -23,117 +34,169 @@ class DeviceSidebarList extends StatelessWidget {
     required this.index,
     required this.selected,
     required this.onSelect,
+    this.query = '',
   });
 
   final DeviceListIndex index;
   final YqDeviceItem? selected;
   final ValueChanged<YqDeviceItem?> onSelect;
+  final String query;
 
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final rows = index.desktopRows;
-    return Padding(
-      padding: const EdgeInsets.only(left: 10, bottom: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (rows.isNotEmpty)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 224),
-              child: ListView.builder(
-                key: const Key('sidebar_desktop_devices'),
-                padding: EdgeInsets.zero,
-                primary: false,
-                shrinkWrap: true,
-                itemCount: rows.length,
-                itemBuilder: (context, i) {
-                  final d = rows[i];
-                  final name = index.directory.access(d).displayName;
-                  final active = d == selected;
-                  return Semantics(
-                    selected: active,
-                    button: true,
-                    label: '在线',
-                    child: Material(
-                      color: active ? p.navActiveBg : Colors.transparent,
-                      borderRadius: BorderRadius.circular(9),
-                      child: InkWell(
-                        key: Key('sidebar_device_${d.id}'),
-                        borderRadius: BorderRadius.circular(9),
-                        onTap: () => onSelect(d),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 9,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            children: [
-                              const Icon(
-                                Icons.circle,
-                                size: 7,
-                                color: YqTheme.emerald,
-                              ),
-                              const SizedBox(width: 9),
-                              Icon(
-                                devicePlatformIcon(d.platform),
-                                size: 18,
-                                color: p.navActiveFg,
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Tooltip(
-                                  message: name,
-                                  child: RichText(
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    textScaler: MediaQuery.textScalerOf(
-                                      context,
+    final term = query.trim().toLowerCase();
+    final id = connectionTargetKey(term);
+    final rows = term.isEmpty
+        ? index.desktopRows
+        : index.desktopRows
+              .where(
+                (d) =>
+                    d.connectionName.toLowerCase().contains(term) ||
+                    d.remoteDisplayName.toLowerCase().contains(term) ||
+                    connectionTargetKey(d.id).toLowerCase().contains(id),
+              )
+              .toList(growable: false);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextButton(
+          key: const Key('sidebar_all_devices'),
+          style: TextButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            foregroundColor: p.textSecondary,
+            minimumSize: const Size(0, 34),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          onPressed: () => onSelect(null),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '全部设备 (${index.rows.length})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const Icon(Icons.folder_open_outlined, size: 16),
+            ],
+          ),
+        ),
+        if (rows.isNotEmpty)
+          Expanded(
+            child: ListView.builder(
+              key: const Key('sidebar_desktop_devices'),
+              padding: EdgeInsets.zero,
+              primary: false,
+              itemCount: rows.length,
+              itemBuilder: (context, i) {
+                final d = rows[i];
+                final access = index.directory.access(d);
+                final name = access.displayName;
+                final active = d == selected;
+                Widget line(
+                  String text,
+                  double size,
+                  Color color,
+                  FontWeight weight,
+                ) => RichText(
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textScaler: MediaQuery.textScalerOf(context),
+                  text: TextSpan(
+                    text: text,
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      fontSize: size,
+                      color: color,
+                      fontWeight: weight,
+                    ),
+                  ),
+                );
+                return Semantics(
+                  selected: active,
+                  button: true,
+                  child: Material(
+                    color: active ? p.navActiveBg : Colors.transparent,
+                    borderRadius: BorderRadius.circular(8),
+                    child: InkWell(
+                      key: Key('sidebar_device_${d.id}'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: () => onSelect(d),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              devicePlatformIcon(d.platform),
+                              size: 21,
+                              color: p.navActiveFg,
+                            ),
+                            const SizedBox(width: 13),
+                            Expanded(
+                              child: Tooltip(
+                                message: name,
+                                excludeFromSemantics: true,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    line(
+                                      name,
+                                      13.5,
+                                      p.textPrimary,
+                                      active
+                                          ? FontWeight.w700
+                                          : FontWeight.w600,
                                     ),
-                                    text: TextSpan(
-                                      text: name,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodyMedium
-                                          ?.copyWith(
-                                            fontWeight: active
-                                                ? FontWeight.w700
-                                                : FontWeight.w500,
-                                            color: active
-                                                ? p.navActiveFg
-                                                : p.textPrimary,
+                                    const SizedBox(height: 2),
+                                    Row(
+                                      children: [
+                                        const Icon(
+                                          Icons.circle,
+                                          size: 7,
+                                          color: YqTheme.emerald,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Expanded(
+                                          child: line(
+                                            '在线 · ${access.routeLabel}',
+                                            11.5,
+                                            p.textSecondary,
+                                            FontWeight.w400,
                                           ),
+                                        ),
+                                      ],
                                     ),
-                                  ),
+                                  ],
                                 ),
                               ),
-                              if (d.controlled)
-                                Icon(
-                                  Icons.cast_connected_rounded,
-                                  size: 15,
-                                  color: p.navActiveFg,
-                                ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                  );
-                },
+                  ),
+                );
+              },
+            ),
+          )
+        else
+          Flexible(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Text(
+                term.isEmpty ? '暂无在线桌面' : '没有匹配的在线桌面',
+                style: TextStyle(color: p.textMuted, fontSize: 12),
               ),
             ),
-          TextButton.icon(
-            key: const Key('sidebar_all_devices'),
-            style: TextButton.styleFrom(
-              alignment: Alignment.centerLeft,
-              foregroundColor: p.textSecondary,
-            ),
-            onPressed: () => onSelect(null),
-            icon: const Icon(Icons.grid_view_rounded, size: 17),
-            label: const Text('全部设备'),
           ),
-        ],
-      ),
+      ],
     );
   }
 }
@@ -144,6 +207,8 @@ class DeviceOverview extends StatelessWidget {
   const DeviceOverview({
     super.key,
     required this.access,
+    this.hasWindow = false,
+    this.onShowWindow,
     required this.onBack,
     required this.onEnter,
     required this.onPreview,
@@ -156,6 +221,8 @@ class DeviceOverview extends StatelessWidget {
   });
 
   final DeviceAccess access;
+  final bool hasWindow;
+  final VoidCallback? onShowWindow;
   final VoidCallback onBack, onEnter, onPreview, onFiles, onTerminal;
   final VoidCallback onCopyId, onWake, onEditTags, onRename;
 
@@ -163,32 +230,33 @@ class DeviceOverview extends StatelessWidget {
   Widget build(BuildContext context) {
     final d = access.device;
     final p = YqTheme.paletteOf(context);
-    final wake = !d.online && d.mac.isNotEmpty;
-    final platform = switch (d.platform.toLowerCase()) {
-      'windows' => 'Windows',
-      'linux' => 'Linux',
-      'android' => 'Android',
-      'ios' => 'iOS',
-      '' => '桌面设备',
-      _ => DeviceAccess.platformLabel(d.platform),
-    };
+    final wake = onShowWindow == null && !d.online && d.mac.isNotEmpty;
+    final enter =
+        onShowWindow ??
+        (wake
+            ? onWake
+            : hasWindow
+            ? null
+            : onEnter);
+    final platform = devicePlatformLabel(d.platform);
+    final hostname = access.displayHostname;
     return _Overview(
       name: access.displayName,
       status: !d.online
           ? '离线'
-          : d.controlled
-          ? '远控中'
+          : access.canDesktop && onShowWindow == null
+          ? '在线 · ${access.routeLabel}'
           : '在线',
       online: d.online,
-      leading: TextButton.icon(
+      leading: IconButton(
         key: const Key('device_back_to_all'),
+        tooltip: '全部设备',
         onPressed: onBack,
-        icon: const Icon(Icons.arrow_back_rounded, size: 18),
-        label: const Text('全部设备'),
+        icon: const Icon(Icons.arrow_back_rounded, size: 20),
       ),
       trailing: PopupMenuButton<VoidCallback>(
         tooltip: '更多操作',
-        icon: const Icon(Icons.more_vert_rounded),
+        icon: const Icon(Icons.more_horiz_rounded),
         onSelected: (callback) => callback(),
         itemBuilder: (_) => [
           if (!d.id.startsWith('lan:'))
@@ -198,122 +266,70 @@ class DeviceOverview extends StatelessWidget {
           PopupMenuItem(value: onEditTags, child: const Text('编辑标签')),
         ],
       ),
-      media: AspectRatio(
-        aspectRatio: MediaQuery.sizeOf(context).width < 900 ? 1.75 : 2.45,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            DeviceCover(platform: d.platform, deviceId: d.id),
-            DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.transparent,
-                    Colors.black.withAlpha(d.online ? 94 : 165),
-                  ],
-                ),
+      media: DeviceCover(platform: d.platform, deviceId: d.id),
+      mediaLabel: '$platform · 默认封面',
+      mediaIcon: devicePlatformIcon(d.platform),
+      primary: access.canDesktop || wake || onShowWindow != null
+          ? FilledButton.icon(
+              key: const Key('device_enter'),
+              onPressed: enter,
+              icon: Icon(
+                wake
+                    ? Icons.power_settings_new_rounded
+                    : devicePlatformIcon(d.platform),
+                size: 17,
+              ),
+              label: Text(
+                onShowWindow != null
+                    ? '显示远控窗口'
+                    : wake
+                    ? '唤醒设备'
+                    : DeviceAccess.macViewOnly
+                    ? '观看桌面'
+                    : access.needsMacHandshake
+                    ? '尝试进入桌面'
+                    : '进入桌面',
+              ),
+            )
+          : Text(
+              access.desktopUnavailable ?? '暂时无法连接',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: p.textSecondary,
+                fontWeight: FontWeight.w600,
               ),
             ),
-            Positioned(
-              left: 16,
-              top: 14,
-              child: _MediaLabel(
-                icon: devicePlatformIcon(d.platform),
-                text: '$platform · 默认封面',
-              ),
-            ),
-            Align(
-              alignment: const Alignment(0, .60),
-              child: access.canDesktop || wake
-                  ? FilledButton.icon(
-                      key: const Key('device_enter'),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Colors.white,
-                        foregroundColor: const Color(0xff172e50),
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 15,
-                          horizontal: 26,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      onPressed: wake ? onWake : onEnter,
-                      iconAlignment: IconAlignment.end,
-                      icon: Icon(
-                        wake
-                            ? Icons.power_settings_new_rounded
-                            : Icons.arrow_forward_rounded,
-                        size: 19,
-                      ),
-                      label: Text(
-                        wake
-                            ? '唤醒设备'
-                            : DeviceAccess.macViewOnly
-                            ? '观看桌面'
-                            : access.needsMacHandshake
-                            ? '尝试进入桌面'
-                            : '进入桌面',
-                      ),
-                    )
-                  : Text(
-                      access.desktopUnavailable ?? '暂时无法连接',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-            ),
-          ],
-        ),
-      ),
       actions: [
         _Action(
           'device_preview',
           '桌面预览',
           Icons.visibility_outlined,
-          access.canDesktop ? onPreview : null,
+          access.canDesktop && !hasWindow ? onPreview : null,
         ),
         _Action(
           'device_overview_files',
           '文件传输',
           Icons.folder_open_rounded,
-          access.canConnect ? onFiles : null,
+          access.canConnect && !hasWindow ? onFiles : null,
         ),
         _Action(
           'device_overview_terminal',
           '终端',
           Icons.terminal_rounded,
-          access.canConnect ? onTerminal : null,
+          access.canConnect && !hasWindow ? onTerminal : null,
         ),
       ],
-      footer: Wrap(
-        spacing: 20,
-        runSpacing: 10,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          if (!d.id.startsWith('lan:'))
-            TextButton.icon(
-              onPressed: onCopyId,
-              icon: const Icon(Icons.copy_rounded, size: 15),
-              label: Text('ID  ${formatGroupedDeviceId(d.id)}'),
-            ),
-          if (access.lan)
-            Text('局域网  ${d.lanIp}', style: TextStyle(color: p.textSecondary)),
-          if (access.gnbIp.isNotEmpty)
-            Text(
-              '${access.gnbLabel}  ${access.gnbIp}',
-              style: TextStyle(color: p.textSecondary),
-            ),
-          if (d.tags.isNotEmpty)
-            Text(
-              d.tags.join('  ·  '),
-              style: TextStyle(color: p.textSecondary),
-            ),
-        ],
-      ),
+      info: [
+        _Info('系统', platform),
+        if (!d.id.startsWith('lan:'))
+          _Info('设备 ID', formatGroupedDeviceId(d.id), onCopyId),
+        if (hostname.isNotEmpty) _Info('主机名', hostname),
+        if (d.accountBound) const _Info('账号绑定', '同账号'),
+        if (access.lan && d.lanIp.isNotEmpty) _Info('局域网', d.lanIp),
+        if (access.gnbIp.isNotEmpty) _Info(access.gnbLabel, access.gnbIp),
+        if (d.mac.isNotEmpty) _Info('网卡 MAC', d.mac),
+        if (d.tags.isNotEmpty) _Info('标签', d.tags.join(' · ')),
+      ],
     );
   }
 }
@@ -362,99 +378,67 @@ class LiveDeviceOverview extends StatelessWidget {
       body: SafeArea(
         child: _Overview(
           name: session.peerLabel.isEmpty ? '远程桌面' : session.peerLabel,
-          status: '已连接',
+          status: session.desktopReadOnly ? '仅观看 · 桌面预览' : '远控中 · 桌面预览',
           online: true,
-          leading: Row(
+          mediaRatio: mountTexture ? session.width / session.height : 16 / 9,
+          mediaLabel: ready ? '实时画面' : null,
+          media: Stack(
+            fit: StackFit.expand,
             children: [
-              Icon(
-                Icons.cast_connected_rounded,
-                color: p.navActiveFg,
-                size: 19,
-              ),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Text(
-                  session.desktopReadOnly ? '仅观看 · 桌面预览' : '远控中 · 桌面预览',
-                  style: TextStyle(
-                    color: p.navActiveFg,
-                    fontWeight: FontWeight.w600,
+              if (mountTexture)
+                IgnorePointer(
+                  child: Texture(
+                    key: const Key('device_live_texture'),
+                    textureId: textureId!,
+                    filterQuality: FilterQuality.medium,
                   ),
                 ),
-              ),
-            ],
-          ),
-          trailing: OutlinedButton(
-            key: const Key('device_disconnect'),
-            onPressed: onDisconnect,
-            child: const Text('断开连接'),
-          ),
-          media: LayoutBuilder(
-            builder: (context, constraints) {
-              final ratio = mountTexture
-                  ? session.width / session.height
-                  : 16 / 9;
-              return SizedBox(
-                height: math.min(
-                  constraints.maxWidth / ratio,
-                  MediaQuery.sizeOf(context).height * .58,
-                ),
-                child: ColoredBox(
-                  color: const Color(0xff0b1421),
-                  child: Stack(
-                    alignment: Alignment.center,
+              if (!ready)
+                ColoredBox(
+                  color: p.cardBg,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      if (mountTexture)
-                        IgnorePointer(
-                          child: AspectRatio(
-                            aspectRatio: ratio,
-                            child: Texture(
-                              key: const Key('device_live_texture'),
-                              textureId: textureId!,
-                              filterQuality: FilterQuality.medium,
-                            ),
-                          ),
+                      Flexible(
+                        child: Text(
+                          session.notice.startsWith('画面恢复失败')
+                              ? session.notice
+                              : textureId == null && hasFrame
+                              ? '当前无法显示桌面画面'
+                              : '等待桌面画面…',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: p.textSecondary),
                         ),
-                      if (!ready)
-                        Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              session.notice.startsWith('画面恢复失败')
-                                  ? session.notice
-                                  : textureId == null && hasFrame
-                                  ? '当前无法显示桌面画面'
-                                  : '等待桌面画面…',
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(color: Colors.white70),
-                            ),
-                            if (onRetry != null)
-                              TextButton(
-                                key: const Key('retry_desktop_video'),
-                                onPressed: onRetry,
-                                child: const Text('重试画面'),
-                              ),
-                          ],
-                        ),
-                      if (ready)
-                        const Positioned(
-                          left: 14,
-                          top: 14,
-                          child: _MediaLabel(icon: Icons.circle, text: '实时画面'),
+                      ),
+                      if (onRetry != null)
+                        TextButton(
+                          key: const Key('retry_desktop_video'),
+                          onPressed: onRetry,
+                          child: const Text('重试画面'),
                         ),
                     ],
                   ),
                 ),
-              );
-            },
+            ],
+          ),
+          primary: FilledButton.icon(
+            key: const Key('device_enter'),
+            onPressed: onEnter,
+            icon: const Icon(Icons.open_in_full_rounded, size: 17),
+            label: Text(session.desktopReadOnly ? '进入观看' : '显示远控窗口'),
+          ),
+          disconnect: TextButton.icon(
+            key: const Key('device_disconnect'),
+            onPressed: onDisconnect,
+            style: TextButton.styleFrom(
+              foregroundColor: p.errorFg,
+              backgroundColor: p.errorBg,
+            ),
+            icon: const Icon(Icons.link_off_rounded, size: 17),
+            label: const Text('断开连接'),
           ),
           actions: [
-            _Action(
-              'device_enter',
-              session.desktopReadOnly ? '进入观看' : '显示远控窗口',
-              Icons.open_in_full_rounded,
-              onEnter,
-            ),
             if (onFiles != null)
               _Action(
                 'device_overview_files',
@@ -477,15 +461,12 @@ class LiveDeviceOverview extends StatelessWidget {
                 onPortForward,
               ),
           ],
-          footer: Text(
-            [
-              session.resolvedLinkLabel,
-              if (ready) '${session.width} × ${session.height}',
-              if (session.fps > 0) '${session.fps} fps',
-              if (session.rttMs > 0) '${session.rttMs} ms',
-            ].join('    ·    '),
-            style: TextStyle(color: p.textSecondary),
-          ),
+          info: [
+            _Info('连接方式', session.resolvedLinkLabel),
+            if (ready) _Info('分辨率', '${session.width} × ${session.height}'),
+            if (session.fps > 0) _Info('帧率', '${session.fps} fps'),
+            if (session.rttMs > 0) _Info('往返延迟', '${session.rttMs} ms'),
+          ],
         ),
       ),
     );
@@ -497,138 +478,279 @@ class _Overview extends StatelessWidget {
     required this.name,
     required this.status,
     required this.online,
-    required this.leading,
-    required this.trailing,
+    this.leading,
+    this.trailing,
     required this.media,
+    this.mediaRatio = 16 / 9,
+    this.mediaLabel,
+    this.mediaIcon = Icons.circle,
+    required this.primary,
+    this.disconnect,
     required this.actions,
-    required this.footer,
+    required this.info,
   });
+
   final String name, status;
   final bool online;
-  final Widget leading, trailing, media, footer;
+  final Widget? leading, trailing, disconnect;
+  final Widget media, primary;
+  final double mediaRatio;
+  final String? mediaLabel;
+  final IconData mediaIcon;
   final List<_Action> actions;
+  final List<_Info> info;
 
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    return LayoutBuilder(
-      builder: (context, bounds) {
-        final small = bounds.maxWidth < 620;
-        final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-        return SingleChildScrollView(
-          padding: EdgeInsets.symmetric(
-            horizontal: small ? 14 : 36,
-            vertical: small ? 12 : 25,
-          ),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1040),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Align(alignment: Alignment.centerLeft, child: leading),
-                  const SizedBox(height: 12),
-                  Row(
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final small = MediaQuery.sizeOf(context).width < YqTheme.desktopBreakpoint;
+    return SingleChildScrollView(
+      padding: EdgeInsets.symmetric(
+        horizontal: small ? 14 : 36,
+        vertical: small ? 14 : 32,
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1040),
+          child: LayoutBuilder(
+            builder: (context, bounds) {
+              final width = bounds.maxWidth;
+              final split = width >= 620 * scale;
+              final inset = split ? 16.0 : 10.0;
+              final panelWidth = split
+                  ? math.max(224 * scale, width * .30)
+                  : 0.0;
+              final previewHeight =
+                  ((width - panelWidth - 2 * inset) / mediaRatio + 2 * inset)
+                      .clamp(split ? 240.0 : 150.0, split ? 350.0 : 320.0);
+              final preview = ColoredBox(
+                color: p.cardSubtleBg,
+                child: CustomPaint(
+                  painter: DeviceDotPattern(p.textPrimary),
+                  child: Stack(
                     children: [
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: online ? p.okBg : p.cardSubtleBg,
-                          borderRadius: BorderRadius.circular(30),
-                          border: Border.all(
-                            color: online ? p.okBorder : p.border,
-                          ),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            vertical: 6,
-                            horizontal: 10,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.circle,
-                                size: 8,
-                                color: online ? YqTheme.emerald : p.textMuted,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                status,
-                                style: TextStyle(
-                                  color: online ? p.okFg : p.textSecondary,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
+                      Padding(
+                        padding: EdgeInsets.all(inset),
+                        child: Center(
+                          child: AspectRatio(
+                            aspectRatio: mediaRatio,
+                            child: media,
                           ),
                         ),
                       ),
-                      const SizedBox(width: 13),
-                      Expanded(
-                        child: Text(
-                          name,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: small ? 21 : 29,
-                            fontWeight: FontWeight.w700,
-                            color: p.textPrimary,
+                      if (mediaLabel != null)
+                        Positioned(
+                          left: 12,
+                          bottom: 12,
+                          right: 12,
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: _MediaLabel(
+                              icon: mediaIcon,
+                              text: mediaLabel!,
+                            ),
                           ),
                         ),
-                      ),
-                      trailing,
                     ],
                   ),
-                  SizedBox(height: small ? 14 : 24),
+                ),
+              );
+              final controls = Container(
+                alignment: Alignment.center,
+                constraints: BoxConstraints(
+                  minHeight: split ? previewHeight : 0,
+                ),
+                decoration: BoxDecoration(
+                  border: split
+                      ? Border(left: BorderSide(color: p.border))
+                      : Border(top: BorderSide(color: p.border)),
+                ),
+                padding: EdgeInsets.all(split ? 22 : 14),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 42),
+                      child: primary,
+                    ),
+                    if (disconnect != null) ...[
+                      const SizedBox(height: 5),
+                      disconnect!,
+                    ],
+                    if (actions.isNotEmpty)
+                      Divider(height: 26, color: p.border),
+                    ...actions,
+                  ],
+                ),
+              );
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      ?leading,
+                      Expanded(
+                        child: Wrap(
+                          spacing: 13,
+                          runSpacing: 5,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              name,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: small ? 21 : 27,
+                                fontWeight: FontWeight.w700,
+                                color: p.textPrimary,
+                              ),
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.circle,
+                                  size: 7,
+                                  color: online ? YqTheme.emerald : p.textMuted,
+                                ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    status,
+                                    style: TextStyle(
+                                      color: p.textSecondary,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      ?trailing,
+                    ],
+                  ),
+                  SizedBox(height: small ? 14 : 22),
                   Container(
                     clipBehavior: Clip.antiAlias,
                     decoration: BoxDecoration(
                       color: p.cardBg,
-                      borderRadius: BorderRadius.circular(15),
+                      borderRadius: BorderRadius.circular(13),
                       border: Border.all(color: p.border),
-                      boxShadow: [
-                        BoxShadow(
-                          color: p.cardShadow,
-                          blurRadius: 18,
-                          offset: const Offset(0, 6),
-                        ),
-                      ],
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        media,
-                        LayoutBuilder(
-                          builder: (context, constraints) {
-                            final width = constraints.maxWidth / scale;
-                            final columns = width >= 94 * actions.length
-                                ? actions.length
-                                : actions.length == 4 && width >= 188
-                                ? 2
-                                : 1;
-                            return Wrap(
-                              children: [
-                                for (final action in actions)
-                                  SizedBox(
-                                    width: constraints.maxWidth / columns,
-                                    child: action,
-                                  ),
-                              ],
-                            );
-                          },
+                    child: split
+                        ? Stack(
+                            children: [
+                              Positioned.fill(
+                                right: panelWidth,
+                                child: preview,
+                              ),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: SizedBox(
+                                  width: panelWidth,
+                                  child: controls,
+                                ),
+                              ),
+                            ],
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              SizedBox(height: previewHeight, child: preview),
+                              controls,
+                            ],
+                          ),
+                  ),
+                  SizedBox(height: small ? 18 : 28),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      border: Border(bottom: BorderSide(color: p.border)),
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(color: p.textPrimary, width: 2),
+                          ),
                         ),
-                      ],
+                        child: Text(
+                          disconnect == null ? '设备信息' : '会话信息',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 14),
-                  footer,
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 48,
+                    children: [
+                      for (final row in info)
+                        SizedBox(
+                          width: split ? (width - 48) / 2 : width,
+                          child: row,
+                        ),
+                    ],
+                  ),
                 ],
-              ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Info extends StatelessWidget {
+  const _Info(this.label, this.value, [this.copy]);
+  final String label, value;
+  final VoidCallback? copy;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    return Container(
+      constraints: const BoxConstraints(minHeight: 50),
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: p.border)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 2,
+            child: Text(
+              label,
+              style: TextStyle(color: p.textSecondary, fontSize: 13),
             ),
           ),
-        );
-      },
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 5,
+            child: Text(
+              value,
+              textAlign: TextAlign.end,
+              style: TextStyle(color: p.textPrimary, fontSize: 13.5),
+            ),
+          ),
+          if (copy != null)
+            IconButton(
+              tooltip: '复制设备 ID',
+              onPressed: copy,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.copy_rounded, size: 15),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -641,30 +763,22 @@ class _Action extends StatelessWidget {
   final VoidCallback? onTap;
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, bounds) {
-      final stacked =
-          bounds.maxWidth < MediaQuery.textScalerOf(context).scale(145);
-      return TextButton(
-        onPressed: onTap,
-        style: TextButton.styleFrom(
-          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
-          minimumSize: const Size(0, 62),
-          foregroundColor: YqTheme.paletteOf(context).textPrimary,
-          shape: const RoundedRectangleBorder(),
-        ),
-        child: Flex(
-          direction: stacked ? Axis.vertical : Axis.horizontal,
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 19),
-            const SizedBox(width: 8, height: 5),
-            Text(label, textAlign: TextAlign.center),
-          ],
-        ),
-      );
-    },
+  Widget build(BuildContext context) => TextButton(
+    onPressed: onTap,
+    style: TextButton.styleFrom(
+      minimumSize: const Size(0, 44),
+      visualDensity: VisualDensity.standard,
+      padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 8),
+      foregroundColor: YqTheme.paletteOf(context).textPrimary,
+    ),
+    child: Row(
+      children: [
+        Icon(icon, size: 17),
+        const SizedBox(width: 12),
+        Expanded(child: Text(label)),
+        const Icon(Icons.chevron_right_rounded, size: 18),
+      ],
+    ),
   );
 }
 
@@ -674,21 +788,34 @@ class _MediaLabel extends StatelessWidget {
   final String text;
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
-      color: Colors.black54,
-      borderRadius: BorderRadius.circular(8),
-    ),
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    return Container(
+      decoration: BoxDecoration(
+        color: p.cardBg,
+        border: Border.all(color: p.border),
+        borderRadius: BorderRadius.circular(7),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 15, color: Colors.white),
+          Icon(
+            icon,
+            size: icon == Icons.circle ? 7 : 15,
+            color: icon == Icons.circle ? YqTheme.emerald : p.textPrimary,
+          ),
           const SizedBox(width: 7),
-          Text(text, style: const TextStyle(fontSize: 12, color: Colors.white)),
+          Flexible(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: p.textPrimary),
+            ),
+          ),
         ],
       ),
-    ),
-  );
+    );
+  }
 }

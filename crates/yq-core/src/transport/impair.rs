@@ -244,6 +244,8 @@ impl Ord for Pending {
 pub struct Link {
     profile: Profile,
     rng: Rng,
+    /// Both directions share a jitter timeline, local to this trial.
+    jitter_origin: Option<Instant>,
     /// In order of transmission: when each packet waiting for the rate cap
     /// is on the wire, and how big it is.
     waiting: VecDeque<(Instant, usize)>,
@@ -258,6 +260,7 @@ impl Link {
         Self {
             profile,
             rng: Rng::new(profile.seed),
+            jitter_origin: None,
             waiting: VecDeque::new(),
             queue: BinaryHeap::new(),
             blackout_until: None,
@@ -290,10 +293,9 @@ impl Link {
     /// every `JITTER_STEP`, reached by a straight line, so the delay moves
     /// by at most `2 * span` per step.
     fn walking_shift(&self, now: Instant, span: Duration) -> i128 {
-        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let step = JITTER_STEP.as_nanos() as i128;
         let at = now
-            .duration_since(*BASE.get_or_init(Instant::now))
+            .saturating_duration_since(self.jitter_origin.unwrap_or(now))
             .as_nanos() as i128;
         let (k, part) = (at / step, (at % step) as f64 / step as f64);
         let (from, to) = (
@@ -325,6 +327,11 @@ impl Link {
 
     /// Decide what happens to a packet of `len` bytes that arrives at `now`.
     pub fn admit(&mut self, now: Instant, len: usize) -> Admission {
+        // A lost first packet still starts the clock. Using a process-wide
+        // origin would give sequential same-seed trials different jitter.
+        if self.profile.correlated_jitter {
+            self.jitter_origin.get_or_insert(now);
+        }
         self.stats.sent += 1;
         self.stats.sent_bytes += len as u64;
         if self.is_blacked_out(now) {
@@ -792,6 +799,49 @@ mod tests {
         };
         assert_eq!(run(42), run(42));
         assert_ne!(run(42), run(43));
+    }
+
+    #[test]
+    fn correlated_jitter_replays_at_the_same_offsets_on_separate_links() {
+        let run = |start: Instant, seed| {
+            let mut link = Link::new(Profile {
+                loss: 0.0,
+                delay: Duration::from_millis(50),
+                ..Profile::m4_correlated(seed)
+            });
+            [0, 0, 5, 10, 20, 21, 41, 500, 4400].map(|ms| {
+                let now = start + Duration::from_millis(ms);
+                let Admission::At(at) = link.admit(now, 1200) else {
+                    panic!("unexpected drop");
+                };
+                at - now
+            })
+        };
+        let now = Instant::now();
+        let delays = run(now, 42);
+        assert_eq!(delays, run(now + Duration::from_millis(4407), 42));
+        assert_ne!(delays, run(now, 43));
+        assert_eq!(delays[0], delays[1]);
+        // Interpolation at 10 ms splits one 20 ms step, rounded to a ns.
+        let mid = (delays[0] + delays[4]) / 2;
+        assert!(mid.abs_diff(delays[3]) <= Duration::from_nanos(1));
+    }
+
+    #[test]
+    fn correlated_jitter_starts_even_if_the_first_packet_is_lost() {
+        let now = Instant::now();
+        let mut link = Link::new(Profile {
+            loss: 0.0,
+            delay: Duration::from_millis(50),
+            ..Profile::m4_correlated(42)
+        });
+        link.blackout(now, JITTER_STEP);
+        assert_eq!(link.admit(now, 1200), Admission::Drop(DropReason::Blackout));
+        let expected = 50_000_000 + shift_at(1, link.profile.jitter, 42);
+        assert_eq!(
+            link.admit(now + JITTER_STEP, 1200),
+            Admission::At(now + JITTER_STEP + Duration::from_nanos(expected as u64))
+        );
     }
 
     #[test]

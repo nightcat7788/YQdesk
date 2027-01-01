@@ -152,7 +152,16 @@ fn gnb_checks(gnb: &GnbSnapshot, enabled: bool, headless: bool) -> (DoctorItem, 
         )
     } else if gnb.busy {
         ("warn", "正在更新 GNB 配置，请稍后重新诊断。")
-    } else if !gnb.running && !gnb.service_managed && (!gnb.binary_found || !gnb.wintun_found) {
+    } else if cfg!(target_os = "macos") && !gnb.running && !gnb.binary_found {
+        (
+            "error",
+            "缺少 Mac 版 OpenGNB 组件，请使用包含 GNB 的 YQdesk 版本。",
+        )
+    } else if !cfg!(target_os = "macos")
+        && !gnb.running
+        && !gnb.service_managed
+        && (!gnb.binary_found || !gnb.wintun_found)
+    {
         (
             "error",
             "缺少 OpenGNB 或 Wintun 组件，请使用完整安装包修复。",
@@ -160,7 +169,17 @@ fn gnb_checks(gnb: &GnbSnapshot, enabled: bool, headless: bool) -> (DoctorItem, 
     } else if !gnb.enabled {
         ("warn", "尚未启用 GNB，跨网前请先在组网页加入专网。")
     } else if !gnb.running {
-        ("error", "GNB 未运行，请检查组网状态并重新启动。")
+        // Only known, static guidance is safe to include in a shared report.
+        let detail = "GNB 未运行，请检查组网状态并重新启动。";
+        #[cfg(any(target_os = "macos", test))]
+        let detail = if crate::macos_gnb::AUTH_MESSAGES.contains(&gnb.status_message.as_str()) {
+            gnb.status_message.as_str()
+        } else if cfg!(target_os = "macos") {
+            "GNB 未运行，请查看「设置 → 网络」中的组网提示。"
+        } else {
+            detail
+        };
+        ("error", detail)
     } else if gnb.local_node_id == 0 || virtual_ip(&gnb.virtual_ip).is_none() {
         ("error", "GNB 尚无有效的本机节点或虚拟地址，请重新入网。")
     } else {
@@ -440,6 +459,27 @@ mod tests {
     }
 
     #[test]
+    fn mac_gnb_authorization_guidance_is_specific_and_redacted() {
+        let mut gnb = live_mesh();
+        gnb.running = false;
+        for message in crate::macos_gnb::AUTH_MESSAGES {
+            gnb.status_message = message.into();
+            let (runtime, peer) = gnb_checks(&gnb, true, false);
+            assert_eq!(runtime.status, "error");
+            assert_eq!(runtime.detail, message);
+            assert_eq!(peer.status, "warn");
+            assert!(gnb_checks(&gnb, true, true).0.detail.contains("服务"));
+        }
+        gnb.status_message.push_str(" PRIVATE-ERROR");
+        assert!(
+            !gnb_checks(&gnb, true, false)
+                .0
+                .detail
+                .contains("PRIVATE-ERROR")
+        );
+    }
+
+    #[test]
     fn gnb_checks_do_not_promote_a_stale_lease_or_disabled_route() {
         let mut gnb = live_mesh();
         assert_eq!(gnb_checks(&gnb, true, false).1.status, "ok");
@@ -457,7 +497,12 @@ mod tests {
         assert_eq!(gnb_checks(&gnb, true, false).1.status, "error");
         gnb.running = false;
         gnb.wintun_found = false;
-        assert!(gnb_checks(&gnb, true, false).0.detail.contains("Wintun"));
+        assert_eq!(
+            gnb_checks(&gnb, true, false).0.detail.contains("Wintun"),
+            !cfg!(target_os = "macos")
+        );
+        gnb.binary_found = false;
+        assert_eq!(gnb_checks(&gnb, true, false).0.status, "error");
         assert!(gnb_checks(&gnb, true, true).0.detail.contains("服务"));
         let mut duplicate = live_mesh();
         let original = duplicate.lease_peers[0].clone();

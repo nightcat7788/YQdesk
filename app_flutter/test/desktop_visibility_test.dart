@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+import 'package:yqdesk_flutter/src/screens/stream_screen.dart';
 
 import 'support/desktop_texture.dart';
 
@@ -30,9 +32,10 @@ YqConnectionTrace _trace(String attempt) => YqConnectionTrace.tryParse({
 })!;
 
 Future<YqFfiBridge> _mount(
-  WidgetTester tester, [
+  WidgetTester tester, {
   YqSessionState session = _session,
-]) async {
+  bool separateWindow = false,
+}) async {
   tester.view.physicalSize = const Size(1280, 860);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -43,7 +46,13 @@ Future<YqFfiBridge> _mount(
     ),
   );
   addTearDown(bridge.dispose);
-  await tester.pumpWidget(YqDeskApp(bridge: bridge));
+  await tester.pumpWidget(
+    separateWindow
+        ? MaterialApp(
+            home: StreamScreen(bridge: bridge, onShowHome: () {}),
+          )
+        : YqDeskApp(bridge: bridge),
+  );
   await tester.pumpAndSettle();
   return bridge;
 }
@@ -105,6 +114,130 @@ void main() {
       ),
     );
   }
+
+  testWidgets('the IME client identifies its view on attach and restore', (
+    tester,
+  ) async {
+    await _mount(tester);
+    expect(tester.testTextInput.setClientArgs?['viewId'], tester.view.viewId);
+    tester.testTextInput.closeConnection();
+    await tester.pumpAndSettle();
+    expect(tester.testTextInput.hasAnyClients, isTrue);
+    expect(tester.testTextInput.setClientArgs?['viewId'], tester.view.viewId);
+  }, variant: inputDesktop);
+
+  testWidgets('desktop IME reports a rejected commit without replaying it', (
+    tester,
+  ) async {
+    final b = await _mount(tester);
+    b.mockNextTextError = '远端输入尚未连接';
+    preedit(tester);
+    commit(tester);
+    commit(tester);
+    await tester.pump();
+    expect(find.text('远端输入尚未连接'), findsOneWidget);
+    expect(b.mockSentTexts, isEmpty);
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '  你好',
+        selection: TextSelection.collapsed(offset: 4),
+      ),
+    );
+    expect(b.mockSentTexts, ['好']);
+  }, variant: inputDesktop);
+
+  testWidgets('desktop IME keeps click position across hover and resize', (
+    tester,
+  ) async {
+    await _mount(tester);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    const click = Offset(320, 320);
+    await mouse.addPointer(location: click);
+    await mouse.down(click);
+    await mouse.up();
+    await mouse.moveTo(const Offset(920, 570));
+    preedit(tester);
+    await tester.pump();
+    final pill = find.byKey(const Key('stream_ime_preedit_pill'));
+    expect(tester.getTopLeft(pill), const Offset(328, 284));
+    tester.view.physicalSize = const Size(960, 860);
+    await tester.pump();
+    expect(tester.getTopLeft(pill).dx, closeTo(248, 1));
+    await mouse.removePointer();
+  }, variant: inputDesktop);
+
+  testWidgets(
+    'desktop IME separates batched key echoes from Latin candidates',
+    (tester) async {
+      final b = await _mount(tester);
+      // A previous key that produced no WM_CHAR must not block later echoes.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyX, character: 'x');
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA, character: 'a');
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyA, character: 'a');
+      final ime = tester.testTextInput;
+      ime.updateEditingValue(
+        const TextEditingValue(
+          text: '  aa你好，',
+          selection: TextSelection.collapsed(offset: 7),
+        ),
+      );
+      expect(b.mockSentTexts, ['你好，']);
+      // An unmatched hardware character must not suppress the same candidate.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyU, character: 'U');
+      b.clearMockInputLogs();
+      ime.updateEditingValue(
+        const TextEditingValue(
+          text: '  aa你好，U',
+          selection: TextSelection.collapsed(offset: 8),
+          composing: TextRange(start: 7, end: 8),
+        ),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit1, character: '1');
+      ime.updateEditingValue(
+        const TextEditingValue(
+          text: '  aa你好，U',
+          selection: TextSelection.collapsed(offset: 8),
+        ),
+      );
+      expect(b.mockSentTexts, ['U']);
+      expect(b.mockKeys, isEmpty);
+    },
+    variant: inputDesktop,
+  );
+
+  testWidgets(
+    'desktop IME cancels with Esc and accepts a repeated letter candidate',
+    (tester) async {
+      final b = await _mount(tester);
+      preedit(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      final ime = tester.testTextInput;
+      ime.updateEditingValue(
+        const TextEditingValue(
+          text: '  ',
+          selection: TextSelection.collapsed(offset: 2),
+        ),
+      );
+      expect(b.mockSentTexts, isEmpty);
+      ime.updateEditingValue(
+        const TextEditingValue(
+          text: '  UU',
+          selection: TextSelection.collapsed(offset: 4),
+          composing: TextRange(start: 2, end: 4),
+        ),
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.digit1, character: '1');
+      ime.updateEditingValue(
+        const TextEditingValue(
+          text: '  UU',
+          selection: TextSelection.collapsed(offset: 4),
+        ),
+      );
+      expect(b.mockSentTexts, ['UU']);
+      expect(b.mockKeys, isEmpty);
+    },
+    variant: inputDesktop,
+  );
 
   testWidgets('desktop IME resumes without a new frame or focus change', (
     tester,
@@ -191,6 +324,70 @@ void main() {
     await tester.pump();
     expect(b.canControlDesktop, isFalse);
     expect(b.mockSentTexts, isEmpty);
+  }, variant: inputDesktop);
+
+  testWidgets('Windows IME owns keys from empty preedit through selection', (
+    tester,
+  ) async {
+    final b = await _mount(tester);
+    final ime = tester.testTextInput;
+    ime.updateEditingValue(
+      const TextEditingValue(
+        text: '  ',
+        selection: TextSelection.collapsed(offset: 2),
+        composing: TextRange.collapsed(2),
+      ),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyN, character: 'n');
+    expect(b.mockKeys, isEmpty);
+    ime.updateEditingValue(
+      const TextEditingValue(
+        text: '  nihao',
+        selection: TextSelection.collapsed(offset: 7),
+        composing: TextRange(start: 2, end: 7),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('nihao'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.space, character: ' ');
+    expect(await tester.sendKeyDownEvent(LogicalKeyboardKey.enter), isTrue);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+    ime.updateEditingValue(
+      const TextEditingValue(
+        text: '  你好',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange(start: 2, end: 4),
+      ),
+    );
+    await tester.pump();
+    expect(b.mockSentTexts, isEmpty);
+    ime.updateEditingValue(
+      const TextEditingValue(
+        text: '  你好',
+        selection: TextSelection.collapsed(offset: 4),
+      ),
+    );
+    await tester.pump();
+    expect(b.mockSentTexts, ['你好']);
+    expect(b.mockKeys, isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit1, character: '1');
+    expect(b.mockKeys.map((key) => key.down), [true, false]);
+  }, variant: windows);
+
+  testWidgets('desktop IME ignores the delayed action of a candidate Enter', (
+    tester,
+  ) async {
+    final b = await _mount(tester);
+    preedit(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    commit(tester);
+    await tester.testTextInput.receiveAction(TextInputAction.newline);
+    expect(b.mockSentTexts, ['你']);
+    expect(b.mockKeys, isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.testTextInput.receiveAction(TextInputAction.newline);
+    expect(b.mockKeys.map((key) => key.down), [true, false]);
   }, variant: inputDesktop);
 
   testWidgets('desktop IME candidate confirmation never sends a remote Enter', (
@@ -288,6 +485,128 @@ void main() {
     variant: desktop,
   );
 
+  testWidgets('Escape cancels a pending connection only in the active window', (
+    tester,
+  ) async {
+    final b = await _mount(tester, separateWindow: true);
+    final window = b.videoTexture.onSessionLifecycle!;
+    window(AppLifecycleState.resumed);
+    b.setMockState(
+      b.state.copyWith(
+        session: _session.copyWith(phase: YqSessionPhase.connecting),
+      ),
+    );
+    await tester.pump();
+    expect(find.byKey(const Key('connect_transition_overlay')), findsOneWidget);
+    window(AppLifecycleState.inactive);
+    // The native key can arrive before the next rebuild.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(b.state.session.phase, YqSessionPhase.connecting);
+    window(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    expect(b.state.session.phase, YqSessionPhase.idle);
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: windows);
+
+  testWidgets('only the active session window owns remote keys and IME', (
+    tester,
+  ) async {
+    final b = await _mount(tester, separateWindow: true);
+    final window = b.videoTexture.onSessionLifecycle!;
+    expect(b.canControlDesktop, isFalse);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA, character: 'a');
+    expect(b.mockKeys, isEmpty);
+    window(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(b.canControlDesktop, isTrue);
+    expect(tester.testTextInput.isVisible, isTrue);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    preedit(tester);
+    await tester.pump();
+    expect(b.mockKeys.where((key) => key.down), hasLength(1));
+    final releases = b.mockReleaseAllCount;
+    window(AppLifecycleState.inactive);
+    await tester.pumpAndSettle();
+    expect(b.mockReleaseAllCount, greaterThan(releases));
+    expect(tester.testTextInput.isVisible, isFalse);
+    expect(find.byKey(const Key('stream_ime_preedit_pill')), findsNothing);
+    b.clearMockInputLogs();
+    // Ctrl+Alt+M is an engine-wide emergency handler in a single view.
+    // It belongs to the main window while the remote window is inactive.
+    final inactiveReleases = b.mockReleaseAllCount;
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyM);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.show();
+    expect(b.mockReleaseAllCount, inactiveReleases);
+    expect(b.mockKeys, isEmpty);
+    expect(b.mockSentTexts, isEmpty);
+    expect(b.canControlDesktop, isFalse);
+    expect(tester.testTextInput.isVisible, isFalse);
+    window(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    preedit(tester);
+    commit(tester);
+    expect(b.mockSentTexts, ['你']);
+    const channel = MethodChannel('com.yqdesk/video_texture');
+    final modes = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      call,
+    ) async {
+      if (call.method == 'setSessionWindow') modes.add(call.arguments);
+      return true;
+    });
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(
+      modes,
+      isEmpty,
+      reason: 'A detached window must never reset the home HWND',
+    );
+    expect(b.videoTexture.onSessionClose, isNull);
+    expect(b.videoTexture.onSessionLifecycle, isNull);
+    expect(b.canControlDesktop, isFalse);
+  }, variant: windows);
+
+  testWidgets('session visibility is independent of the shared engine', (
+    tester,
+  ) async {
+    final b = await _mount(tester, separateWindow: true);
+    const channel = MethodChannel('com.yqdesk/video_texture');
+    Future<void> window(String event) =>
+        tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          channel.name,
+          channel.codec.encodeMethodCall(MethodCall('onSessionWindow', event)),
+          (_) {},
+        );
+    await window('resumed');
+    await tester.pumpAndSettle();
+    await tester.hide();
+    expect(b.videoChanges, isEmpty);
+    expect(b.canControlDesktop, isTrue);
+    await tester.show();
+    await window('inactive');
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(b.videoChanges, isEmpty);
+    expect(b.canControlDesktop, isFalse);
+    await window('hidden');
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(b.videoChanges, [true]);
+    await tester.show();
+    expect(b.videoChanges, [true]);
+    await window('resumed');
+    await tester.pump();
+    expect(b.videoChanges, [true, false]);
+    expect(b.canControlDesktop, isFalse);
+    b.setMockState(b.state.copyWith(session: _session.copyWith(frameSeq: 43)));
+    await tester.pumpAndSettle();
+    expect(b.canControlDesktop, isTrue);
+    expect(tester.testTextInput.isVisible, isTrue);
+  }, variant: windows);
+
   testWidgets('hidden desktop resumes once and rejects the previous receipt', (
     tester,
   ) async {
@@ -321,7 +640,7 @@ void main() {
   testWidgets('the original mute and an explicit mute while hidden both win', (
     tester,
   ) async {
-    final b = await _mount(tester, _session.copyWith(audioOn: false));
+    final b = await _mount(tester, session: _session.copyWith(audioOn: false));
     await tester.hide();
     await tester.show();
     expect(b.audioChanges, isEmpty);

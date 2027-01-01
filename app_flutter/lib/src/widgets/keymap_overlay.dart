@@ -312,7 +312,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                       maxWidth: math.min(680.0, area.width - 20),
                     ),
                     child: Material(
-                      color: const Color(0xEE1B2027),
+                      color: const Color(0xEE171717),
                       borderRadius: BorderRadius.circular(14),
                       elevation: 12,
                       child: Container(
@@ -324,7 +324,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                           borderRadius: BorderRadius.circular(14),
                           border: Border.all(
                             color: _editMode
-                                ? const Color(0xFFD1AB73)
+                                ? const Color(0xFFFCD38F)
                                 : YqPalette.dark.border,
                           ),
                         ),
@@ -363,7 +363,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                       ),
                                       decoration: BoxDecoration(
                                         color: _editMode
-                                            ? const Color(0x33D1AB73)
+                                            ? const Color(0x33FCD38F)
                                             : YqPalette.dark.navActiveBg,
                                         borderRadius: BorderRadius.circular(
                                           999,
@@ -393,7 +393,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                         style: OutlinedButton.styleFrom(
                                           foregroundColor: Colors.white,
                                           side: const BorderSide(
-                                            color: Color(0xFF455263),
+                                            color: Color(0xFF454545),
                                           ),
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 10,
@@ -440,7 +440,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                         style: OutlinedButton.styleFrom(
                                           foregroundColor: Colors.white,
                                           side: const BorderSide(
-                                            color: Color(0xFF455263),
+                                            color: Color(0xFF454545),
                                           ),
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 10,
@@ -472,7 +472,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                       icon: const Icon(
                                         Icons.close_rounded,
                                         size: 16,
-                                        color: Color(0xFFB1BDCC),
+                                        color: Color(0xFFC6C6C6),
                                       ),
                                     ),
                                   ],
@@ -499,7 +499,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                             style: TextStyle(
                                               color: active.id == preset.id
                                                   ? Colors.white
-                                                  : const Color(0xFFCDD6E2),
+                                                  : const Color(0xFFD4D4D4),
                                               fontSize: 11.5,
                                               fontWeight: FontWeight.w600,
                                             ),
@@ -531,7 +531,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                         icon: const Icon(
                                           Icons.delete_outline_rounded,
                                           size: 17,
-                                          color: Color(0xFFE6A5A5),
+                                          color: Color(0xFFFCA5A5),
                                         ),
                                       ),
                                   ],
@@ -557,10 +557,10 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                           decoration: const InputDecoration(
                                             isDense: true,
                                             filled: true,
-                                            fillColor: Color(0xFF191E25),
+                                            fillColor: Color(0xFF161616),
                                             hintText: '输入方案名称',
                                             hintStyle: TextStyle(
-                                              color: Color(0xFF929FB0),
+                                              color: Color(0xFFA6A6A6),
                                               fontSize: 12,
                                             ),
                                             contentPadding:
@@ -581,7 +581,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                         const Text(
                                           '添加按键：',
                                           style: TextStyle(
-                                            color: Color(0xFFB1BDCC),
+                                            color: Color(0xFFC6C6C6),
                                             fontSize: 11,
                                           ),
                                         ),
@@ -597,7 +597,7 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
                                               backgroundColor:
                                                   YqPalette.dark.cardBg,
                                               side: const BorderSide(
-                                                color: Color(0xFF303944),
+                                                color: Color(0xFF303030),
                                               ),
                                               labelStyle: const TextStyle(
                                                 color: Colors.white,
@@ -660,13 +660,13 @@ class _YqKeymapOverlayState extends State<YqKeymapOverlay> {
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: isHeld ? const Color(0xCC476997) : const Color(0xCC1B2027),
+              color: isHeld ? const Color(0xCC2563EB) : const Color(0xCC171717),
               border: Border.all(
                 color: _editMode
-                    ? const Color(0xFFD1AB73)
+                    ? const Color(0xFFFCD38F)
                     : (isHeld
                           ? YqPalette.dark.navActiveFg
-                          : const Color(0x998EAFDA)),
+                          : const Color(0x9993C5FD)),
                 width: isHeld ? 2.0 : 1.3,
               ),
             ),
@@ -743,10 +743,10 @@ class _WasdWheelPad extends StatelessWidget {
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            color: active ? YqTheme.actionFill : const Color(0xCC212730),
+            color: active ? YqTheme.actionFill : const Color(0xCC202020),
             border: Border.all(
               color: editMode
-                  ? const Color(0xFFD1AB73)
+                  ? const Color(0xFFFCD38F)
                   : (active
                         ? YqPalette.dark.navActiveFg
                         : YqPalette.dark.borderStrong),
@@ -769,9 +769,9 @@ class _WasdWheelPad extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: const Color(0x99191E25),
+        color: const Color(0x99161616),
         border: Border.all(
-          color: editMode ? const Color(0xFFD1AB73) : const Color(0x668EAFDA),
+          color: editMode ? const Color(0xFFFCD38F) : const Color(0x6693C5FD),
           width: 1.4,
         ),
       ),

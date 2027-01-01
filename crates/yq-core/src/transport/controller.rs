@@ -1017,8 +1017,14 @@ async fn input_writer(
             biased;
             _ = conn.closed() => return,
             event = rx.recv() => match event {
-                Some(event) => {
+                Some(InputBatch { event, following }) => {
                     if let InputKind::MouseMove { .. } = event.kind {
+                        if moves_on_datagrams && rx.superseded(&event, monotonic_ns()) {
+                            // The writer was parked longer than a coalescing slot.
+                            // Don't send an old position and delay the current one.
+                            pending = None;
+                            continue;
+                        }
                         let now = tokio::time::Instant::now();
                         let due = match last_move_sent {
                             // This session's first move goes out at once.
@@ -1078,7 +1084,7 @@ async fn input_writer(
                             }
                             last_move_sent = Some(tokio::time::Instant::now());
                         }
-                        if write_input(&mut send, &event).await.is_err() {
+                        if crate::protocol::input::write_input_batch(&mut send, &event, &following).await.is_err() {
                             warn!("writing an input frame failed; ending the input writer");
                             return;
                         }
@@ -1183,7 +1189,16 @@ pub struct InputSender {
     queue: std::sync::Weak<InputQueue>,
 }
 
-type InputQueue = Mutex<std::collections::VecDeque<InputEvent>>;
+// Bound each write to a small fraction of a packet. Never wait to fill one.
+const MAX_INPUT_BATCH: usize = 16;
+
+#[derive(Debug)]
+struct InputBatch {
+    event: InputEvent,
+    following: Vec<InputEvent>,
+}
+
+type InputQueue = Mutex<std::collections::VecDeque<InputBatch>>;
 
 struct InputReceiver {
     ready: mpsc::UnboundedReceiver<()>,
@@ -1191,7 +1206,18 @@ struct InputReceiver {
 }
 
 impl InputReceiver {
-    async fn recv(&mut self) -> Option<InputEvent> {
+    fn superseded(&self, event: &InputEvent, now: u64) -> bool {
+        if now.saturating_sub(event.t_ns) < MOVE_COALESCE.as_nanos() as u64 {
+            return false;
+        }
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            queue.front().map(|e| &e.event.kind),
+            Some(InputKind::MouseMove { .. } | InputKind::ReleaseAll)
+        )
+    }
+
+    async fn recv(&mut self) -> Option<InputBatch> {
         self.ready.recv().await?;
         self.queue
             .lock()
@@ -1217,21 +1243,41 @@ impl InputSender {
     /// During a blocked write this bounds cursor history before it reaches
     /// the async writer. Every button, key, wheel and release is a barrier.
     pub fn send(&self, event: InputEvent) -> Result<(), SessionError> {
+        self.enqueue(event, MAX_INPUT_BATCH)
+    }
+
+    fn enqueue(&self, event: InputEvent, batch_limit: usize) -> Result<(), SessionError> {
         let queue = self.queue.upgrade().ok_or(SessionError::Closed)?;
         let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(event.kind, InputKind::MouseMove { .. })
             && q.len() >= 2
-            && matches!(q[q.len() - 2].kind, InputKind::MouseMove { .. })
+            && matches!(q[q.len() - 2].event.kind, InputKind::MouseMove { .. })
             && let Some(last) = q.back_mut()
-            && matches!(last.kind, InputKind::MouseMove { .. })
+            && matches!(last.event.kind, InputKind::MouseMove { .. })
         {
-            *last = event;
+            last.event = event;
+            return Ok(());
+        }
+        // Preserve OS acceleration, wheel detents and timestamps. Only share
+        // a write with an already queued burst, never sum the deltas.
+        if let Some(last) = q.back_mut()
+            && last.following.len() + 1 < batch_limit
+            && matches!(
+                (&last.event.kind, &event.kind),
+                (InputKind::MouseRel { .. }, InputKind::MouseRel { .. })
+                    | (InputKind::Wheel { .. }, InputKind::Wheel { .. })
+            )
+        {
+            last.following.push(event);
             return Ok(());
         }
         // One token per queue entry, including for cloned senders. Replacing
         // the tail above does not add a token. Never hold the lock over I/O.
         self.tx.send(()).map_err(|_| SessionError::Closed)?;
-        q.push_back(event);
+        q.push_back(InputBatch {
+            event,
+            following: Vec::new(),
+        });
         Ok(())
     }
 }
@@ -1660,6 +1706,10 @@ impl ControllerSession {
     }
 }
 
+// QUIC application close code "YQD". Normal transport loss and a route
+// upgrade (code zero) must still allow the existing reconnect window.
+pub(super) const CONTROLLER_DISCONNECT: u32 = 0x59_51_44;
+
 /// How long, after a session's connection dropped, the controlled side
 /// remembers the peer for a prompt-free reconnect (plan Task 13; design
 /// 7.2's resume window). The supervisor retries well inside this window, so
@@ -1747,6 +1797,9 @@ pub fn supervise_sessions<C, F>(
                         .await
                         .is_err()
                     {
+                        if *shutdown.borrow() {
+                            conn.close(CONTROLLER_DISCONNECT.into(), b"disconnect");
+                        }
                         return;
                     }
                     tokio::select! {
@@ -1768,6 +1821,7 @@ pub fn supervise_sessions<C, F>(
                         }
                         _ = shutdown.changed() => {
                             if *shutdown.borrow_and_update() {
+                                conn.close(CONTROLLER_DISCONNECT.into(), b"disconnect");
                                 return;
                             }
                         }
@@ -1899,6 +1953,158 @@ mod tests {
     use crate::protocol::{Codec, FLAG_KEYFRAME, encode_clipboard};
     use crate::transport::{EndpointConfig, build_endpoint};
 
+    fn parked_burst() -> Vec<InputEvent> {
+        use crate::protocol::MouseButton;
+        use InputKind::*;
+        (0..200u32)
+            .map(|seq| InputEvent {
+                seq,
+                t_ns: u64::from(seq) * 1_000_000,
+                kind: match seq {
+                    0 => KeyDown {
+                        scan: 29,
+                        extended: false,
+                    },
+                    1 | 99 => InputKind::MouseButton {
+                        button: MouseButton::Left,
+                        down: seq == 1,
+                        x: 5,
+                        y: 6,
+                    },
+                    2 | 100 => PointerMode { relative: seq == 2 },
+                    3..=98 => MouseRel {
+                        dx: i16::MAX,
+                        dy: -1,
+                    },
+                    101..=196 => Wheel {
+                        dx: 0,
+                        dy: if seq % 2 == 0 { 120 } else { -30 },
+                        x: seq as u16,
+                        y: 9,
+                    },
+                    197 => KeyUp {
+                        scan: 29,
+                        extended: false,
+                    },
+                    198 => Text("输入".into()),
+                    _ => ReleaseAll,
+                },
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parked_motion_shares_writes_without_changing_injected_events() {
+        use crate::testutil::{connected_pair_with_permission, start_fake_input, wait_events};
+        let (host, client) = connected_pair_with_permission(permission::CONTROL).await;
+        let (injector, task) = start_fake_input(&host);
+        let tx = client.open_input().await.unwrap();
+        let burst = parked_burst();
+        for event in &burst {
+            tx.send(event.clone()).unwrap();
+        }
+        // The single-thread runtime has not polled the writer yet.
+        assert_eq!(tx.queue.upgrade().unwrap().lock().unwrap().len(), 20);
+        wait_events(&injector, burst.len()).await;
+        assert_eq!(
+            injector.events(),
+            burst.into_iter().map(|e| e.kind).collect::<Vec<_>>()
+        );
+        drop(tx);
+        let stats = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stats.injected, stats.skipped_stale, stats.failed),
+            (200, 0, 0)
+        );
+        assert_eq!(injector.events().last(), Some(&InputKind::ReleaseAll));
+    }
+
+    #[tokio::test]
+    #[ignore = "release replay: 1 kHz, 200 ms simulated writer stall, real loopback writes"]
+    async fn parked_input_latency() {
+        use crate::testutil::{connected_pair_with_permission, start_fake_input, wait_events};
+        for pair in 0..16 {
+            for batched in [pair % 2 == 0, pair % 2 != 0] {
+                let (host, client) = connected_pair_with_permission(permission::CONTROL).await;
+                let (injector, _task) = start_fake_input(&host);
+                let mut stream = client.open_raw_uni(StreamKind::Input as u8).await.unwrap();
+                priority::apply(&stream, priority::HIGH);
+                let (tx, mut rx) = InputSender::channel();
+                let burst = parked_burst();
+                for event in &burst {
+                    tx.enqueue(event.clone(), if batched { MAX_INPUT_BATCH } else { 1 })
+                        .unwrap();
+                }
+                drop(tx);
+                let peak = rx.ready.len();
+                let mut delays = Vec::with_capacity(burst.len());
+                let start = std::time::Instant::now();
+                while let Some(InputBatch { event, following }) = rx.recv().await {
+                    crate::protocol::input::write_input_batch(&mut stream, &event, &following)
+                        .await
+                        .unwrap();
+                    let done = 200_000_000 + start.elapsed().as_nanos() as u64;
+                    for item in std::iter::once(event).chain(following) {
+                        assert_eq!(item, burst[delays.len()]);
+                        delays.push(done - item.t_ns);
+                    }
+                }
+                let (up, release) = (delays[197], delays[199]);
+                delays.sort_unstable();
+                wait_events(&injector, burst.len()).await;
+                assert_eq!(
+                    injector.events(),
+                    burst.into_iter().map(|e| e.kind).collect::<Vec<_>>()
+                );
+                println!(
+                    "replay {pair},{batched},{peak},{},{},{up},{release}",
+                    delays[189], delays[199]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_datagrams_skip_old_positions_but_never_cross_a_key() {
+        let (tx, mut rx) = InputSender::channel();
+        for (seq, kind) in [
+            InputKind::MouseMove { x: 1, y: 2 },
+            InputKind::MouseMove { x: 3, y: 4 },
+            InputKind::KeyUp {
+                scan: 42,
+                extended: false,
+            },
+            InputKind::MouseMove { x: 5, y: 6 },
+            InputKind::ReleaseAll,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.send(InputEvent {
+                seq: seq as u32,
+                t_ns: 1,
+                kind,
+            })
+            .unwrap();
+        }
+        let first = rx.recv().await.unwrap().event;
+        assert!(!rx.superseded(&first, 1000));
+        assert!(rx.superseded(&first, 3_000_000));
+        let latest = rx.recv().await.unwrap().event;
+        assert!(!rx.superseded(&latest, 3_000_000));
+        assert!(matches!(
+            rx.recv().await.unwrap().event.kind,
+            InputKind::KeyUp { .. }
+        ));
+        let stale = rx.recv().await.unwrap().event;
+        assert!(rx.superseded(&stale, 3_000_000));
+        assert_eq!(rx.recv().await.unwrap().event.kind, InputKind::ReleaseAll);
+    }
+
     #[tokio::test]
     async fn a_parked_input_writer_retains_only_burst_edges_across_producers() {
         let (a, mut rx) = InputSender::channel();
@@ -1925,7 +2131,7 @@ mod tests {
         assert_eq!(rx.ready.len(), 5);
         assert_eq!(rx.queue.lock().unwrap().len(), 5);
         for seq in [0, 49_999, 50_000, 50_001, 59_999] {
-            let event = rx.recv().await.unwrap();
+            let event = rx.recv().await.unwrap().event;
             assert_eq!(event.seq, seq);
             assert_eq!(matches!(event.kind, InputKind::ReleaseAll), seq == 50_000);
         }

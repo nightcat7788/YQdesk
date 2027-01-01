@@ -54,6 +54,10 @@ internal class YqVideoDecoder(
         check(surface.isValid)
         texture.setDefaultBufferSize(format.width, format.height)
         val settings = MediaFormat.createVideoFormat(format.mime, format.width, format.height)
+        val maxInputBytes = (format.width.toLong() * format.height.toLong())
+            .coerceIn(512L * 1024L, 8L * 1024L * 1024L)
+            .toInt()
+        settings.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputBytes)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             settings.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
@@ -68,7 +72,11 @@ internal class YqVideoDecoder(
         val current = checkNotNull(codec)
         val buffer = checkNotNull(current.getInputBuffer(index))
         buffer.clear()
-        check(buffer.remaining() >= packet.data.size)
+        if (packet.data.size > buffer.remaining()) {
+            // Return buffer empty instead of crashing/restarting the decoder in a loop.
+            current.queueInputBuffer(index, 0, 0, packet.ptsUs, 0)
+            return
+        }
         buffer.put(packet.data)
         val flags = if (packet.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
         current.queueInputBuffer(index, 0, packet.data.size, packet.ptsUs, flags)

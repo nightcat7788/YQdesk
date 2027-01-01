@@ -932,22 +932,21 @@ pub(crate) fn merge_directory_and_lan_devices(
             s.is_lan = false;
             s.lan_addr.clear();
             s.lan_target.clear();
-            if active_target.is_some_and(|t| !t.is_empty() && t == s.id) {
-                s.controlled = true;
-            }
+            // The directory can outlive several local sessions.
+            s.controlled = active_target.is_some_and(|t| !t.is_empty() && t == s.id);
             s
         })
         .collect();
 
     let mut unmatched_lan: Vec<&LanDeviceSnapshot> = Vec::new();
     for lan in lan_devices {
-        let lan_sid_norm = normalize_short_id(&lan.short_id);
+        let lan_sid_norm = std::cell::LazyCell::new(|| normalize_short_id(&lan.short_id));
         let matched = directory_base.iter().position(|(dev, pk)| {
             let pk_trimmed = pk.trim();
             if !pk_trimmed.is_empty() {
                 pk_trimmed.eq_ignore_ascii_case(&lan.endpoint_id)
             } else {
-                !lan_sid_norm.is_empty() && normalize_short_id(&dev.id) == lan_sid_norm
+                !lan_sid_norm.is_empty() && normalize_short_id(&dev.id) == *lan_sid_norm
             }
         });
         if let Some(index) = matched {
@@ -1409,10 +1408,6 @@ pub(crate) fn apply_directory_devices_with_lan(
     lan_cache: Option<&LanDiscoveryCache>,
     data_dir: Option<&Path>,
 ) {
-    let active_target = controlling_short_id
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
     let local_footer_online = state.lock().footer_online;
 
     let mut online_map = HashMap::new();
@@ -1426,7 +1421,6 @@ pub(crate) fn apply_directory_devices_with_lan(
         if is_self && !row.account_bound {
             continue;
         }
-        let controlled = active_target.as_deref() == Some(row.short_id.as_str());
         let platform = if row.platform.trim().is_empty() {
             "windows".to_owned()
         } else {
@@ -1446,7 +1440,7 @@ pub(crate) fn apply_directory_devices_with_lan(
                 hostname,
                 platform,
                 online,
-                controlled,
+                controlled: false,
                 is_self,
                 account_bound: row.account_bound,
                 last_seen_unix_ms: row.last_seen_unix_ms.unwrap_or(0),
@@ -1475,6 +1469,10 @@ pub(crate) fn apply_directory_devices_with_lan(
         state.lock().lan_devices.clone()
     };
 
+    let active_target = controlling_short_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let mut merged =
         merge_directory_and_lan_devices(&base_rows, &lan_list, active_target.as_deref());
     if let Some(cache) = lan_cache {
@@ -2150,6 +2148,34 @@ mod tests {
     }
 
     #[test]
+    fn lan_refresh_after_disconnect_drops_control_without_a_directory_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::default());
+        let cache = LanDiscoveryCache::new();
+        let target = Arc::new(Mutex::new(Some("123456789".to_owned())));
+        apply_directory_devices_with_lan(
+            &state,
+            &target,
+            None,
+            vec![DeviceRow {
+                short_id: "123456789".into(),
+                online: true,
+                ..Default::default()
+            }],
+            Some(&cache),
+            Some(dir.path()),
+        );
+        assert!(state.lock().devices[0].controlled);
+        assert!(!cache.directory().rows[0].0.controlled);
+
+        *target.lock().unwrap() = None;
+        cache.sync_to_state(dir.path(), &state, &target);
+        let snapshot = state.lock();
+        assert!(snapshot.devices[0].online);
+        assert!(!snapshot.devices[0].controlled);
+    }
+
+    #[test]
     fn unchanged_announcements_keep_the_published_snapshot() {
         let state = AppState::default();
         publish_discovery_status(&state, STATUS_LAN_ACTIVE);
@@ -2769,6 +2795,14 @@ mod tests {
         assert!(!victim.online);
         assert!(victim.lan_target.is_empty());
         assert!(merged.iter().any(|d| d.id == attacker_lan_id && d.is_lan));
+
+        // Legacy rows without an endpoint key still match formatted short IDs.
+        let mut legacy = dir_rows;
+        legacy[0].1.clear();
+        legacy[0].0.id = "222 222 222".into();
+        let merged = merge_directory_and_lan_devices(&legacy, &spoofed_lan, None);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].lan_target, attacker_lan_id);
     }
 
     #[tokio::test]
@@ -2858,7 +2892,7 @@ mod tests {
                 server_url: "http://127.0.0.1:8710".into(),
                 username: "alice".into(),
                 session_token: "expired-token".into(),
-                expires_unix_ms: 99_999,
+                expires_unix_ms: u64::MAX / 2,
                 device_bound: true,
             })
             .unwrap();

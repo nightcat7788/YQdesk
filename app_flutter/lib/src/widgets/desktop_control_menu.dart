@@ -166,10 +166,11 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
   Widget _card(Key key, List<Widget> children) => Material(
     key: key,
     color: p.cardBg,
-    elevation: 10,
-    shadowColor: const Color(0x60000000),
+    elevation: 6,
+    shadowColor: p.cardShadow,
+    surfaceTintColor: Colors.transparent,
     shape: RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(12),
       side: BorderSide(color: p.border),
     ),
     clipBehavior: Clip.antiAlias,
@@ -215,7 +216,10 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
         : p.textPrimary;
     final tile = Material(
       color: chosen ? p.navActiveBg : Colors.transparent,
-      borderRadius: BorderRadius.circular(8),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(8),
+        side: danger ? BorderSide(color: p.border) : BorderSide.none,
+      ),
       child: InkWell(
         key: Key(id),
         onTap: action,
@@ -266,7 +270,7 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
                   Icon(
                     Icons.check_rounded,
                     size: 19,
-                    color: action == null ? p.textMuted : p.navActiveFg,
+                    color: action == null ? p.textMuted : p.infoFg,
                   ),
               ],
             ),
@@ -320,14 +324,7 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
       ),
       _divider(),
       entry(_Group.quality, detail: _live ? s.qualityTier.label : '重连中'),
-      entry(
-        _Group.window,
-        detail: hud.nativePixels
-            ? '原始 1:1'
-            : hud.viewportScale == 1
-            ? '适应'
-            : '${(hud.viewportScale * 100).round()}%',
-      ),
+      entry(_Group.window, detail: hud.localView),
       if (!_mac)
         entry(_Group.audio, detail: _live ? (s.audioOn ? '已开启' : '已关闭') : null),
       entry(
@@ -367,6 +364,18 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
     ];
   }
 
+  Widget _segments(List<Widget> children) => Container(
+    margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+    padding: const EdgeInsets.all(3),
+    decoration: BoxDecoration(
+      color: p.cardSubtleBg,
+      borderRadius: BorderRadius.circular(9),
+    ),
+    child: Row(
+      children: [for (final child in children) Expanded(child: child)],
+    ),
+  );
+
   List<Widget> _content(_Group group) {
     switch (group) {
       case _Group.displays:
@@ -375,7 +384,10 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
             padding: const EdgeInsets.all(10),
             child: SessionDisplaySettings(
               session: s,
+              localView: hud.localView,
               request: hud.displayRequest,
+              followWindow: hud.followWindow,
+              onFollowWindow: hud.onFollowWindow,
               onMonitor: widget.monitor,
               onDisplay: hud.onSelectDisplay,
               onMode: hud.onSelectVirtualDisplayMode,
@@ -400,33 +412,30 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
         ];
       case _Group.quality:
         return [
-          for (final tier in YqQualityTier.values)
-            _item(
-              'hud_quality_${tier.wireValue}',
-              tier.label,
-              switch (tier) {
-                YqQualityTier.smooth => Icons.speed_rounded,
-                YqQualityTier.hd => Icons.hd_outlined,
-                YqQualityTier.original => Icons.high_quality_outlined,
-              },
-              _live && s.qualitySupported
-                  ? () => hud.onSelectQualityTier(tier)
-                  : null,
-              checked: tier == s.qualityTier,
-            ),
-          _divider(),
+          _segments([
+            for (final tier in YqQualityTier.values)
+              _QualityTierPill(
+                key: Key('hud_quality_${tier.wireValue}'),
+                label: tier.label,
+                enabled: _live && s.qualitySupported,
+                selected: tier == s.qualityTier,
+                onTap: () => hud.onSelectQualityTier(tier),
+              ),
+          ]),
           _caption('目标帧率'),
-          for (final fps in [60, 120, 144])
-            _item(
-              'hud_fps_$fps',
-              '$fps FPS',
-              Icons.slow_motion_video_rounded,
-              _control && s.highFpsSupported && hud.onSelectTargetFps != null
-                  ? () => hud.onSelectTargetFps!(fps)
-                  : null,
-              checked: fps == (s.targetFps > 0 ? s.targetFps : 60),
-            ),
-          _divider(),
+          _segments([
+            for (final fps in [60, 120, 144])
+              _QualityTierPill(
+                key: Key('hud_fps_$fps'),
+                label: '$fps FPS',
+                enabled:
+                    _control &&
+                    s.highFpsSupported &&
+                    hud.onSelectTargetFps != null,
+                selected: fps == (s.targetFps > 0 ? s.targetFps : 60),
+                onTap: () => hud.onSelectTargetFps!(fps),
+              ),
+          ]),
           _caption('色彩采样'),
           for (final mode in YqColorMode.values)
             _item(
@@ -518,6 +527,16 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
       case _Group.input:
         final pointer = s.touchMode == YqTouchMode.pointer;
         return [
+          if (hud.onEnableChineseIme != null)
+            _item(
+              'hud_action_chinese_ime',
+              '中文输入',
+              Icons.translate_rounded,
+              _control && !s.relativeMouse && s.frameSeq > 0
+                  ? _launch(hud.onEnableChineseIme)
+                  : null,
+              detail: '在主控端选词',
+            ),
           _item(
             'hud_action_shortcuts',
             '系统热键',
@@ -670,7 +689,6 @@ class _DesktopControlMenuState extends State<_DesktopControlMenu> {
             _NetworkDetailsCard(
               key: const Key('hud_network_details_card'),
               session: s,
-              signalColor: s.signalColor,
               onClose: _toggleInline,
             ),
           if (_live && s.canUpgradeToGnb && hud.onTriggerGnbHotUpgrade != null)

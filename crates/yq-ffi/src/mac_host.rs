@@ -650,34 +650,39 @@ impl Keys {
 
 impl InputInjector for Input {
     fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
+        self.inject_for_receipt(event).map(drop)
+    }
+
+    fn inject_for_receipt(&mut self, event: &InputKind) -> Result<bool, PlatformError> {
         use InputKind::*;
         let mut keys = self.lock();
         let Some(surface) = keys.surface else {
-            return Ok(());
+            return Ok(false);
         };
         if !unsafe { yqm_screen() && yqm_input() } {
             keys.surface = None;
             keys.revoked = true;
             keys.release();
-            return Ok(());
+            return Ok(false);
         }
         // The Quartz coordinate space may change before the next capture
         // poll. Block input until the new geometry has a fresh keyframe.
         if Surface::current() != surface {
             keys.invalidate_surface();
-            return Ok(());
+            return Ok(false);
         }
         match *event {
             KeyDown { scan, extended } | KeyUp { scan, extended } => {
-                if let Some(code) = keycode(scan, extended) {
-                    let down = matches!(event, KeyDown { .. });
-                    if down {
-                        keys.held.insert(code);
-                    } else if !keys.held.remove(&code) {
-                        return Ok(());
-                    }
-                    unsafe { yqm_key(code, down, keys.modifiers()) };
+                let Some(code) = keycode(scan, extended) else {
+                    return Ok(false);
+                };
+                let down = matches!(event, KeyDown { .. });
+                if down {
+                    keys.held.insert(code);
+                } else if !keys.held.remove(&code) {
+                    return Ok(false);
                 }
+                unsafe { yqm_key(code, down, keys.modifiers()) };
             }
             MouseMove { x, y } => {
                 let button = keys.buttons.first().copied().unwrap_or(-1);
@@ -688,16 +693,20 @@ impl InputInjector for Input {
                 if down {
                     keys.buttons.insert(id);
                 } else if !keys.buttons.remove(&id) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 keys.mouse(if down { 1 } else { 2 }, id, x, y, 0, 0);
             }
             Wheel { dx, dy, x, y } => {
-                if let Some((horizontal, vertical)) = keys.wheel.lines(dx, dy) {
-                    keys.mouse(3, -1, x, y, horizontal, vertical);
-                }
+                let Some((horizontal, vertical)) = keys.wheel.lines(dx, dy) else {
+                    return Ok(false);
+                };
+                keys.mouse(3, -1, x, y, horizontal, vertical);
             }
             Text(ref text) => {
+                if text.is_empty() {
+                    return Ok(false);
+                }
                 for ch in text.chars() {
                     let mut units = [0; 2];
                     let encoded = ch.encode_utf16(&mut units);
@@ -705,9 +714,9 @@ impl InputInjector for Input {
                 }
             }
             ReleaseAll => keys.release(),
-            PointerMode { .. } | MouseRel { .. } | GamepadState { .. } => {}
+            PointerMode { .. } | MouseRel { .. } | GamepadState { .. } => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
     fn release_all(&mut self) -> Result<(), PlatformError> {
         self.lock().release();
@@ -843,4 +852,11 @@ impl Drop for Desktop {
         }
         self.task.abort();
     }
+}
+
+#[test]
+fn input_without_an_active_surface_does_not_issue_receipts() {
+    let mut input: Box<dyn InputInjector> = Box::new(Input::default());
+    let event = InputKind::Text("中".into());
+    assert!(!input.inject_for_receipt(&event).unwrap());
 }

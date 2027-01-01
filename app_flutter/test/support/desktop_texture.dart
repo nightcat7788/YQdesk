@@ -9,7 +9,11 @@ void mockDesktopTexture() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(
     channel,
-    (call) async => call.method == 'ensureTexture' ? 77 : null,
+    (call) async => switch (call.method) {
+      'ensureTexture' => 77,
+      'setSessionWindow' || 'sessionWindowAction' => true,
+      _ => null,
+    },
   );
   addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 }

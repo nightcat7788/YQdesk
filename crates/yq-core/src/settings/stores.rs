@@ -237,6 +237,10 @@ pub struct SettingsFile {
     /// authenticate with this machine's access password / code (default `false`).
     #[serde(default)]
     pub account_require_password: bool,
+    /// Request local confirmation for a verified same-account connection.
+    /// Missing on older installs, which inherit the previous `auth_dual` choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_prompt_only: Option<bool>,
     /// Per-device grouping tags keyed by normalized device id (up to 6 non-empty
     /// deduplicated tags per device, each `<= 16` chars).
     #[serde(default)]
@@ -267,6 +271,11 @@ pub struct SettingsFile {
     /// Persisted auto-enable XInput gamepad pass-through on session start.
     #[serde(default)]
     pub default_gamepad_auto_enable: bool,
+    /// Opt-in sender experiments for new local desktop sessions.
+    #[serde(default)]
+    pub prioritize_motion: bool,
+    #[serde(default)]
+    pub adaptive_text: bool,
 }
 
 pub const ROUTE_MODE_AUTO: &str = "auto";
@@ -310,6 +319,7 @@ impl Default for SettingsFile {
             port_forwards: Vec::new(),
             account_auto_trust: true,
             account_require_password: false,
+            account_prompt_only: None,
             device_tags: BTreeMap::new(),
             device_health_cache: BTreeMap::new(),
             direct_physical_nic: false,
@@ -318,6 +328,8 @@ impl Default for SettingsFile {
             default_color_mode: String::new(),
             default_target_fps: 60,
             default_gamepad_auto_enable: false,
+            prioritize_motion: false,
+            adaptive_text: false,
         }
     }
 }
@@ -1209,6 +1221,7 @@ mod tests {
             }],
             account_auto_trust: false,
             account_require_password: true,
+            account_prompt_only: Some(false),
             device_tags: BTreeMap::from([(
                 "123456789".to_string(),
                 vec!["公司".to_string(), "服务器".to_string()],
@@ -1223,6 +1236,8 @@ mod tests {
             default_color_mode: "yuv444".to_string(),
             default_target_fps: 120,
             default_gamepad_auto_enable: true,
+            prioritize_motion: true,
+            adaptive_text: true,
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);
@@ -1619,6 +1634,7 @@ mod tests {
         assert!(loaded.auth_code);
         assert!(loaded.auth_prompt);
         assert!(!loaded.auth_dual);
+        assert_eq!(loaded.account_prompt_only, None);
         Ok(())
     }
 

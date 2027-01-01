@@ -407,7 +407,7 @@ pub fn enumerate_displays(gpu: &Gpu) -> Result<Vec<DesktopDisplay>, PlatformErro
                 tracing::warn!(
                     error = %error,
                     display_id,
-                    "GetDpiForMonitor 没拿到有效 DPI：缩放按 100 % 报"
+                    "GetDpiForMonitor 没拿到有效 DPI，标记为未知"
                 );
                 dpi_x = 0;
             }
@@ -554,7 +554,7 @@ fn active_display_infos() -> Vec<DisplayPathInfo> {
 /// 形状的输入（桌面坐标 [`RECT`] 与 [`HMONITOR`]）、有效 DPI、刷新率的
 /// 有理数（分子/分母）与 UTF-16 宽名 → [`DesktopDisplay`]。名字经 UTF-16
 /// 到 NUL 后交给 [`DisplayEntry::new`]（32 字符上界在那里落）；缩放 ‰ =
-/// dpi × 1000 ÷ 96（dpi 为 0 = 查询失败，按 100 %）；刷新 mHz =
+/// dpi × 1000 ÷ 96（dpi 为 0 表示未知，不能当作 100 %）；刷新 mHz =
 /// 分子 × 1000 ÷ 分母。测试直接打它。
 fn assemble_entry(
     display_id: u8,
@@ -565,11 +565,7 @@ fn assemble_entry(
     refresh_den: u32,
     friendly_name: &[u16],
 ) -> DesktopDisplay {
-    let scale_permille = if dpi_x > 0 {
-        u16::try_from(dpi_x * 1000 / BASE_DPI).unwrap_or(u16::MAX)
-    } else {
-        1000
-    };
+    let scale_permille = u16::try_from(dpi_x.saturating_mul(1000) / BASE_DPI).unwrap_or(0);
     // 分母 0（查询没配到）按 0 mHz；checked 链一路兜住溢出。
     let refresh_mhz = refresh_num
         .checked_mul(1000)
@@ -677,6 +673,8 @@ mod tests {
         assert_eq!(ntsc.entry.x, 0);
         assert_eq!(ntsc.entry.y, 0);
         assert_eq!(ntsc.entry.name, "", "空名字原样是空");
+        let unknown = assemble_entry(0, RECT::default(), HMONITOR::default(), 0, 0, 0, &[]);
+        assert_eq!(unknown.entry.scale_permille, 0);
     }
 
     #[test]

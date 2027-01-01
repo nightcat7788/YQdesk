@@ -244,7 +244,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
           padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
           child: Material(
             key: const Key('virtual_keybar'),
-            color: const Color(0xF21B2027),
+            color: const Color(0xF2171717),
             borderRadius: BorderRadius.circular(14),
             elevation: 14,
             child: Container(
@@ -278,7 +278,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
                           height: 22,
                           child: VerticalDivider(
                             width: 8,
-                            color: Color(0xFF303944),
+                            color: Color(0xFF303030),
                           ),
                         ),
                         const SizedBox(width: 4),
@@ -338,7 +338,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
                               child: const Icon(
                                 Icons.keyboard_hide_rounded,
                                 size: 15,
-                                color: Color(0xFFCDD6E2),
+                                color: Color(0xFFD4D4D4),
                               ),
                             ),
                           ),
@@ -468,7 +468,7 @@ class _ModifierKeyChip extends StatelessWidget {
             child: Text(
               '$label$suffix',
               style: TextStyle(
-                color: enabled ? fg : const Color(0xFF737E8F),
+                color: enabled ? fg : const Color(0xFF8A8A8A),
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
               ),
@@ -511,7 +511,7 @@ class _ActionKeyChip extends StatelessWidget {
             style: TextStyle(
               color: enabled
                   ? YqPalette.dark.textPrimary
-                  : const Color(0xFF737E8F),
+                  : const Color(0xFF8A8A8A),
               fontSize: 12,
               fontWeight: FontWeight.w600,
             ),
@@ -558,7 +558,7 @@ class _TogglePillChip extends StatelessWidget {
           child: Text(
             label,
             style: TextStyle(
-              color: active ? Colors.white : const Color(0xFFCDD6E2),
+              color: active ? Colors.white : const Color(0xFFD4D4D4),
               fontSize: 11.5,
               fontWeight: FontWeight.w700,
             ),

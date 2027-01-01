@@ -1,0 +1,444 @@
+{
+  "build": "0.5.0+17",
+  "scope": "Internal QA on Windows. Different suites overlap. Real network and install lifecycle pending.",
+  "commandLabels": {
+    "full17": "cargo test --workspace --locked --no-fail-fast -j 3",
+    "opus17": "cargo test --locked -p yq-core --no-fail-fast --features opus",
+    "targeted17": "10 rounds of GNB, Mac and frame limit regressions",
+    "phase17": "tools/check-phase3.ps1, 10 rounds",
+    "gpu17": "Opt-in hardware tests on Windows",
+    "focus17": "GNB host and presence tests",
+    "vsuite17": "Release video integration",
+    "vlib17": "Release testutil library",
+    "adapt17": "Release adapt_v2",
+    "send17": "Release recovery, sender_pipeline, writer_stream_bound",
+    "parse": "Release parse_fuzz, file_parse_fuzz",
+    "raudio17": "Release audio_loop",
+    "audio17": "5 repeats audio_loop",
+    "load17": "Release audio_loop x 3 pairs, 0 and 6 additional compression workers"
+  },
+  "rust": {
+    "full17": {
+      "passed": 1495,
+      "failed": 0,
+      "ignored": 49,
+      "failedNames": []
+    },
+    "opus17": {
+      "passed": 763,
+      "failed": 0,
+      "ignored": 2,
+      "failedNames": []
+    },
+    "targeted17": {
+      "passed": 550,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "gpu17": {
+      "passed": 20,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "focus17": {
+      "passed": 10,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "phase17": {
+      "passed": 130,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "vsuite17": {
+      "passed": 54,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "vlib17": {
+      "passed": 372,
+      "failed": 0,
+      "ignored": 1,
+      "failedNames": []
+    },
+    "adapt17": {
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "send17": {
+      "passed": 23,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "parse": {
+      "passed": 12,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "raudio17": {
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "audio17": {
+      "passed": 15,
+      "failed": 0,
+      "ignored": 0,
+      "failedNames": []
+    },
+    "load17": {
+      "passed": 17,
+      "failed": 1,
+      "ignored": 0,
+      "failedNames": [
+        "under_two_percent_loss_the_audio_stays_within_the_m10_bounds"
+      ]
+    }
+  },
+  "newRegressionTests": [
+    "gnb::tests::managed_starts_never_enable_port_sweeps_or_multiple_sockets",
+    "gnb_host::tests::short_lived_local_processes_cannot_restart_forever",
+    "gnb_host::tests::stop_write_failures_are_visible_and_the_request_can_be_replayed",
+    "gnb_runner::tests::only_sustained_ready_samples_restore_the_retry_budget",
+    "gnb_runner::tests::startup_errors_and_short_lived_children_share_a_bounded_retry_budget",
+    "presence_host::tests::offline_overlay_refresh_backs_off_stops_and_keeps_the_foreground_path",
+    "presence_host::tests::repeated_refresh_notifications_cannot_exhaust_the_host_in_one_burst"
+  ],
+  "ignoredInWorkspace": [
+    {
+      "test": "controller_exits_zero_when_the_connection_ends",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "controller_shows_a_frame_from_a_controlled_process",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "the_first_text_render_is_split_into_fonts_and_the_rest",
+      "reason": "需要桌面会话和显卡（会弹出真实窗口）",
+      "rerun": "pending"
+    },
+    {
+      "test": "the_node_key_survives_a_second_start",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "handles_are_send_and_updatable_from_another_thread",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "main_window_handle_creates_and_setters_do_not_panic",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "the_glue_attaches_to_a_real_window_and_the_filter_goes_on_it",
+      "reason": "需要桌面会话和显卡（会弹出真实窗口）",
+      "rerun": "pending"
+    },
+    {
+      "test": "stream_window_handle_creates_and_setters_do_not_panic",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "capture_exclude::tests::a_real_top_level_window_is_excluded_cloaked_and_a_wrong_title_fails",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "short_stream_run_produces_a_report",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "a_first_frame_over_the_internet",
+      "reason": "需要部署好的 yq-server 与第二台在线的 Windows 电脑（YQ_BENCH_SERVER_URL / YQ_BENCH_REGISTRATION_CODE / YQ_BENCH_PEER_SHORT_ID，对端要访问码时再加 YQ_BENCH_PEER_CODE）",
+      "rerun": "pending"
+    },
+    {
+      "test": "scene_window_can_be_created_again_after_drop",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "scene_window_creates_ticks_and_pumps_with_the_expected_title",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "discovery::tests::a_real_mdns_round_trip_needs_a_network_interface",
+      "reason": "needs a network interface on a live network (real multicast)",
+      "rerun": "pending"
+    },
+    {
+      "test": "a_real_network_switch_keeps_the_session",
+      "reason": "需要两块网卡各连一个网络（YQ_ADAPTER_A/YQ_ADAPTER_B）与一台双网可达、已信任本机的对端（YQ_PEER_ADDR）",
+      "rerun": "pending"
+    },
+    {
+      "test": "encoder::tests::poisoned_encoder_fails_every_entry_point",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "loopback_delivers_what_the_machine_plays",
+      "reason": "需要真实的默认音频设备与桌面会话；证明回环采集、设备节拍播放与端点静音真的工作",
+      "rerun": "pending"
+    },
+    {
+      "test": "mute_round_trips_and_restores",
+      "reason": "需要真实的默认音频设备与桌面会话；证明回环采集、设备节拍播放与端点静音真的工作",
+      "rerun": "pending"
+    },
+    {
+      "test": "sink_plays_a_sine_to_the_default_device",
+      "reason": "需要真实的默认音频设备与桌面会话；证明回环采集、设备节拍播放与端点静音真的工作",
+      "rerun": "pending"
+    },
+    {
+      "test": "dxgi_pool_keeps_two_frames_valid_and_reuses_textures",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "dxgi_returns_none_on_static_screen",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "frame_latency_is_sane",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "text_written_by_one_handle_is_read_by_another_and_bumps_the_sequence",
+      "reason": "会改写系统剪贴板",
+      "rerun": "pending"
+    },
+    {
+      "test": "bgra_to_nv12_matches_bt709_on_color_blocks",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "decoder_follows_stream_size_after_renegotiation",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "the_switch_rebuilds_the_pipeline_and_the_picture_returns",
+      "reason": "需要桌面会话和显卡（真切换还要第二台显示器才有意义；单屏机器跑 0→0 的全重建路径）",
+      "rerun": "pending"
+    },
+    {
+      "test": "encodes_120_frames_at_about_the_requested_bitrate",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "lists_hardware_encoders_on_the_render_gpu",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "pipelined_encode_keeps_order_and_count",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "warp_adapter_lists_no_hardware_encoders",
+      "reason": "需要构造 WARP 适配器的 D3D11 设备",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "rebuild_at_moves_the_padding_budget_and_starts_on_a_keyframe",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "rich_content_is_not_held_to_the_bitrate_in_either_mode",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "set_bitrate_kbps_is_accepted_but_not_followed",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "two_encoders_built_alike_emit_identical_bytes",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "unconstrained_vbr_pads_nothing_at_either_bitrate",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "a_scaled_rebuild_produces_a_keyframe_at_the_scaled_size",
+      "reason": "需要桌面会话和显卡；证明缩放重建的尺寸契约（输出尺寸为缩放档且首帧为关键帧）",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "intra_refresh_claims_and_sets_without_failing",
+      "reason": "需要桌面会话和显卡；证明渐进刷新能力探测与开关不报错并记录逐帧字节数",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "gpu_flush_and_wait_actually_waits",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "pick_render_gpu_matches_primary_monitor",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "upload_then_readback_round_trips",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "in_process_loop_survives_two_percent_loss",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "real_media_loop_over_loopback",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "tagged_double_clicks_and_title_bar_clicks_never_reach_the_filtered_window",
+      "reason": "需要桌面会话，且用户不能在操作（会注入输入）",
+      "rerun": "pending"
+    },
+    {
+      "test": "tagged_injection_is_swallowed_and_never_reaches_a_window",
+      "reason": "需要桌面会话，且用户不能在操作（会注入输入）",
+      "rerun": "pending"
+    },
+    {
+      "test": "the_window_filter_drops_tagged_input_and_passes_untagged",
+      "reason": "需要桌面会话，且用户不能在操作（会注入输入）",
+      "rerun": "pending"
+    },
+    {
+      "test": "presenter_shows_frames_through_the_shared_handle",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "pending"
+    },
+    {
+      "test": "encode_decode_round_trip_quality_is_reasonable",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "synth_4k_frames_arrive_at_the_requested_cadence_and_encode",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    },
+    {
+      "test": "synth_plain_4k_frames_stay_on_cadence_and_encode",
+      "reason": "需要桌面会话和显卡",
+      "rerun": "gpu17: passed"
+    }
+  ],
+  "earlierRuns": {
+    "workspace": {
+      "passed": 1488,
+      "failed": 0,
+      "ignored": 49,
+      "failedNames": []
+    },
+    "opus": {
+      "passed": 762,
+      "failed": 1,
+      "ignored": 2,
+      "failedNames": [
+        "under_two_percent_loss_the_audio_stays_within_the_m10_bounds"
+      ]
+    },
+    "audio": {
+      "passed": 14,
+      "failed": 1,
+      "ignored": 0,
+      "failedNames": [
+        "under_two_percent_loss_the_audio_stays_within_the_m10_bounds"
+      ]
+    },
+    "workspace17": {
+      "passed": 1494,
+      "failed": 1,
+      "ignored": 49,
+      "failedNames": [
+        "under_two_percent_loss_the_audio_stays_within_the_m10_bounds"
+      ]
+    }
+  },
+  "earlierAudioFailures": {
+    "opus": {
+      "concealed": 13,
+      "lost": 31,
+      "dropped_late": 20,
+      "max_write_gap_ms": 98.7161,
+      "max_capture_gap_ms": 25.7358,
+      "write_gaps_above_40_ms": 11
+    },
+    "audio": {
+      "concealed": 10,
+      "lost": 17,
+      "dropped_late": 9,
+      "max_write_gap_ms": 66.2677,
+      "max_capture_gap_ms": 39.6805,
+      "write_gaps_above_40_ms": 15
+    },
+    "workspace17": {
+      "concealed": 12,
+      "lost": 23,
+      "dropped_late": 13,
+      "max_write_gap_ms": 67.6978,
+      "max_capture_gap_ms": 41.9273,
+      "write_gaps_above_40_ms": 16
+    }
+  },
+  "earlierNote": "workspace is baseline +16. opus, audio and workspace17 are earlier overlapping runs, prior to final retest. Additional earlier focused repetition interrupted by a locked build output, rerun with frozen test binaries.",
+  "static": {
+    "format": "passed",
+    "clippy": "passed",
+    "flutterAnalyze": "passed"
+  },
+  "flutter": {
+    "testsPassed": 287,
+    "windowsStartupSmoke": 1
+  },
+  "python": {
+    "toolTestsPassed": 19,
+    "macPairTestsPassed": 6
+  },
+  "package": {
+    "portableEntries": 33,
+    "installerEntries": 33,
+    "gnbComponents": 8,
+    "signature": "NotSigned",
+    "adminPreflight": "blocked",
+    "publicDistribution": "blocked"
+  }
+}

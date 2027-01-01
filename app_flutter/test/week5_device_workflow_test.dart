@@ -119,9 +119,11 @@ void main() {
     tester,
   ) async {
     const channel = MethodChannel('yqdesk/mac_host');
+    const appPath = '/Applications/YQdesk.app';
     final messenger = tester.binding.defaultBinaryMessenger;
     final calls = <String>[];
-    final status = {
+    final status = <String, Object>{
+      'appPath': appPath,
       'supported': true,
       'control': true,
       'screen': false,
@@ -137,6 +139,15 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(calls, ['status']);
+    expect(find.text('查看桌面需要屏幕录制权限，操作键鼠还需要辅助功能权限'), findsOneWidget);
+    expect(find.textContaining('退出 YQdesk'), findsOneWidget);
+    expect(find.text(appPath), findsNothing);
+    await tester.tap(find.text('查看应用路径'));
+    await tester.pumpAndSettle();
+    expect(find.text(appPath), findsOneWidget);
+    await tester.tap(find.text('收起应用路径'));
+    await tester.pumpAndSettle();
+    expect(find.text(appPath), findsNothing);
     status['screen'] = true;
     await tester.tap(find.text('屏幕录制'));
     await tester.pumpAndSettle();
@@ -149,6 +160,15 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
     expect(find.text('屏幕与键鼠权限已就绪'), findsOneWidget);
+    expect(find.textContaining('退出 YQdesk'), findsNothing);
+    status.remove('appPath');
+    status['screen'] = false;
+    await tester.tap(find.byTooltip('重新检查权限'));
+    await tester.pumpAndSettle();
+    expect(find.text('允许屏幕录制后，对端才能查看这台 Mac'), findsOneWidget);
+    expect(find.text('查看应用路径'), findsNothing);
+    expect(find.text('辅助功能'), findsNothing);
+    status['screen'] = true;
     status['control'] = false;
     await tester.tap(find.byTooltip('重新检查权限'));
     await tester.pumpAndSettle();

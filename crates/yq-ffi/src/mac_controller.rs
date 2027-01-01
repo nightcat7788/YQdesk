@@ -293,23 +293,28 @@ pub(crate) fn frame_metrics() -> (u64, u32, u32) {
 
 #[cfg_attr(target_os = "macos", unsafe(no_mangle))]
 pub extern "C" fn yq_ffi_mac_set_frame_callback(callback: Option<Notify>) {
-    let mut slot = surface();
-    slot.callback = callback;
-    slot.taken = 0;
-    slot.rendered = None;
-    let ready = slot.latest.is_some();
-    drop(slot);
-    if ready {
-        notify(callback);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut slot = surface();
+        slot.callback = callback;
+        slot.taken = 0;
+        slot.rendered = None;
+        let ready = slot.latest.is_some();
+        drop(slot);
+        if ready {
+            notify(callback);
+        }
+    }));
 }
 
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn yq_ffi_mac_copy_pixel_buffer() -> *mut std::ffi::c_void {
-    surface()
-        .copy()
-        .map_or(std::ptr::null_mut(), native::Pixel::retain)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        surface()
+            .copy()
+            .map_or(std::ptr::null_mut(), native::Pixel::retain)
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 struct MacDecoder {

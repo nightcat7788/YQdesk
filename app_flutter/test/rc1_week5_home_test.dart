@@ -94,19 +94,19 @@ void main() {
       final first = _key('recent_device_card_100000000');
       expect(first.hitTestable(), findsOneWidget);
       expect(_key('connect_partner_button').hitTestable(), findsOneWidget);
+      expect(
+        tester.getBottomLeft(partner).dy,
+        lessThan(tester.getTopLeft(recent).dy),
+      );
       if (phone) {
-        expect(
-          tester.getBottomLeft(partner).dy,
-          lessThan(tester.getTopLeft(recent).dy),
-        );
         expect(
           tester.getBottomLeft(recent).dy,
           lessThan(tester.getTopLeft(local).dy),
         );
       } else {
         expect(
-          tester.getBottomLeft(recent).dy,
-          lessThan(tester.getTopLeft(partner).dy),
+          tester.getBottomLeft(local).dy,
+          lessThan(tester.getTopLeft(recent).dy),
         );
         expect(
           tester.getTopRight(partner).dx,

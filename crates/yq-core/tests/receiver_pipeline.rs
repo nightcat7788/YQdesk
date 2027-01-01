@@ -515,6 +515,192 @@ impl yq_core::platform::Decoder for FailingDecoder {
 }
 
 #[tokio::test]
+async fn sampled_echo_requires_injection_and_a_new_capture_on_the_same_receiver() {
+    let (host, client) = connected_pair_announcing(permission::CONTROL, 0, 0).await;
+    let (injector, task) = start_fake_input(&host);
+    let input = client.open_input().await.unwrap();
+    let mut rx = run_receiver(
+        client.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&host, 0, true).await;
+    assert_eq!(
+        wait_for_traces(&rx, Duration::from_secs(2), vec![], &[0]).await,
+        [0]
+    );
+    let mut control = client.subscribe_control();
+    let mut features = host.subscribe_peer_features();
+    // Activity just before opting in cannot use up the first 500 ms sample.
+    input
+        .send(InputEvent {
+            seq: 0,
+            t_ns: monotonic_ns(),
+            kind: InputKind::Text("中".into()),
+        })
+        .unwrap();
+    wait_events(&injector, 1).await;
+    client
+        .send_control(ControlMessage::Features {
+            flags: FEATURE_INPUT_ECHO,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        features.wait_for(|f| f.has(FEATURE_INPUT_ECHO)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let sent = monotonic_ns();
+    input
+        .send(InputEvent {
+            seq: 1,
+            t_ns: sent,
+            kind: InputKind::KeyDown {
+                scan: 30,
+                extended: false,
+            },
+        })
+        .unwrap();
+    wait_events(&injector, 2).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let ControlMessage::InputApplied { sent_ns, .. } = control.recv().await.unwrap() {
+                assert_eq!(sent_ns, sent);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let acknowledged = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.snapshot.wait_for(|s| s.input_ack_rtt_ns.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .input_ack_rtt_ns
+    .unwrap();
+    assert!(acknowledged <= monotonic_ns() - sent);
+    assert_eq!(rx.snapshot.borrow().input_echo_ns, None);
+    // A static pass is re-stamped after the injection but still carries old pixels.
+    let mut cached = header(1, false, 8);
+    cached.flags |= FLAG_STATIC_REFINE;
+    let mut writer = host.open_video(&cached).await.unwrap();
+    writer.write_payload(&1_u64.to_le_bytes()).await.unwrap();
+    writer.finish().unwrap();
+    let idle = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.snapshot.wait_for(|s| s.report.decoded >= 2),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(idle.input_echo_ns, None);
+    assert_eq!(idle.input_ack_rtt_ns, Some(acknowledged));
+    assert_eq!(idle.submit_interval_samples, 0);
+    assert!(idle.last_submit_ns.is_some());
+    send(&host, 2, false).await;
+    let seen = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.snapshot.wait_for(|s| s.input_echo_ns.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .input_echo_ns
+    .unwrap();
+    assert!((1..=monotonic_ns() - sent).contains(&seen));
+    assert_eq!(rx.snapshot.borrow().input_ack_rtt_ns, Some(acknowledged));
+    assert_eq!(rx.snapshot.borrow().submit_interval_samples, 1);
+    assert!(rx.snapshot.borrow().last_submit_ns > idle.last_submit_ns);
+    // Closing the monitor must stop receipts without stopping remote input.
+    client
+        .send_control(ControlMessage::Features { flags: 0 })
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        features.wait_for(|f| !f.has(FEATURE_INPUT_ECHO)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(510)).await;
+    input
+        .send(InputEvent {
+            seq: 2,
+            t_ns: monotonic_ns(),
+            kind: InputKind::Text("a".into()),
+        })
+        .unwrap();
+    wait_events(&injector, 3).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), async {
+            loop {
+                if matches!(
+                    control.recv().await.unwrap(),
+                    ControlMessage::InputApplied { .. }
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_err()
+    );
+    drop(input);
+    task.await.unwrap().unwrap();
+    rx.stop();
+    rx.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_last_delta_requests_repair_without_another_update() {
+    struct BadDelta;
+    impl Decoder for BadDelta {
+        fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
+            if frame.header.seq == 1 {
+                return Err(PlatformError::Other("lost reference".into()));
+            }
+            decoder().decode(frame)
+        }
+    }
+    let (host, client) = connected_pair().await;
+    let mut requests = host.subscribe_control();
+    let rx = run_receiver(
+        client,
+        BadDelta,
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&host, 0, true).await;
+    assert_eq!(
+        wait_for_traces(&rx, Duration::from_secs(2), vec![], &[0]).await,
+        [0]
+    );
+    send(&host, 1, false).await;
+    assert_eq!(
+        first_keyframe_request(&mut requests, Duration::from_secs(2)).await,
+        1
+    );
+    send(&host, 2, true).await;
+    assert_eq!(
+        wait_for_traces(&rx, Duration::from_secs(2), vec![], &[2]).await,
+        [2]
+    );
+    rx.stop();
+    rx.join().await.unwrap();
+}
+
+#[tokio::test]
 async fn decoder_give_up_stops_the_pipeline_and_join_names_the_reason() {
     let (remote, session) = connected_pair().await;
     let receiver = run_receiver(

@@ -4,6 +4,7 @@ import 'dart:ffi' as ffi;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:ui' show AppLifecycleState, FlutterView, PlatformDispatcher;
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
@@ -324,8 +325,18 @@ class YqVideoTextureChannel {
   }
 
   final MethodChannel _channel;
+  VoidCallback? onSessionClose;
+  ValueChanged<String>? onSessionWindow;
+  ValueChanged<AppLifecycleState>? onSessionLifecycle;
+  FlutterView? get sessionView {
+    final platform = PlatformDispatcher.instance;
+    return platform.views.where((v) => v != platform.implicitView).singleOrNull;
+  }
+
+  // Bind the drop to the current connection before another event can switch it.
   final StreamController<List<String>> _droppedFilesController =
-      StreamController<List<String>>.broadcast();
+      StreamController<List<String>>.broadcast(sync: true);
+  bool _fileDragActive = false;
   final StreamController<void> _cursorUnlockedController =
       StreamController<void>.broadcast();
   bool _nativeRawMouseActive = false;
@@ -344,7 +355,7 @@ class YqVideoTextureChannel {
   /// Test helper allowing widget tests to simulate native OS file drops.
   @visibleForTesting
   void emitDroppedFilesForTest(List<String> paths) {
-    if (!_disposed && paths.isNotEmpty) {
+    if (!_disposed && !_fileDragActive && paths.isNotEmpty) {
       _droppedFilesController.add(List<String>.unmodifiable(paths));
     }
   }
@@ -359,6 +370,24 @@ class YqVideoTextureChannel {
   }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onSessionWindow' && call.arguments is String) {
+      final event = call.arguments as String;
+      switch (event) {
+        case 'inactive':
+          onSessionLifecycle?.call(AppLifecycleState.inactive);
+        case 'hidden':
+          onSessionLifecycle?.call(AppLifecycleState.hidden);
+        case 'resumed':
+          onSessionLifecycle?.call(AppLifecycleState.resumed);
+        default:
+          onSessionWindow?.call(event);
+      }
+      return true;
+    }
+    if (call.method == 'onSessionClose') {
+      onSessionClose?.call();
+      return true;
+    }
     if (call.method == 'onAndroidFrameReady') {
       final args = call.arguments;
       if (args is Map && _markAndroidFrame(args['generation'])) {
@@ -368,12 +397,12 @@ class YqVideoTextureChannel {
     }
     if (call.method == 'onFilesDropped') {
       final raw = call.arguments;
-      if (raw is List) {
+      if (raw is List && !_fileDragActive && !_disposed) {
         final paths = raw
-            .map((e) => e?.toString() ?? '')
-            .where((p) => p.isNotEmpty)
+            .whereType<String>()
+            .where((p) => p.trim().isNotEmpty && !p.contains('\x00'))
             .toList(growable: false);
-        if (paths.isNotEmpty && !_disposed) {
+        if (paths.isNotEmpty) {
           _droppedFilesController.add(paths);
         }
       }
@@ -423,6 +452,32 @@ class YqVideoTextureChannel {
       // Non-Windows or test harness without runner channel.
     } on PlatformException {
       // Ignore cleanup errors.
+    }
+  }
+
+  Future<bool> enableChineseIme() async {
+    try {
+      return await _channel.invokeMethod<bool>('enableChineseIme') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  Future<bool> setSessionWindow(String mode) =>
+      _windowCommand('setSessionWindow', mode);
+
+  Future<bool> sessionWindowAction(String action) =>
+      _windowCommand('sessionWindowAction', action);
+
+  Future<bool> _windowCommand(String method, String argument) async {
+    try {
+      return await _channel.invokeMethod<dynamic>(method, argument) == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 
@@ -553,6 +608,39 @@ class YqVideoTextureChannel {
     }
   }
 
+  Future<String> startFileDrag(YqTransferItem item, String receiveDir) async {
+    if (_disposed || defaultTargetPlatform != TargetPlatform.windows) {
+      return 'invalid';
+    }
+    if (_fileDragActive) return 'busy';
+    _fileDragActive = true;
+    try {
+      return await _channel.invokeMethod<String>('startFileDrag', {
+            'path': item.localPath,
+            'receiveDir': receiveDir,
+            'expectedSize': item.size,
+          }) ??
+          'error';
+    } on MissingPluginException {
+      return 'error';
+    } on PlatformException {
+      return 'error';
+    } finally {
+      _fileDragActive = false;
+    }
+  }
+
+  Future<void> cancelFileDrag() async {
+    if (!_fileDragActive || _disposed) return;
+    try {
+      await _channel.invokeMethod<void>('cancelFileDrag');
+    } on MissingPluginException {
+      // The runner is shutting down.
+    } on PlatformException {
+      // The native drag may already have ended.
+    }
+  }
+
   Future<List<String>> pickFiles() async {
     try {
       final result = await _channel.invokeMethod<dynamic>('pickFiles');
@@ -602,8 +690,12 @@ class YqVideoTextureChannel {
 
   void dispose() {
     if (_disposed) return;
+    unawaited(cancelFileDrag());
     _disposed = true;
     _nativeRawMouseActive = false;
+    onSessionClose = null;
+    onSessionWindow = null;
+    onSessionLifecycle = null;
     _onAndroidReady = null;
     _channel.setMethodCallHandler(null);
     unawaited(_droppedFilesController.close());
@@ -815,6 +907,8 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   final _YqNativeBindings? _native;
+  bool managingSessionWindow = false;
+
   final YqVideoTextureChannel videoTexture;
   StreamSubscription<void>? _cursorUnlockedSub;
   Timer? _pollTimer;
@@ -865,6 +959,15 @@ class YqFfiBridge extends ChangeNotifier {
     };
     dispatch({'op': 'save_ui_preferences', 'themeMode': wire});
   }
+
+  YqCommandResult saveHostVideoPreferences({
+    bool? prioritizeMotion,
+    bool? adaptiveText,
+  }) => dispatch({
+    'op': 'save_ui_preferences',
+    'prioritizeMotion': ?prioritizeMotion,
+    'adaptiveText': ?adaptiveText,
+  });
 
   void setDefaultStreamPreferences({
     YqColorMode? colorMode,
@@ -936,6 +1039,8 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   final List<String> mockSentTexts = <String>[];
+  @visibleForTesting
+  String? mockNextTextError;
   int _lastNativeRevision = 0;
   String _lastConnectTarget = '';
   String _lastConnectPermission = 'control';
@@ -944,6 +1049,13 @@ class YqFfiBridge extends ChangeNotifier {
   bool _startInDesktopPreview = false;
   bool get startInDesktopPreview => _startInDesktopPreview;
   String get lastConnectTarget => _lastConnectTarget;
+  String get lastConnectModeLabel {
+    if (_lastConnectHeadlessFiles) return '文件传输';
+    if (_lastConnectHeadlessTerminal) return '终端';
+    if (_startInDesktopPreview) return '桌面预览 · 仅观看';
+    return _lastConnectPermission == 'view' ? '仅观看' : '远程控制';
+  }
+
   @visibleForTesting
   final List<Map<String, dynamic>> mockDispatchedCommands = [];
   @visibleForTesting
@@ -995,16 +1107,13 @@ class YqFfiBridge extends ChangeNotifier {
       _pendingDisplay = null;
       videoTexture._clearAndroidFrame();
       _colorApplied = _fpsApplied = _padApplied = false;
-    } else if (defaultTargetPlatform == TargetPlatform.android &&
-        (prev.headlessTerminal != next.headlessTerminal ||
-            prev.headlessFiles != next.headlessFiles ||
-            (prev.displays.any((d) => d.active) &&
-                prev.displays.where((d) => d.active).firstOrNull?.idLabel !=
-                    next.displays
-                        .where((d) => d.active)
-                        .firstOrNull
-                        ?.idLabel))) {
-      videoTexture._clearAndroidFrame();
+    } else if (defaultTargetPlatform == TargetPlatform.android) {
+      final active = prev.activeDisplay;
+      if (prev.headlessTerminal != next.headlessTerminal ||
+          prev.headlessFiles != next.headlessFiles ||
+          (active != null && active.idLabel != next.activeDisplay?.idLabel)) {
+        videoTexture._clearAndroidFrame();
+      }
     }
     if (prev.isActive != next.isActive ||
         (next.isActive && prev.peerLabel != next.peerLabel)) {
@@ -1012,11 +1121,24 @@ class YqFfiBridge extends ChangeNotifier {
       _sessionColor = null;
       _sessionFps = null;
       _sessionPad = null;
+    } else if ((_canTransferFiles(prev) && !_canTransferFiles(next)) ||
+        prev.activeDisplay?.idLabel != next.activeDisplay?.idLabel ||
+        prev.headlessFiles != next.headlessFiles ||
+        prev.headlessTerminal != next.headlessTerminal ||
+        prev.fileTransfer.receiveDir != next.fileTransfer.receiveDir) {
+      // Restoring access or switching back must not revive an old gesture.
+      _sessionEpoch++;
     }
     final pending = _pendingDisplay;
     if (pending != null &&
         (defaultTargetPlatform == TargetPlatform.android ||
             next.frameSeq > pending.before) &&
+        (pending.requestId == null ||
+            (next.frameSeq > prev.frameSeq &&
+                next.displays.where((d) => d.active).singleOrNull?.idLabel ==
+                    pending.id &&
+                next.displayReport.requestId == pending.requestId &&
+                next.displayReport.displayId.toString() == pending.id)) &&
         (pending.id == null ||
             next.displays.any((d) => d.active && d.idLabel == pending.id))) {
       _pendingDisplay = null;
@@ -1026,7 +1148,7 @@ class YqFfiBridge extends ChangeNotifier {
   // A live transport alone cannot tell us if a control surface is visible.
   // The screen owns registration. Media readiness belongs to this session.
   bool _controlSurfaceMounted = false;
-  ({String? id, String? attempt, int before})? _pendingDisplay;
+  ({String? id, String? attempt, int before, int? requestId})? _pendingDisplay;
   bool get awaitingDisplay => _pendingDisplay != null;
 
   void setControlSurfaceMounted(bool mounted) {
@@ -1038,8 +1160,7 @@ class YqFfiBridge extends ChangeNotifier {
   bool get hasDesktopFrame {
     final s = _state.session;
     return s.phase == YqSessionPhase.connected &&
-        !s.headlessTerminal &&
-        !s.headlessFiles &&
+        !s.isHeadless &&
         s.width > 0 &&
         s.height > 0 &&
         _pendingDisplay == null &&
@@ -1365,8 +1486,7 @@ class YqFfiBridge extends ChangeNotifier {
     final s = _state.session;
     if (s.phase != YqSessionPhase.connected ||
         s.desktopReadOnly ||
-        s.headlessFiles ||
-        s.headlessTerminal ||
+        s.isHeadless ||
         s.pinAlert != null) {
       return;
     }
@@ -1447,6 +1567,11 @@ class YqFfiBridge extends ChangeNotifier {
 
   // ---- Typed command helpers ----
 
+  void setInputFeedback(bool enabled) {
+    // Optional on older native libraries. No retries on ordinary HUD updates.
+    dispatch({'op': 'set_input_feedback', 'enabled': enabled});
+  }
+
   YqCommandResult toggleAllowRemote() =>
       dispatch({'op': 'toggle_allow_remote'});
 
@@ -1457,8 +1582,16 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult disconnectAll() => dispatch({'op': 'disconnect_all'});
 
-  YqCommandResult answerPrompt(String decision, {required bool trust}) =>
-      dispatch({'op': 'prompt_answer', 'decision': decision, 'trust': trust});
+  YqCommandResult answerPrompt(
+    String decision, {
+    required String requestId,
+    required bool trust,
+  }) => dispatch({
+    'op': 'prompt_answer',
+    'requestId': requestId,
+    'decision': decision,
+    'trust': trust,
+  });
 
   YqShareParseResult parseShareText(String text) {
     // Older invitations carry the device ID in the host. Resolve them the
@@ -1534,6 +1667,7 @@ class YqFfiBridge extends ChangeNotifier {
     bool? allowTerminal,
     bool? accountAutoTrust,
     bool? accountRequirePassword,
+    bool? accountPromptOnly,
   }) => dispatch({
     'op': 'save_security',
     'authCode': authCode,
@@ -1543,6 +1677,7 @@ class YqFfiBridge extends ChangeNotifier {
     'allowTerminal': ?allowTerminal,
     'accountAutoTrust': ?accountAutoTrust,
     'accountRequirePassword': ?accountRequirePassword,
+    'accountPromptOnly': ?accountPromptOnly,
   });
 
   // ---- Account & Multi-Device Binding commands ----
@@ -1651,6 +1786,61 @@ class YqFfiBridge extends ChangeNotifier {
     'refreshHz': refreshHz,
   });
 
+  // A mode can survive selecting a different (physical) screen. Only the
+  // current peer report and a unique active screen may identify the target.
+  int? get followDisplayId {
+    final s = _state.session;
+    final report = s.displayReport;
+    if ((defaultTargetPlatform != TargetPlatform.windows &&
+            defaultTargetPlatform != TargetPlatform.macOS) ||
+        (defaultTargetPlatform == TargetPlatform.macOS &&
+            _lastConnectPermission == 'view') ||
+        s.phase != YqSessionPhase.connected ||
+        s.desktopReadOnly ||
+        s.isHeadless ||
+        s.pinAlert != null ||
+        _state.prompt != null ||
+        !s.virtualDisplaySupported ||
+        !s.virtualDisplayFollowSupported ||
+        !s.remoteVddReady ||
+        s.virtualDisplayMode == YqVirtualDisplayMode.off ||
+        report.seq <= 0 ||
+        report.displayId == null ||
+        report.width <= 0 ||
+        report.height <= 0 ||
+        (report.requestId != 0 && !report.accepted)) {
+      return null;
+    }
+    final active = s.displays.where((d) => d.active).singleOrNull;
+    return active?.idLabel == report.displayId.toString()
+        ? report.displayId
+        : null;
+  }
+
+  YqCommandResult resizeVirtualDisplay({
+    required int requestId,
+    required int displayId,
+    required int width,
+    required int height,
+    required int refreshHz,
+  }) {
+    if (requestId <= 0 || !hasDesktopFrame || followDisplayId != displayId) {
+      return const YqCommandResult(ok: false, message: '当前虚拟屏不可调整');
+    }
+    return _dispatchDisplayChange(
+      {
+        'op': 'resize_virtual_display',
+        'requestId': requestId,
+        'displayId': displayId,
+        'width': width,
+        'height': height,
+        'refreshHz': refreshHz,
+      },
+      id: displayId,
+      requestId: requestId,
+    );
+  }
+
   // ---- v3 Phase 4 Time-Limited Read-Only Web Share commands ----
 
   YqCommandResult shareCreate({int ttlSecs = 900}) =>
@@ -1697,6 +1887,12 @@ class YqFfiBridge extends ChangeNotifier {
     bool headlessFiles = false,
     bool preview = false,
   }) {
+    if (managingSessionWindow &&
+        _state.session.isActive &&
+        !(_state.session.phase == YqSessionPhase.error &&
+            target.trim() == _lastConnectTarget)) {
+      return const YqCommandResult(ok: false, message: '已有远控窗口，请先结束当前会话');
+    }
     final trimmedTarget = target.trim();
     final headless = headlessTerminal || headlessFiles;
     final effectivePermission = headless
@@ -1748,7 +1944,8 @@ class YqFfiBridge extends ChangeNotifier {
         _pendingDisplay = (
           id: null,
           attempt: pending.attempt,
-          before: pending.before,
+          before: max(pending.before, _state.session.frameSeq),
+          requestId: null,
         );
       }
       desktopVisibility._videoChoice(paused);
@@ -1822,8 +2019,12 @@ class YqFfiBridge extends ChangeNotifier {
       dispatch({'op': 'pin_answer', 'trust': trust});
 
   YqCommandResult selectDisplay(Object id) {
-    if (_pendingDisplay == null &&
-        _state.session.displays.any((d) => d.active && d.rawId == id)) {
+    // A same-screen fallback may only send the numbered resize reply.
+    // Do not replace its frame gate with an unrelated switch request.
+    final pending = _pendingDisplay;
+    if ((pending?.requestId != null && pending?.id == id.toString()) ||
+        (pending == null &&
+            _state.session.displays.any((d) => d.active && d.rawId == id))) {
       return const YqCommandResult(ok: true);
     }
     if ((defaultTargetPlatform == TargetPlatform.windows ||
@@ -1838,6 +2039,7 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult _dispatchDisplayChange(
     Map<String, dynamic> change, {
     Object? id,
+    int? requestId,
   }) {
     final android = defaultTargetPlatform == TargetPlatform.android;
     if (!(android && id != null) &&
@@ -1849,10 +2051,12 @@ class YqFfiBridge extends ChangeNotifier {
     // Block input now, then require a fresh native frame receipt on that screen.
     releaseAllInput();
     final previous = _pendingDisplay;
+    _sessionEpoch++;
     _pendingDisplay = (
       id: id?.toString(),
       attempt: _state.connectionTrace?.attemptId,
-      before: previous?.before ?? _state.session.frameSeq,
+      before: max(previous?.before ?? 0, _state.session.frameSeq),
+      requestId: requestId,
     );
     final result = dispatch(change);
     if (!result.ok) {
@@ -1878,8 +2082,7 @@ class YqFfiBridge extends ChangeNotifier {
         _state.prompt == null &&
         _state.session.pinAlert == null &&
         _state.session.phase == YqSessionPhase.connected &&
-        !_state.session.headlessTerminal &&
-        !_state.session.headlessFiles &&
+        !_state.session.isHeadless &&
         !_state.session.desktopReadOnly;
     if (shouldLock != _cursorLockedSynced || !shouldLock) {
       _cursorLockedSynced = shouldLock;
@@ -1987,6 +2190,23 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult fileMkdirRemote(String name) =>
       dispatch({'op': 'file_mkdir_remote', 'name': name});
 
+  static bool _canTransferFiles(YqSessionState session) =>
+      session.phase == YqSessionPhase.connected &&
+      !session.readOnly &&
+      session.fileSupported &&
+      session.pinAlert == null;
+
+  bool get canTransferFiles =>
+      !_disposed &&
+      !awaitingDisplay &&
+      _state.prompt == null &&
+      _canTransferFiles(_state.session);
+
+  // Recheck at confirmation, even if a same-name reconnection occurred
+  // between Flutter frames.
+  Object fileSessionIdentity() =>
+      (this, _sessionEpoch, _state.connectionTrace?.attemptId);
+
   YqCommandResult fileSend(List<String> paths, {bool mountClipboard = false}) =>
       dispatch({
         'op': 'file_send',
@@ -2027,16 +2247,9 @@ class YqFfiBridge extends ChangeNotifier {
       dispatch({'op': 'export_diagnostic_bundle'});
 
   Future<YqCommandResult?> pickAndSendFiles() async {
-    if (_disposed) return null;
-    final beforeSession = _state.session;
-    if (beforeSession.phase != YqSessionPhase.connected ||
-        beforeSession.readOnly) {
-      return null;
-    }
-    final beforeEpoch = _sessionEpoch;
-    final beforePeer = beforeSession.peerLabel;
-
+    if (!canTransferFiles) return null;
     if (desktopVisibility._pickerOpen) return null;
+    final identity = fileSessionIdentity();
     desktopVisibility.cancelPending();
     desktopVisibility._pickerOpen = true;
     final List<String> paths;
@@ -2045,14 +2258,9 @@ class YqFfiBridge extends ChangeNotifier {
     } finally {
       desktopVisibility._pickerOpen = false;
     }
-    if (_disposed || paths.isEmpty) {
-      return null;
-    }
-    final afterSession = _state.session;
-    if (_sessionEpoch != beforeEpoch ||
-        afterSession.phase != YqSessionPhase.connected ||
-        afterSession.readOnly ||
-        afterSession.peerLabel != beforePeer) {
+    if (paths.isEmpty ||
+        !canTransferFiles ||
+        fileSessionIdentity() != identity) {
       return null;
     }
     return fileSend(paths);
@@ -2266,8 +2474,7 @@ class YqFfiBridge extends ChangeNotifier {
     // the native queue until the display change is visible to this session.
     if (pollVideo != null &&
         _pendingDisplay == null &&
-        !_state.session.headlessFiles &&
-        !_state.session.headlessTerminal &&
+        !_state.session.isHeadless &&
         _androidVideoInFlight < maxVideoInFlight) {
       _ensureAndroidScratch(512 * 1024);
       final metaPtr = _androidMetaPtr ??= calloc<ffi.Uint32>(6);

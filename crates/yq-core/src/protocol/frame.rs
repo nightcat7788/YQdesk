@@ -7,6 +7,8 @@ use super::wire::{WireError, decode, encode};
 pub const FRAME_HEADER_LEN: usize = 27;
 
 pub const FLAG_KEYFRAME: u8 = 1;
+/// Cached pixels re-encoded for quality or recovery, even when sent as a keyframe.
+pub const FLAG_STATIC_REFINE: u8 = 1 << 1;
 
 /// Maximum allowed video frame payload size on the wire (16 MiB).
 pub const MAX_VIDEO_FRAME_BYTES: u32 = 16 * 1024 * 1024;

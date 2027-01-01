@@ -12,24 +12,39 @@ pub(super) const INTERVAL: Duration = Duration::from_secs(8);
 type Slot = std::os::windows::io::OwnedHandle;
 
 #[cfg(windows)]
-fn claim(name: &str) -> Option<Slot> {
+fn claim_with_prefix(prefix: &str, name: &str) -> Result<Option<Slot>, windows::core::Error> {
     use std::os::windows::io::FromRawHandle;
     use windows::Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::CreateMutexW,
     };
     use windows::core::PCWSTR;
-    let wide: Vec<_> = format!(r"Global\YQdesk.Gnb.{}", name)
+    let wide: Vec<_> = format!(r"{prefix}\YQdesk.Gnb.{name}")
         .encode_utf16()
         .chain([0])
         .collect();
     // SAFETY: the NUL-terminated name lives through the call. On success
     // we own exactly one handle, even for an existing (busy) object.
     unsafe {
-        let handle = CreateMutexW(None, false, PCWSTR(wide.as_ptr())).ok()?;
+        let handle = CreateMutexW(None, false, PCWSTR(wide.as_ptr()))?;
         let busy = GetLastError() == ERROR_ALREADY_EXISTS;
         let owned = Slot::from_raw_handle(handle.0);
-        (!busy).then_some(owned)
+        Ok((!busy).then_some(owned))
+    }
+}
+
+#[cfg(windows)]
+fn claim(name: &str) -> Option<Slot> {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    match claim_with_prefix("Global", name) {
+        Ok(slot) => slot,
+        Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            // Standard (non-elevated) Windows users lack SeCreateGlobalPrivilege
+            // or access to LocalSystem-owned Global\ mutexes; fall back cleanly
+            // to a session-scoped Local\ mutex instead of disabling GNB dials.
+            claim_with_prefix("Local", name).ok().flatten()
+        }
+        Err(_) => None,
     }
 }
 

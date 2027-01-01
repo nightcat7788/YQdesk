@@ -25,22 +25,6 @@ bool _isForbiddenPurpleOrIndigo(Color color) {
   return hsl.saturation > 0.22 && hsl.hue >= 246.0 && hsl.hue <= 322.0;
 }
 
-bool _isForbiddenLegacyBlueOrCyan(Color color) {
-  const bannedBlueCyan = <int>{
-    0xFF2563EB,
-    0xFF3B82F6,
-    0xFF1D4ED8,
-    0xFF4F8BFF,
-    0xFF60A5FA,
-    0xFF06B6D4,
-    0xFF0891B2,
-    0xFF2F6FED,
-    0xFF38BDF8,
-    0xFF0EA5E9,
-  };
-  return bannedBlueCyan.contains(color.toARGB32());
-}
-
 double _contrast(Color foreground, Color background) {
   final fg = foreground.computeLuminance() + 0.05;
   final bg = background.computeLuminance() + 0.05;
@@ -103,51 +87,32 @@ void main() {
     }
   });
 
-  test('Light and dark themes use muted blue-grey and exclude legacy neon colors', () {
-    expect(YqTheme.primary, const Color(0xFF476997));
-    expect(YqTheme.primaryDark, const Color(0xFF34547E));
-    expect(YqTheme.primaryHover, const Color(0xFF8EAFDA));
-    expect(YqTheme.actionFill, const Color(0xFF466995));
-
-    const dark = YqPalette.dark;
-    expect(dark.canvasBg, const Color(0xFF15191F));
-    expect(dark.canvasBg, isNot(const Color(0xFF000000)));
-    expect(dark.sidebarBg, const Color(0xFF1B2027));
-    expect(dark.cardBg, const Color(0xFF212730));
-    expect(dark.cardSubtleBg, const Color(0xFF191E25));
-    expect(dark.cardHoverBg, const Color(0xFF29323E));
-    expect(dark.border, const Color(0xFF303944));
-    expect(dark.borderStrong, const Color(0xFF455263));
-    expect(dark.textPrimary, const Color(0xFFE9EEF5));
-    expect(dark.textSecondary, const Color(0xFFB1BDCC));
-    expect(dark.textMuted, const Color(0xFF929FB0));
-    expect(dark.navActiveBg, const Color(0xFF2A3A50));
-    expect(dark.navActiveBorder, const Color(0xFF425C7B));
-    expect(dark.navActiveFg, const Color(0xFFB4CEEF));
-    expect(dark.infoBg, const Color(0xFF253445));
-    expect(dark.infoBorder, const Color(0xFF4C6582));
-    expect(dark.infoFg, const Color(0xFFB4CEEF));
-    expect(dark.okBg, const Color(0xFF203732));
-    expect(dark.okBorder, const Color(0xFF41665B));
-    expect(dark.okFg, const Color(0xFF90C6B6));
-
+  test('Workspace surfaces stay neutral and actions remain blue', () {
     const light = YqPalette.light;
-    expect(light.canvasBg, const Color(0xFFF4F6F9));
-    expect(light.sidebarBg, const Color(0xFFFBFCFE));
-    expect(light.cardBg, const Color(0xFFFFFFFF));
-    expect(light.cardSubtleBg, const Color(0xFFF1F4F8));
-    expect(light.cardHoverBg, const Color(0xFFE9EFF6));
-    expect(light.border, const Color(0xFFDFE5ED));
-    expect(light.borderStrong, const Color(0xFFC1CCDB));
-    expect(light.textPrimary, const Color(0xFF202B3A));
-    expect(light.textSecondary, const Color(0xFF4F6074));
-    expect(light.textMuted, const Color(0xFF5C6B80));
-    expect(light.navActiveBg, const Color(0xFFE6EEF9));
-    expect(light.navActiveBorder, const Color(0xFFBDCEE4));
-    expect(light.navActiveFg, const Color(0xFF34547E));
-    expect(light.infoBg, const Color(0xFFEFF4FA));
-    expect(light.infoBorder, const Color(0xFFC3D3E6));
-    expect(light.infoFg, const Color(0xFF385A82));
+    const dark = YqPalette.dark;
+    expect(light.canvasBg, Colors.white);
+    expect(light.sidebarBg, const Color(0xFFFAFAFA));
+    expect(light.border, const Color(0xFFE5E5E5));
+    expect(dark.canvasBg, const Color(0xFF0A0A0A));
+    expect(dark.sidebarBg, const Color(0xFF171717));
+    expect(dark.cardBg, const Color(0xFF171717));
+    expect(YqTheme.actionFill, const Color(0xFF2563EB));
+    for (final p in [light, dark]) {
+      for (final c in [
+        p.canvasBg,
+        p.sidebarBg,
+        p.cardBg,
+        p.cardSubtleBg,
+        p.cardHoverBg,
+        p.border,
+        p.navActiveBg,
+      ]) {
+        expect(c.r, c.g);
+        expect(c.g, c.b);
+      }
+      expect(p.navActiveBg, isNot(p.sidebarBg));
+      expect(p.navActiveFg, isNot(p.infoFg));
+    }
 
     final inspectedColors = <Color>[
       YqTheme.actionFill,
@@ -202,12 +167,6 @@ void main() {
         reason:
             'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates anti-purple rule',
       );
-      expect(
-        _isForbiddenLegacyBlueOrCyan(c),
-        isFalse,
-        reason:
-            'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates zero-legacy-blue/cyan rule',
-      );
     }
   });
 
@@ -230,7 +189,7 @@ void main() {
   });
 
   testWidgets(
-    'Brand tile, horizontal logo and card highlight follow light and dark themes',
+    'Brand tile, horizontal logo and flat section card follow light and dark themes',
     (WidgetTester tester) async {
       for (final theme in [YqTheme.light(), YqTheme.dark()]) {
         await tester.pumpWidget(
@@ -284,17 +243,18 @@ void main() {
           expect((await rootBundle.load(asset)).lengthInBytes, greaterThan(0));
         }
 
-        expect(
-          find.byKey(const Key('section_card_specular_highlight')),
-          findsOneWidget,
+        final surface = tester.widget<Material>(
+          find.byKey(const Key('section_card_surface')),
         );
+        expect(surface.color, theme.extension<YqPalette>()!.cardBg);
+        expect(surface.elevation, 0);
       }
     },
   );
 
   for (final themeMode in [ThemeMode.light, ThemeMode.dark]) {
     testWidgets(
-      'All 4 core screens + StreamHud & ClipboardSync frosted BackdropFilter render with zero overflow at 360x800 and 1280x800 in ${themeMode.name} theme',
+      'All 4 core screens, HUD and clipboard controls fit 360x800 and 1280x800 in ${themeMode.name} theme',
       (WidgetTester tester) async {
         final baseState = YqFfiBridge.mock().state;
         final richIdleState = baseState.copyWith(
@@ -392,8 +352,14 @@ void main() {
 
           // 1. Screen 1: HomeShell + AssistScreen
           expect(
-            find.byKey(const Key('home_ambient_glow_layer')),
-            findsOneWidget,
+            Theme.of(
+              tester.element(
+                find.byKey(const Key('assist_partner_connect_card')),
+              ),
+            ).scaffoldBackgroundColor,
+            themeMode == ThemeMode.light
+                ? YqPalette.light.canvasBg
+                : YqPalette.dark.canvasBg,
           );
           if (isNarrow) {
             expect(find.byKey(const Key('mobile_brand_mark')), findsOneWidget);
@@ -510,8 +476,13 @@ void main() {
             find.byKey(const Key('clipboard_sync_capsule')),
             findsOneWidget,
           );
-          // Verify real frosted glass BackdropFilter is mounted on StreamScreen HUD & capsule.
-          expect(find.byType(BackdropFilter), findsAtLeastNWidgets(2));
+          final palette = themeMode == ThemeMode.light
+              ? YqPalette.light
+              : YqPalette.dark;
+          final capsule = tester.widget<Material>(
+            find.byKey(const Key('clipboard_sync_capsule')),
+          );
+          expect(capsule.color, palette.cardBg);
 
           // Expand StreamHud control center and verify viewport clamping & zero overflow.
           await tester.tap(find.byKey(const Key('hud_floating_ball')));
@@ -521,6 +492,12 @@ void main() {
 
           final hudRect = tester.getRect(
             find.byKey(const Key('hud_control_center')),
+          );
+          expect(
+            tester
+                .widget<Material>(find.byKey(const Key('hud_control_center')))
+                .color,
+            palette.cardBg,
           );
           expect(hudRect.left, greaterThanOrEqualTo(0.0));
           expect(hudRect.top, greaterThanOrEqualTo(0.0));
@@ -547,7 +524,51 @@ void main() {
   }
 
   testWidgets(
-    'YqDeskApp defaults to ThemeMode.dark, renders Floating Capsule Rail + 11:9 Bento Hero + Settings Island, and Ctrl+K Quick-Connect Palette searches and dispatches connect',
+    'Compact rail keeps the saved theme and clears search on account change',
+    (tester) async {
+      tester.view.physicalSize = const Size(820, 580);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 1.35;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          themeMode: 'dark',
+          account: YqAccountState(loggedIn: true, username: 'Studio 01'),
+          devices: [
+            YqDeviceItem(
+              id: '402861753',
+              name: '剪辑工作站',
+              platform: 'windows',
+              online: true,
+              accountBound: true,
+              controlled: false,
+            ),
+          ],
+        ),
+      );
+      addTearDown(bridge.dispose);
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      final search = find.byKey(const Key('sidebar_device_search'));
+      expect(Theme.of(tester.element(search)).brightness, Brightness.dark);
+      await tester.enterText(search, 'Studio');
+      await tester.pumpAndSettle();
+      bridge.setMockState(
+        bridge.state.copyWith(
+          account: const YqAccountState(loggedIn: true, username: 'Studio 02'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+      expect(find.byKey(const Key('sidebar_device_402861753')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
+    'Desktop starts light with an edge-aligned sidebar and Ctrl+K quick connect',
     (WidgetTester tester) async {
       final base = YqFfiBridge.mock().state;
       final bridge = YqFfiBridge.mock(
@@ -583,7 +604,6 @@ void main() {
       tester.view.physicalSize = const Size(1280, 820);
       tester.view.devicePixelRatio = 1.0;
 
-      // Default startup theme must be Titanium Graphite dark mode.
       await tester.pumpWidget(YqDeskApp(bridge: bridge));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
@@ -592,8 +612,10 @@ void main() {
       expect(sidebarFinder, findsOneWidget);
       expect(
         Theme.of(tester.element(sidebarFinder)).brightness,
-        Brightness.dark,
+        Brightness.light,
       );
+      expect(tester.getTopLeft(sidebarFinder), Offset.zero);
+      expect(tester.getSize(sidebarFinder).width, inInclusiveRange(220, 252));
       expect(
         find.byKey(const Key('desktop_precision_top_bar')),
         findsOneWidget,

@@ -1,0 +1,234 @@
+{
+  "version": "0.5.0+17",
+  "clientSha256": "409B8059243BAF8C1E646E60B7DA546EAFBD5355113AAE35F2718D5EA9930F19",
+  "dllSha256": "180F11D955ECABF76A0284E8FC2474C7C435A3AA9E3AC8577EF3112A05D7D3F8",
+  "scope": "Windows Flutter process, isolated first-run screen, no session",
+  "launches": [
+    {
+      "stage": "first",
+      "launchReturnedMs": 902.5,
+      "createdWindowMs": 1071.2,
+      "observedDllMs": 1287.2,
+      "visibleAtDllObservation": false
+    },
+    {
+      "stage": "repeat",
+      "launchReturnedMs": 17.7,
+      "createdWindowMs": 43.2,
+      "observedDllMs": 223.4,
+      "visibleAtDllObservation": false
+    }
+  ],
+  "samples": [
+    {
+      "elapsedSec": 0.0,
+      "privateBytes": 132677632,
+      "workingSetBytes": 138141696,
+      "threads": 63,
+      "handles": 502,
+      "cpuSec": 0.344,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 222056448.0
+    },
+    {
+      "elapsedSec": 30.0,
+      "privateBytes": 316780544,
+      "workingSetBytes": 340619264,
+      "threads": 65,
+      "handles": 505,
+      "cpuSec": 1.75,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 222072832.0
+    },
+    {
+      "elapsedSec": 60.01,
+      "privateBytes": 316809216,
+      "workingSetBytes": 340680704,
+      "threads": 62,
+      "handles": 507,
+      "cpuSec": 1.953,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 222072832.0
+    },
+    {
+      "elapsedSec": 90.01,
+      "privateBytes": 314695680,
+      "workingSetBytes": 340635648,
+      "threads": 60,
+      "handles": 507,
+      "cpuSec": 2.156,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 222072832.0
+    },
+    {
+      "elapsedSec": 120.01,
+      "privateBytes": 314695680,
+      "workingSetBytes": 340705280,
+      "threads": 60,
+      "handles": 509,
+      "cpuSec": 2.266,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 222072832.0
+    },
+    {
+      "elapsedSec": 150.01,
+      "privateBytes": 314634240,
+      "workingSetBytes": 340676608,
+      "threads": 58,
+      "handles": 503,
+      "cpuSec": 2.438,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 180.01,
+      "privateBytes": 314634240,
+      "workingSetBytes": 340742144,
+      "threads": 58,
+      "handles": 505,
+      "cpuSec": 2.609,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 210.0,
+      "privateBytes": 314634240,
+      "workingSetBytes": 340742144,
+      "threads": 58,
+      "handles": 505,
+      "cpuSec": 2.703,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 240.02,
+      "privateBytes": 314634240,
+      "workingSetBytes": 340807680,
+      "threads": 58,
+      "handles": 505,
+      "cpuSec": 2.844,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 270.01,
+      "privateBytes": 314634240,
+      "workingSetBytes": 340815872,
+      "threads": 58,
+      "handles": 501,
+      "cpuSec": 3.016,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 300.01,
+      "privateBytes": 314699776,
+      "workingSetBytes": 341168128,
+      "threads": 60,
+      "handles": 503,
+      "cpuSec": 3.266,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 330.01,
+      "privateBytes": 314699776,
+      "workingSetBytes": 341200896,
+      "threads": 60,
+      "handles": 503,
+      "cpuSec": 3.391,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 360.01,
+      "privateBytes": 314699776,
+      "workingSetBytes": 341274624,
+      "threads": 60,
+      "handles": 503,
+      "cpuSec": 3.438,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 390.0,
+      "privateBytes": 314699776,
+      "workingSetBytes": 341274624,
+      "threads": 60,
+      "handles": 503,
+      "cpuSec": 3.594,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 420.01,
+      "privateBytes": 314638336,
+      "workingSetBytes": 341303296,
+      "threads": 58,
+      "handles": 501,
+      "cpuSec": 3.781,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 450.01,
+      "privateBytes": 314638336,
+      "workingSetBytes": 341303296,
+      "threads": 58,
+      "handles": 503,
+      "cpuSec": 3.984,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 480.01,
+      "privateBytes": 315162624,
+      "workingSetBytes": 341319680,
+      "threads": 58,
+      "handles": 503,
+      "cpuSec": 4.078,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 510.01,
+      "privateBytes": 315162624,
+      "workingSetBytes": 341352448,
+      "threads": 58,
+      "handles": 503,
+      "cpuSec": 4.266,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 540.01,
+      "privateBytes": 315158528,
+      "workingSetBytes": 341430272,
+      "threads": 58,
+      "handles": 501,
+      "cpuSec": 4.438,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 570.01,
+      "privateBytes": 315158528,
+      "workingSetBytes": 341417984,
+      "threads": 58,
+      "handles": 503,
+      "cpuSec": 4.656,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    },
+    {
+      "elapsedSec": 600.0,
+      "privateBytes": 315187200,
+      "workingSetBytes": 341385216,
+      "threads": 59,
+      "handles": 505,
+      "cpuSec": 4.906,
+      "dedicatedGpuBytes": 0.0,
+      "sharedGpuBytes": 199262208.0
+    }
+  ]
+}

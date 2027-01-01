@@ -51,13 +51,22 @@ class ViewportMinimap extends StatefulWidget {
   final VoidCallback onClose;
 
   @override
-  State<ViewportMinimap> createState() => _ViewportMinimapState();
+  State<ViewportMinimap> createState() => ViewportMinimapState();
 }
 
-class _ViewportMinimapState extends State<ViewportMinimap> {
+class ViewportMinimapState extends State<ViewportMinimap> {
   final _focus = FocusNode(debugLabel: 'Local desktop navigation');
   int? _pointer;
   Offset _grab = Offset.zero;
+
+  bool get dragging => _pointer != null;
+
+  @override
+  void initState() {
+    super.initState();
+    // Autofocus alone yields to the already-focused video canvas.
+    _focus.requestFocus();
+  }
 
   @override
   void didUpdateWidget(ViewportMinimap oldWidget) {
@@ -121,7 +130,6 @@ class _ViewportMinimapState extends State<ViewportMinimap> {
       label: '桌面小地图，点击或拖动定位，方向键平移，Esc 收起',
       child: Focus(
         focusNode: _focus,
-        autofocus: true,
         onKeyEvent: _key,
         onFocusChange: (focused) {
           if (!focused) _pointer = null;

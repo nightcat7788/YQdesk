@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
 import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
 import 'package:yqdesk_flutter/src/models/yq_state.dart';
+import 'package:yqdesk_flutter/src/theme/yq_theme.dart';
 
 import 'support/desktop_texture.dart';
 
@@ -421,8 +422,11 @@ void main() {
 
   for (final themeMode in [ThemeMode.light, ThemeMode.dark]) {
     testWidgets(
-      'Workbenches & drawers render liquid-glass surfaces with zero RenderFlex overflow at 360x800 and 1280x800 in ${themeMode.name} theme',
+      'Workbenches & drawers use themed surfaces without overflow at 360x800 and 1280x800 in ${themeMode.name} theme',
       (WidgetTester tester) async {
+        final palette = themeMode == ThemeMode.light
+            ? YqPalette.light
+            : YqPalette.dark;
         installMockClipboard();
         addTearDown(() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -468,6 +472,24 @@ void main() {
             find.byKey(const Key('headless_files_workbench')),
             findsOneWidget,
           );
+          expect(
+            tester
+                .widget<ColoredBox>(
+                  find.byKey(const Key('headless_files_workbench')),
+                )
+                .color,
+            palette.canvasBg,
+          );
+          expect(
+            tester
+                .getSize(find.byKey(const Key('file_drawer_pick_upload_btn')))
+                .height,
+            greaterThanOrEqualTo(32),
+          );
+          expect(
+            find.text('修改时间'),
+            size.width >= 1080 ? findsNWidgets(2) : findsNothing,
+          );
 
           // 2. Live Desktop + FileTransferDrawer
           bridge.setVideoPaused(false);
@@ -480,7 +502,15 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
           expect(find.byKey(const Key('file_transfer_drawer')), findsOneWidget);
-          expect(find.byType(BackdropFilter), findsWidgets);
+          final drawer = find.byKey(const Key('file_transfer_drawer'));
+          final panel = find
+              .descendant(of: drawer, matching: find.byType(Material))
+              .first;
+          expect(tester.widget<Material>(panel).color, palette.cardBg);
+          expect(
+            find.descendant(of: drawer, matching: find.byType(BackdropFilter)),
+            findsNothing,
+          );
           await tester.tap(find.byKey(const Key('file_drawer_close_btn')));
           await tester.pumpAndSettle();
 

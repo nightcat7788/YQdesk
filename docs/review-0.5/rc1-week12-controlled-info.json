@@ -1,0 +1,14 @@
+{
+  "workers": 6,
+  "counts": [
+    210657,
+    208680,
+    208640,
+    204271,
+    202022,
+    202792
+  ],
+  "duration_s": 67.0,
+  "max_load_s": 90,
+  "pair_test_exit_code": 0
+}

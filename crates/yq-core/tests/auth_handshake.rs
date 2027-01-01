@@ -38,9 +38,10 @@ use yq_core::protocol::{
     PROTOCOL_VERSION, RejectReason, permission, read_control, write_control,
 };
 use yq_core::transport::controlled::{
-    AcceptError, AcceptOutcome, AuthHooks, AuthorizerBoxed, ConnectRequest, Decision,
-    MAX_PASSWORD_ATTEMPTS, PasswordAttemptError, PasswordVerifier, TicketTokens, VideoOffer,
-    ZERO_TOKEN, accept_controller_auth, accept_controller_auth_within,
+    AcceptError, AcceptOutcome, AccountAccess, AuthHooks, AuthorizerBoxed, ConnectRequest,
+    Decision, MAX_PASSWORD_ATTEMPTS, PasswordAttemptError, PasswordVerifier, TicketTokens,
+    VideoOffer, ZERO_TOKEN, accept_controller_auth, accept_controller_auth_codecs_with_account,
+    accept_controller_auth_within,
 };
 use yq_core::transport::controller::{
     ConnectError, ControllerSession, PASSWORD_ATTEMPTS, PasswordInput,
@@ -909,6 +910,118 @@ async fn connect_addr(
         announce_features,
     )
     .await
+}
+
+/// Run the real controller without a code against a host with a password configured.
+async fn account_connect(
+    access: Option<AccountAccess>,
+    remembered: Option<u8>,
+    decision: Option<Decision>,
+    locked: bool,
+) -> Result<u8, ConnectError> {
+    tokio::time::timeout(TEST_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let peer_id = peer.addr.id;
+        let expect_prompt = decision.is_some();
+        let hooks = AuthHooks {
+            trusted: Arc::new(move |_| remembered),
+            password: Some(Arc::new(TestVerifier {
+                salt: SALT,
+                code: CODE,
+                controlled: controlled.addr.id,
+                locked: locked.then_some(30_000),
+            })),
+            prompt: Some(Box::new(move |request| {
+                assert_eq!(request.remote, peer_id);
+                assert_eq!(request.requested, remembered.unwrap_or(permission::CONTROL));
+                assert!(!request.ticket_ok);
+                Box::pin(async move { decision.expect("unexpected local prompt") })
+            })),
+        };
+        let accept = accept_controller_auth_codecs_with_account(
+            &controlled,
+            offer(),
+            &[Codec::H264],
+            false,
+            TicketTokens::default(),
+            || {
+                (
+                    hooks,
+                    Some(Box::new(move |remote| {
+                        assert!(!locked, "a locked peer must not trigger account lookup");
+                        assert_eq!(remote, peer_id);
+                        Box::pin(async move { access })
+                    })),
+                )
+            },
+            0,
+        );
+        let mut authorizing = false;
+        let connect = connect_addr(
+            &peer,
+            &controlled.addr,
+            None,
+            None,
+            || authorizing = true,
+            0,
+        );
+        let (host, client) = tokio::join!(accept, connect);
+        assert_eq!(authorizing, expect_prompt);
+        match (&host, &client) {
+            (Ok(AcceptOutcome::Session(session)), Ok(controller)) => {
+                assert_eq!(session.granted(), controller.permission());
+            }
+            (Ok(AcceptOutcome::Rejected(reason)), Err(ConnectError::Rejected(received))) => {
+                assert_eq!(reason, received);
+            }
+            (Err(_), Err(ConnectError::PasswordRequired)) => {}
+            _ => panic!("inconsistent account handshake results: {host:?}, {client:?}"),
+        }
+        client.map(|session| session.permission())
+    })
+    .await
+    .expect("account handshake timed out")
+}
+
+#[tokio::test]
+async fn verified_account_connects_directly_or_after_local_confirmation() {
+    for access in [AccountAccess::Direct, AccountAccess::Confirm] {
+        for remembered in [None, Some(permission::VIEW)] {
+            let answer =
+                (access == AccountAccess::Confirm).then_some(Decision::Allow(permission::CONTROL));
+            let granted = account_connect(Some(access), remembered, answer, false)
+                .await
+                .unwrap();
+            assert_eq!(granted, remembered.unwrap_or(permission::CONTROL));
+        }
+    }
+}
+
+#[tokio::test]
+async fn remembered_control_cannot_skip_account_confirmation() {
+    let refused = account_connect(
+        Some(AccountAccess::Confirm),
+        Some(permission::CONTROL),
+        Some(Decision::Reject(RejectReason::Unauthorized)),
+        false,
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(ConnectError::Rejected(RejectReason::Unauthorized))
+    ));
+}
+
+#[tokio::test]
+async fn unmatched_and_locked_peers_keep_the_original_password_policy() {
+    assert!(matches!(
+        account_connect(None, None, None, false).await,
+        Err(ConnectError::PasswordRequired)
+    ));
+    assert!(matches!(
+        account_connect(Some(AccountAccess::Direct), None, None, true).await,
+        Err(ConnectError::Rejected(RejectReason::Unauthorized))
+    ));
 }
 
 /// Hooks whose only admitting rung is the record verifier.

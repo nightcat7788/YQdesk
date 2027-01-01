@@ -1,8 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, listEquals;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart'
     show KeyEvent, KeyDownEvent, LogicalKeyboardKey;
@@ -19,17 +18,15 @@ part 'desktop_control_menu.dart';
 
 /// Shared by the expanded HUD, the mobile header and the reconnect banner.
 extension YqRouteStyle on YqSessionRoute {
-  Color get badgeColor => switch (this) {
-    YqSessionRoute.lan || YqSessionRoute.gnb => YqTheme.emeraldBright,
-    YqSessionRoute.p2p => YqTheme.emeraldBright,
-    YqSessionRoute.selfRelay ||
-    YqSessionRoute.legacyRelay => const Color(0xFFD1AB73),
-    YqSessionRoute.publicRelay => const Color(0xFFD48D91),
-    YqSessionRoute.unknown => const Color(0xFF94A3B8),
+  Color get badgeColor => badgeColorFor(YqPalette.dark);
+
+  Color badgeColorFor(YqPalette p) => switch (this) {
+    YqSessionRoute.lan || YqSessionRoute.gnb || YqSessionRoute.p2p => p.okFg,
+    YqSessionRoute.selfRelay || YqSessionRoute.legacyRelay => p.warnFg,
+    YqSessionRoute.publicRelay => p.errorFg,
+    YqSessionRoute.unknown => p.textSecondary,
   };
 }
-
-const _latencyWarning = Color(0xFFDEC290);
 
 extension _LiveNetwork on YqSessionState {
   // Zero means no sample. Reconnecting snapshots can retain the last RTT.
@@ -42,10 +39,10 @@ extension _LiveNetwork on YqSessionState {
     return compact ? '${measured}ms' : '$measured ms';
   }
 
-  Color get signalColor {
-    if (!hasRtt) return YqPalette.dark.textSecondary;
-    if (highLatency) return _latencyWarning;
-    return YqTheme.emerald;
+  Color signalColor(YqPalette p) {
+    if (!hasRtt) return p.textSecondary;
+    if (highLatency) return p.warnFg;
+    return p.okFg;
   }
 }
 
@@ -55,9 +52,14 @@ class YqStreamHud extends StatefulWidget {
     super.key,
     required this.session,
     this.desktopBarHeight = 0,
+    required this.peerTitle,
+    this.onWindowAction,
+    this.onShowHome,
     this.attemptId,
     this.onSelectResolution,
     this.displayRequest,
+    this.followWindow = DisplayFollowMode.off,
+    this.onFollowWindow,
     required this.isFullscreen,
     this.isBorderless = false,
     this.viewportScale = 1.0,
@@ -86,6 +88,7 @@ class YqStreamHud extends StatefulWidget {
     this.onToggleTouchMode,
     this.onToggleVirtualKeybar,
     this.onToggleMacKeySwap,
+    this.onEnableChineseIme,
     this.onToggleGamepadOverlay,
     this.onToggleKeymapOverlay,
     this.onOpenMacroRecorder,
@@ -104,19 +107,30 @@ class YqStreamHud extends StatefulWidget {
     this.onSelectDropTarget,
     this.onTriggerGnbHotUpgrade,
     this.onExpansionChanged,
+    this.onInputFeedback,
     required this.onRequestDisconnect,
     required this.onTextInputFocusChanged,
   });
 
   final YqSessionState session;
   final double desktopBarHeight;
+  final String peerTitle;
+  final ValueChanged<String>? onWindowAction;
+  final VoidCallback? onShowHome;
   final Object? attemptId;
   final void Function(int, int)? onSelectResolution;
   final DisplayRequest? displayRequest;
+  final DisplayFollowMode followWindow;
+  final ValueChanged<DisplayFollowMode>? onFollowWindow;
   final bool isFullscreen;
   final bool isBorderless;
   final double viewportScale;
   final bool nativePixels;
+  String get localView => nativePixels
+      ? '原始 1:1'
+      : viewportScale == 1
+      ? '适应'
+      : '${(viewportScale * 100).round()}%';
   final VoidCallback? onSelectNativePixels;
   final YqDropTarget dropTarget;
   final bool isFileDrawerOpen;
@@ -141,6 +155,7 @@ class YqStreamHud extends StatefulWidget {
   final ValueChanged<YqTouchMode>? onToggleTouchMode;
   final VoidCallback? onToggleVirtualKeybar;
   final ValueChanged<bool>? onToggleMacKeySwap;
+  final VoidCallback? onEnableChineseIme;
   final VoidCallback? onToggleGamepadOverlay;
   final VoidCallback? onToggleKeymapOverlay;
   final VoidCallback? onOpenMacroRecorder;
@@ -158,6 +173,7 @@ class YqStreamHud extends StatefulWidget {
   final ValueChanged<double>? onSelectViewportScale;
   final VoidCallback? onTriggerGnbHotUpgrade;
   final ValueChanged<bool>? onExpansionChanged;
+  final ValueChanged<bool>? onInputFeedback;
   final ValueChanged<YqDropTarget>? onSelectDropTarget;
   final VoidCallback onRequestDisconnect;
   final ValueChanged<bool> onTextInputFocusChanged;
@@ -184,7 +200,23 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
   bool _expanded = false;
   SessionPane _pane = SessionPane.controls;
-  (SessionBarData, SessionPane?)? _lastBar;
+  ValueChanged<bool>? _activeFeedback;
+
+  ValueChanged<bool>? get _wantedFeedback =>
+      _expanded && _pane == SessionPane.monitor && widget.desktopBarHeight > 0
+      ? widget.onInputFeedback
+      : null;
+
+  void _syncFeedback() {
+    final next = _wantedFeedback;
+    if (_activeFeedback == next) return;
+    final previous = _activeFeedback;
+    _activeFeedback = next;
+    previous?.call(false);
+    next?.call(true);
+  }
+
+  (SessionBarData, SessionPane?, ValueChanged<String>?)? _lastBar;
   DesktopSessionBar? _bar;
   final _panelFocus = FocusNode(
     debugLabel: 'DesktopSessionPanel',
@@ -237,6 +269,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
       _showShortcutsBar = false;
       _scheduleIdleFade();
     }
+    if (_activeFeedback != _wantedFeedback) {
+      // A dispatch can notify the parent synchronously during a rebuild.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncFeedback();
+      });
+    }
   }
 
   void _handleTextFocus() {
@@ -245,6 +283,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
   @override
   void dispose() {
+    final stop = _activeFeedback;
+    if (stop != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => stop(false));
+    }
     _idleTimer?.cancel();
     _panelFocus.dispose();
     _textFocusNode.removeListener(_handleTextFocus);
@@ -269,7 +311,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
     if (session.colorMode == YqColorMode.yuv444) w += 38.0;
     if (session.targetFps >= 120) w += 36.0;
     if (session.privacyMode) w += 22.0;
-    if (session.fileTransfer.activeTransferCount > 0) w += 26.0;
+    if (session.fileTransfer.transfers.any((t) => t.isActive)) w += 26.0;
     if (session.relativeMouse) w += 20.0;
     if (session.gamepadEnabled) w += 20.0;
     return w;
@@ -344,6 +386,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
       _collapsePanel();
       return;
     }
+    final fromMonitor = _expanded && _pane == SessionPane.monitor;
     _textFocusNode.unfocus();
     _panelFocus.requestFocus();
     setState(() {
@@ -351,7 +394,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
       _showTextBar = false;
       _showShortcutsBar = false;
     });
-    if (!_expanded) _expandPanel();
+    if (!_expanded) {
+      _expandPanel();
+    } else if (fromMonitor) {
+      // The user may have returned focus to the canvas while monitoring.
+      widget.onExpansionChanged?.call(true);
+    }
+    _syncFeedback();
   }
 
   void _expandPanel() {
@@ -376,6 +425,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
       _showTextBar = false;
       _showShortcutsBar = false;
     });
+    _syncFeedback();
     if (!hadTextFocus) {
       widget.onTextInputFocusChanged(false);
     }
@@ -395,10 +445,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
   Widget _buildDesktopBar(YqSessionState s, SessionPane? pane) {
     final data = (
       attemptId: widget.attemptId,
-      peerLabel: s.peerLabel,
+      peerLabel: widget.peerTitle,
       live: s.phase == YqSessionPhase.connected,
       desktopReadOnly: s.desktopReadOnly,
-      display: s.displays.where((d) => d.active).firstOrNull,
+      display: s.activeDisplay,
       desktopSize: s.remoteDesktopSize,
       sessionTime: s.sessionTime,
       audioOn: s.audioOn,
@@ -407,12 +457,22 @@ class _YqStreamHudState extends State<YqStreamHud> {
       fps: s.fps,
       bitrateKbps: s.bitrateKbps,
     );
-    if (_lastBar == (data, pane)) return _bar!;
-    _lastBar = (data, pane);
+    final inputs = (data, pane, widget.onWindowAction);
+    if (_lastBar == inputs &&
+        _bar?.onShowHome == widget.onShowHome &&
+        listEquals(_bar?.displays, s.displays)) {
+      return _bar!;
+    }
+    _lastBar = inputs;
     return _bar = DesktopSessionBar(
       session: data,
+      displays: s.displays,
+      onSelectDisplay: (id) =>
+          _openDesktopTool(() => widget.onSelectDisplay(id)),
       active: pane,
       onPane: _togglePane,
+      onWindowAction: widget.onWindowAction,
+      onShowHome: widget.onShowHome,
       onDisconnect: () => widget.onRequestDisconnect(),
       onToggleAudio:
           defaultTargetPlatform == TargetPlatform.windows &&
@@ -437,6 +497,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   @override
   Widget build(BuildContext context) {
     final session = widget.session;
+    final p = YqTheme.paletteOf(context);
     final barHeight = widget.desktopBarHeight;
     final desktop = barHeight > 0;
     final activePane = _expanded ? _pane : null;
@@ -464,13 +525,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
         child: LayoutBuilder(
           builder: (context, constraints) {
             final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-            final ballW = _effectiveBallWidth(session);
-            final defaultPos = Offset(
-              math.max(_edgeMargin, (viewport.width - ballW) / 2.0),
-              _edgeMargin,
-            );
-            final currentBall = _clampBall(
-              _ballPos ?? defaultPos,
+            // The desktop bar needs neither a floating position nor a transfer scan.
+            late final ballW = _effectiveBallWidth(session);
+            late final currentBall = _clampBall(
+              _ballPos ?? Offset((viewport.width - ballW) / 2.0, _edgeMargin),
               viewport,
               ballW,
             );
@@ -520,7 +578,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 
             // Position Network Details card away from the ball when on the left.
-            final netCardOnRight = currentBall.dx < viewport.width * 0.35;
+            late final netCardOnRight = currentBall.dx < viewport.width * 0.35;
 
             return Stack(
               fit: StackFit.expand,
@@ -533,16 +591,16 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     height: barHeight,
                     child: _buildDesktopBar(session, activePane),
                   ),
-                  if (_expanded)
+                  if (_expanded && !monitor)
                     Positioned.fill(
                       top: barHeight,
                       child: GestureDetector(
                         onTap: _collapsePanel,
                         behavior: HitTestBehavior.opaque,
-                        child: const ColoredBox(color: Color(0x33000000)),
+                        child: const ColoredBox(color: Color(0x18000000)),
                       ),
                     ),
-                  // Keep sampling across pane changes, including when minimized to the bar.
+                  // Local history stays mounted. Remote receipts are opt-in.
                   Positioned(
                     key: const Key('session_monitor_anchor'),
                     top: panelTop,
@@ -552,33 +610,49 @@ class _YqStreamHudState extends State<YqStreamHud> {
                       key: ValueKey(widget.attemptId),
                       session: session,
                       visible: monitor,
-                      panelBuilder: (chart) => ConstrainedBox(
-                        constraints: BoxConstraints(maxHeight: availablePanelH),
-                        child: SessionFlyout(
-                          key: const Key('session_monitor_panel'),
-                          icon: Icons.insights_rounded,
-                          title: '会话监控',
-                          onClose: _collapsePanel,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              if (session.phase == YqSessionPhase.connected)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 12),
-                                  child: Text(
-                                    [
-                                      session.resolvedLinkLabel,
-                                      '视频 ${session.currentVideoSize}',
-                                      session.qualityTier.label,
-                                    ].join('  ·  '),
-                                    style: TextStyle(
-                                      color: YqPalette.dark.textSecondary,
-                                      fontSize: 13,
+                      panelBuilder: (chart) => Listener(
+                        behavior: HitTestBehavior.opaque,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: availablePanelH,
+                          ),
+                          child: SessionFlyout(
+                            key: const Key('session_monitor_panel'),
+                            icon: Icons.insights_rounded,
+                            title: '会话监控',
+                            onClose: _collapsePanel,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                if (session.phase == YqSessionPhase.connected)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 12),
+                                    child: Text(
+                                      [
+                                        session.resolvedLinkLabel,
+                                        '视频 ${session.currentVideoSize}',
+                                        session.qualityTier.label,
+                                      ].join('  ·  '),
+                                      style: TextStyle(
+                                        color: p.textSecondary,
+                                        fontSize: 13,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              chart,
-                            ],
+                                if (widget.onInputFeedback != null)
+                                  Padding(
+                                    padding: const EdgeInsets.only(bottom: 8),
+                                    child: Text(
+                                      '监控中，面板外可操作远端。点击、滚动或输入后显示读数。',
+                                      style: TextStyle(
+                                        color: p.infoFg,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                chart,
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -598,7 +672,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
                           onClose: _collapsePanel,
                           child: SessionDisplaySettings(
                             session: session,
+                            localView: widget.localView,
                             request: widget.displayRequest,
+                            followWindow: widget.followWindow,
+                            onFollowWindow: widget.onFollowWindow,
                             onMonitor: () => _togglePane(SessionPane.monitor),
                             onDisplay: widget.onSelectDisplay,
                             onResolution: widget.onSelectResolution,
@@ -719,199 +796,162 @@ class _YqStreamHudState extends State<YqStreamHud> {
     if (_ballInputs == inputs) return _ballSurface!;
     _ballInputs = inputs;
     final metricText = session.formatRtt(compact: true) ?? session.sessionTime;
-    final signalColor = session.signalColor;
+    final signalColor = session.signalColor(YqPalette.dark);
     return _ballSurface = AnimatedScale(
       scale: _isHovered && !_isDragging ? 1.03 : 1.0,
       duration: const Duration(milliseconds: 140),
       curve: Curves.easeOutCubic,
-      child: DecoratedBox(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        height: _ballHeight,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
+          color: _isHovered
+              ? YqPalette.dark.cardHoverBg
+              : YqPalette.dark.cardBg,
           borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: session.privacyMode
+                ? YqPalette.dark.infoFg
+                : YqPalette.dark.borderStrong,
+          ),
           boxShadow: [
-            const BoxShadow(
-              color: Color(0x70000000),
-              blurRadius: 18,
-              offset: Offset(0, 6),
-            ),
             BoxShadow(
-              color: (session.privacyMode ? YqTheme.primaryHover : signalColor)
-                  .withAlpha(_isHovered ? 64 : 28),
-              blurRadius: _isHovered ? 16 : 10,
-              spreadRadius: -2,
+              color: YqPalette.dark.cardShadow,
+              blurRadius: 10,
+              offset: const Offset(0, 3),
             ),
           ],
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(999),
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-            child: Material(
-              color: Colors.transparent,
-              borderRadius: BorderRadius.circular(999),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                height: _ballHeight,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _SignalDot(color: signalColor),
+            const SizedBox(width: 7),
+            if (route != null) ...[
+              Text(
+                route.connectionLabel,
+                key: const Key('hud_ball_route'),
+                style: TextStyle(
+                  color: route.badgeColor,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 7),
+            ],
+            Text(
+              metricText,
+              key: const Key('hud_ball_metric'),
+              semanticsLabel: session.highLatency
+                  ? '延迟较高，往返延迟 $metricText'
+                  : session.hasRtt
+                  ? '往返延迟 $metricText'
+                  : '会话时长 $metricText',
+              style: YqTheme.monoStyle(
+                color: session.highLatency
+                    ? YqPalette.dark.warnFg
+                    : YqPalette.dark.textPrimary,
+                fontSize: 12.2,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            if (session.colorMode == YqColorMode.yuv444) ...[
+              const SizedBox(width: 6),
+              Container(
+                key: const Key('hud_ball_color_badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                 decoration: BoxDecoration(
+                  color: YqPalette.dark.navActiveBg,
                   borderRadius: BorderRadius.circular(999),
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: _isHovered
-                        ? const [Color(0xEB29323E), Color(0xF01B2027)]
-                        : const [Color(0xDE212730), Color(0xE8191E25)],
-                  ),
                   border: Border.all(
-                    color: session.privacyMode
-                        ? const Color(0xCC8EAFDA)
-                        : (_isHovered
-                              ? const Color(0xCC476997)
-                              : YqPalette.dark.border),
+                    color: YqPalette.dark.borderStrong,
                     width: 1.0,
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _SignalDot(color: signalColor),
-                    const SizedBox(width: 7),
-                    if (route != null) ...[
-                      Text(
-                        route.connectionLabel,
-                        key: const Key('hud_ball_route'),
-                        style: TextStyle(
-                          color: route.badgeColor,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(width: 7),
-                    ],
-                    Text(
-                      metricText,
-                      key: const Key('hud_ball_metric'),
-                      semanticsLabel: session.highLatency
-                          ? '延迟较高，往返延迟 $metricText'
-                          : session.hasRtt
-                          ? '往返延迟 $metricText'
-                          : '会话时长 $metricText',
-                      style: YqTheme.monoStyle(
-                        color: session.highLatency
-                            ? _latencyWarning
-                            : YqPalette.dark.textPrimary,
-                        fontSize: 12.2,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (session.colorMode == YqColorMode.yuv444) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        key: const Key('hud_ball_color_badge'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
-                          vertical: 1,
-                        ),
-                        decoration: BoxDecoration(
-                          color: YqPalette.dark.navActiveBg,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: const Color(0xAA476997),
-                            width: 1.0,
-                          ),
-                        ),
-                        child: Text(
-                          '4:4:4',
-                          style: YqTheme.monoStyle(
-                            color: YqPalette.dark.navActiveFg,
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (session.targetFps >= 120) ...[
-                      const SizedBox(width: 5),
-                      Container(
-                        key: const Key('hud_ball_fps_badge'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
-                          vertical: 1,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0x2E65A795),
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: const Color(0x9965A795),
-                            width: 1.0,
-                          ),
-                        ),
-                        child: Text(
-                          '${session.targetFps}Hz',
-                          style: YqTheme.monoStyle(
-                            color: YqTheme.emeraldBright,
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (session.privacyMode) ...[
-                      const SizedBox(width: 6),
-                      const Tooltip(
-                        message: '隐私屏保护中',
-                        child: Icon(
-                          Icons.visibility_off_rounded,
-                          size: 14,
-                          color: Color(0xFFB4CEEF),
-                        ),
-                      ),
-                    ],
-                    if (session.relativeMouse) ...[
-                      const SizedBox(width: 5),
-                      const Tooltip(
-                        message: '游戏鼠标锁定中 (Ctrl+Alt+M 解锁)',
-                        child: Icon(
-                          Icons.sports_esports_rounded,
-                          size: 14,
-                          color: Color(0xFFDEC290),
-                        ),
-                      ),
-                    ],
-                    if (activeTransfers > 0) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        key: const Key('hud_ball_transfer_badge'),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 5,
-                          vertical: 1,
-                        ),
-                        decoration: BoxDecoration(
-                          color: YqTheme.actionFill,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          '$activeTransfers',
-                          style: YqTheme.monoStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(width: 4),
-                    Icon(
-                      Icons.tune_rounded,
-                      size: 14,
-                      color: _isHovered
-                          ? YqPalette.dark.textPrimary
-                          : YqPalette.dark.textSecondary,
-                    ),
-                  ],
+                child: Text(
+                  '4:4:4',
+                  style: YqTheme.monoStyle(
+                    color: YqPalette.dark.navActiveFg,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w800,
+                  ),
                 ),
               ),
+            ],
+            if (session.targetFps >= 120) ...[
+              const SizedBox(width: 5),
+              Container(
+                key: const Key('hud_ball_fps_badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: YqPalette.dark.okBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: YqPalette.dark.okBorder,
+                    width: 1.0,
+                  ),
+                ),
+                child: Text(
+                  '${session.targetFps}Hz',
+                  style: YqTheme.monoStyle(
+                    color: YqPalette.dark.okFg,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+            if (session.privacyMode) ...[
+              const SizedBox(width: 6),
+              Tooltip(
+                message: '隐私屏保护中',
+                child: Icon(
+                  Icons.visibility_off_rounded,
+                  size: 14,
+                  color: YqPalette.dark.infoFg,
+                ),
+              ),
+            ],
+            if (session.relativeMouse) ...[
+              const SizedBox(width: 5),
+              Tooltip(
+                message: '游戏鼠标锁定中 (Ctrl+Alt+M 解锁)',
+                child: Icon(
+                  Icons.sports_esports_rounded,
+                  size: 14,
+                  color: YqPalette.dark.warnFg,
+                ),
+              ),
+            ],
+            if (activeTransfers > 0) ...[
+              const SizedBox(width: 6),
+              Container(
+                key: const Key('hud_ball_transfer_badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: YqTheme.actionFill,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '$activeTransfers',
+                  style: YqTheme.monoStyle(
+                    color: Colors.white,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(width: 4),
+            Icon(
+              Icons.tune_rounded,
+              size: 14,
+              color: _isHovered
+                  ? YqPalette.dark.textPrimary
+                  : YqPalette.dark.textSecondary,
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -1008,7 +1048,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return _NetworkDetailsCard(
       key: const Key('hud_network_details_card'),
       session: session,
-      signalColor: session.signalColor,
       onClose: () => setState(() => _showNetworkDetails = false),
     );
   }
@@ -1038,113 +1077,94 @@ class _YqStreamHudState extends State<YqStreamHud> {
         _selectedTab == _HudCategoryTab.all ||
         _selectedTab == _HudCategoryTab.ops;
 
-    return DecoratedBox(
+    final p = YqTheme.paletteOf(context);
+    return Material(
       key: const Key('hud_control_center'),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x80000000),
-            blurRadius: 28,
-            offset: Offset(0, 12),
-          ),
-          BoxShadow(color: Color(0x1F476997), blurRadius: 22, spreadRadius: -6),
-        ],
+      color: p.cardBg,
+      surfaceTintColor: Colors.transparent,
+      shadowColor: p.cardShadow,
+      elevation: 6,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: p.border),
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(18),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-          child: Material(
-            color: Colors.transparent,
-            borderRadius: BorderRadius.circular(18),
-            child: Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(18),
-                gradient: const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0xEB212730), Color(0xF2191E25)],
-                ),
-                border: Border.all(color: YqPalette.dark.border, width: 1.0),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildTopBar(session),
+            if (_showNetworkDetails) ...[
+              const SizedBox(height: 8),
+              _buildNetworkDetails(session),
+            ],
+            const SizedBox(height: 8),
+            _buildCategoryFilterBar(),
+            if (showAv) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.high_quality_rounded,
+                title: '音画设置',
               ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _buildTopBar(session),
-                  if (_showNetworkDetails) ...[
-                    const SizedBox(height: 8),
-                    _buildNetworkDetails(session),
-                  ],
-                  const SizedBox(height: 8),
-                  _buildCategoryFilterBar(),
-                  if (showAv) ...[
-                    const SizedBox(height: 8),
-                    const _HudSectionHeader(
-                      icon: Icons.high_quality_rounded,
-                      title: '音画设置',
-                    ),
-                    const SizedBox(height: 4),
-                    _buildAvSection(session),
-                  ],
-                  if (showCommon) ...[
-                    const SizedBox(height: 8),
-                    const _HudSectionHeader(
-                      icon: Icons.flash_on_rounded,
-                      title: '常用快捷',
-                    ),
-                    const SizedBox(height: 4),
-                    _buildCommonSection(
-                      session: session,
-                      activeTransfers: activeTransfers,
-                      privacyCanToggle: privacyCanToggle,
-                      privacyTooltip: privacyTooltip,
-                    ),
-                  ],
-                  if (showInput) ...[
-                    const SizedBox(height: 8),
-                    const _HudSectionHeader(
-                      icon: Icons.keyboard_alt_outlined,
-                      title: '键鼠与外设',
-                    ),
-                    const SizedBox(height: 4),
-                    _buildInputSection(session),
-                  ],
-                  if (showOps) ...[
-                    const SizedBox(height: 8),
-                    const _HudSectionHeader(
-                      icon: Icons.build_circle_outlined,
-                      title: '运维工具',
-                    ),
-                    const SizedBox(height: 4),
-                    _buildOpsSection(session),
-                  ],
-                  if (_showShortcutsBar && !session.desktopReadOnly) ...[
-                    const SizedBox(height: 8),
-                    _buildShortcutsStrip(),
-                  ],
-                  if (_showTextBar && !session.desktopReadOnly) ...[
-                    const SizedBox(height: 8),
-                    _buildSendTextStrip(),
-                  ],
-                ],
+              const SizedBox(height: 4),
+              _buildAvSection(session),
+            ],
+            if (showCommon) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.flash_on_rounded,
+                title: '常用快捷',
               ),
-            ),
-          ),
+              const SizedBox(height: 4),
+              _buildCommonSection(
+                session: session,
+                activeTransfers: activeTransfers,
+                privacyCanToggle: privacyCanToggle,
+                privacyTooltip: privacyTooltip,
+              ),
+            ],
+            if (showInput) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.keyboard_alt_outlined,
+                title: '键鼠与外设',
+              ),
+              const SizedBox(height: 4),
+              _buildInputSection(session),
+            ],
+            if (showOps) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.build_circle_outlined,
+                title: '运维工具',
+              ),
+              const SizedBox(height: 4),
+              _buildOpsSection(session),
+            ],
+            if (_showShortcutsBar && !session.desktopReadOnly) ...[
+              const SizedBox(height: 8),
+              _buildShortcutsStrip(),
+            ],
+            if (_showTextBar && !session.desktopReadOnly) ...[
+              const SizedBox(height: 8),
+              _buildSendTextStrip(),
+            ],
+          ],
         ),
       ),
     );
   }
 
   Widget _buildCategoryFilterBar() {
+    final p = YqTheme.paletteOf(context);
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: YqPalette.dark.cardSubtleBg,
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: YqPalette.dark.border),
+        color: p.cardSubtleBg,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: p.border),
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -1188,15 +1208,14 @@ class _YqStreamHudState extends State<YqStreamHud> {
   }
 
   Widget _buildTopBar(YqSessionState session) {
+    final p = YqTheme.paletteOf(context);
     final route = session.activeRoute;
     final linkLabel = route.label;
     final peerGnbIp = session.hudPeerGnbIp.trim();
     final isGnbActive = route == YqSessionRoute.gnb;
     final gnbChipColor = isGnbActive
-        ? YqTheme.emeraldBright
-        : (session.canUpgradeToGnb
-              ? const Color(0xFFD1AB73)
-              : const Color(0xFF94A3B8));
+        ? p.okFg
+        : (session.canUpgradeToGnb ? p.warnFg : p.textSecondary);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1225,11 +1244,11 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : null;
 
         final disconnectBtn = Material(
-          color: YqTheme.dangerFill,
-          borderRadius: BorderRadius.circular(999),
+          color: p.errorBg,
+          borderRadius: BorderRadius.circular(7),
           child: InkWell(
             key: const Key('hud_disconnect_button'),
-            borderRadius: BorderRadius.circular(999),
+            borderRadius: BorderRadius.circular(7),
             onTap: widget.onRequestDisconnect,
             child: Padding(
               padding: EdgeInsets.symmetric(
@@ -1242,13 +1261,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   Icon(
                     Icons.call_end_rounded,
                     size: compact ? 13 : 14,
-                    color: Colors.white,
+                    color: p.errorFg,
                   ),
                   SizedBox(width: compact ? 3 : 4),
                   Text(
                     '断开',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: p.errorFg,
                       fontSize: compact ? 11.2 : 12,
                       fontWeight: FontWeight.w700,
                     ),
@@ -1265,15 +1284,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
           children: [
             Row(
               children: [
-                _SignalDot(color: session.signalColor),
+                _SignalDot(color: session.signalColor(p)),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     session.peerLabel.isNotEmpty ? session.peerLabel : '远程桌面',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: p.textPrimary,
                       fontSize: 13.5,
                       fontWeight: FontWeight.w700,
                     ),
@@ -1283,7 +1302,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 _HudBadge(
                   key: const Key('hud_top_link_capsule'),
                   label: linkLabel,
-                  color: route.badgeColor,
+                  color: route.badgeColorFor(p),
                   glowDot: route.isDirect,
                 ),
                 if (gnbIpChip != null && !compact) ...[
@@ -1292,7 +1311,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 ],
                 if (session.desktopReadOnly) ...[
                   const SizedBox(width: 5),
-                  const _HudBadge(label: '仅观看', color: YqTheme.primaryHover),
+                  _HudBadge(label: '仅观看', color: p.infoFg),
                 ],
               ],
             ),
@@ -1410,6 +1429,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   }
 
   Widget _buildAvSection(YqSessionState session) {
+    final p = YqTheme.paletteOf(context);
     final hasMultiDisplay = session.displays.length > 1;
     final desktop =
         defaultTargetPlatform == TargetPlatform.windows ||
@@ -1425,13 +1445,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [Color(0xFF212730), YqTheme.uuPanelSurface],
-        ),
+        color: p.cardBg,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: YqPalette.dark.border),
+        border: Border.all(color: p.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1448,18 +1464,18 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.monitor_rounded,
                       size: 14,
-                      color: Color(0xFFB1BDCC),
+                      color: p.textSecondary,
                     ),
                     const SizedBox(width: 6),
                     Container(
                       padding: const EdgeInsets.all(2),
                       decoration: BoxDecoration(
-                        color: YqPalette.dark.cardSubtleBg,
+                        color: p.cardSubtleBg,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: YqPalette.dark.border),
+                        border: Border.all(color: p.border),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -1486,16 +1502,16 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(
+                    Icon(
                       Icons.desktop_windows_rounded,
                       size: 14,
-                      color: Color(0xFFB1BDCC),
+                      color: p.textSecondary,
                     ),
                     const SizedBox(width: 6),
                     Text(
                       resLabel,
                       style: YqTheme.monoStyle(
-                        color: YqPalette.dark.textPrimary,
+                        color: p.textPrimary,
                         fontSize: 11.8,
                         fontWeight: FontWeight.w600,
                       ),
@@ -1504,7 +1520,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     Text(
                       session.sessionTime,
                       style: YqTheme.monoStyle(
-                        color: YqPalette.dark.textSecondary,
+                        color: p.textSecondary,
                         fontSize: 11.2,
                         fontWeight: FontWeight.w500,
                       ),
@@ -1519,9 +1535,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   key: const Key('hud_quality_switcher'),
                   padding: const EdgeInsets.all(2),
                   decoration: BoxDecoration(
-                    color: YqPalette.dark.cardSubtleBg,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: YqPalette.dark.border),
+                    color: p.cardSubtleBg,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: p.border),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1548,14 +1564,14 @@ class _YqStreamHudState extends State<YqStreamHud> {
                           ? '远端设备暂不支持虚拟显示器协议'
                           : (session.remoteVddReady
                                 ? '远端虚拟显示器驱动已就绪：可切换原屏、自适应零黑边或无线扩展副屏'
-                                : '远端虚拟显示驱动未就绪，请先调整本地缩放。')),
+                                : '远端虚拟显示驱动未就绪。请在被控端设置中重新检测。若正在复制主屏，请先用 Win+P 切换到扩展模式，再重新连接。')),
                 child: Container(
                   key: const Key('hud_vdisplay_switcher'),
                   padding: const EdgeInsets.all(2),
                   decoration: BoxDecoration(
-                    color: YqPalette.dark.cardSubtleBg,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: YqPalette.dark.border),
+                    color: p.cardSubtleBg,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: p.border),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1590,9 +1606,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_color_mode_switcher'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: YqPalette.dark.cardSubtleBg,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: YqPalette.dark.border),
+                      color: p.cardSubtleBg,
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(color: p.border),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1624,9 +1640,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_fps_switcher'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: YqPalette.dark.cardSubtleBg,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: YqPalette.dark.border),
+                      color: p.cardSubtleBg,
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(color: p.border),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1659,9 +1675,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_zoom_row'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: YqPalette.dark.cardSubtleBg,
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: YqPalette.dark.border),
+                      color: p.cardSubtleBg,
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(color: p.border),
                     ),
                     child: Wrap(
                       children: [
@@ -1698,8 +1714,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
             const SizedBox(height: 8),
             DisplayReadout(
               session: session,
+              localView: widget.localView,
               request: widget.displayRequest,
-              dark: true,
             ),
           ],
           if (defaultTargetPlatform != TargetPlatform.macOS) ...[
@@ -1770,7 +1786,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : Icons.shield_outlined,
         label: '隐私屏',
         active: session.privacyMode,
-        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: privacyTooltip,
         onTap: privacyCanToggle
@@ -1849,7 +1864,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.keyboard_alt_outlined,
         label: '功能按键',
         active: widget.isKeybarOpen,
-        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.desktopReadOnly
             ? '仅观看模式下不可使用虚拟按键条'
@@ -1865,7 +1879,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : Icons.touch_app_rounded,
         label: session.touchMode == YqTouchMode.pointer ? '触控: 指针' : '触控: 直点',
         active: session.touchMode == YqTouchMode.direct,
-        activeAccent: YqTheme.emerald,
         compactHorizontal: compact,
         tooltip: '在指针虚拟触控板与触屏直点缩放模式之间秒切',
         onTap: widget.onToggleTouchMode == null
@@ -1881,7 +1894,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.swap_horiz_rounded,
         label: 'Mac 键位',
         active: session.macKeySwap,
-        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.desktopReadOnly
             ? '仅观看模式下不可切换键位映射'
@@ -1896,7 +1908,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
           icon: Icons.sports_esports_rounded,
           label: '游戏鼠标',
           active: session.relativeMouse,
-          activeAccent: const Color(0xFFD1AB73),
           compactHorizontal: compact,
           tooltip: session.desktopReadOnly
               ? '仅观看模式下不可启用游戏鼠标'
@@ -1916,7 +1927,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.gamepad_rounded,
         label: 'XInput 手柄',
         active: widget.isGamepadOpen || session.gamepadEnabled,
-        activeAccent: YqTheme.emerald,
         compactHorizontal: compact,
         tooltip: session.desktopReadOnly
             ? '仅观看模式下不可使用手柄透传'
@@ -1935,7 +1945,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.grid_view_rounded,
         label: '云键位',
         active: widget.isKeymapOpen,
-        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.desktopReadOnly
             ? '仅观看模式下不可使用云键位映射'
@@ -1949,7 +1958,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.fiber_smart_record_rounded,
         label: '快捷键录制',
         active: false,
-        activeAccent: const Color(0xFFD48D91),
         compactHorizontal: compact,
         tooltip: session.desktopReadOnly
             ? '仅观看模式下不可录制或执行快捷键宏'
@@ -1970,7 +1978,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.terminal_rounded,
         label: '远程终端',
         active: widget.isTerminalDrawerOpen,
-        activeAccent: YqTheme.primaryHover,
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可打开远程终端'
@@ -1987,7 +1994,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.lan_rounded,
         label: '端口映射',
         active: widget.isPortForwardDrawerOpen,
-        activeAccent: YqTheme.primaryHover,
         badgeCount: widget.activePortForwardCount,
         compactHorizontal: compact,
         tooltip: session.readOnly
@@ -2007,7 +2013,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.power_settings_new_rounded,
         label: '远程唤醒',
         active: false,
-        activeAccent: YqTheme.emerald,
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可通过远端节点代发唤醒包'
@@ -2051,6 +2056,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   }
 
   Widget _buildShortcutsStrip() {
+    final p = YqTheme.paletteOf(context);
     const shortcuts = [
       ('ctrl_alt_del', 'Ctrl+Alt+Del'),
       ('task_mgr', '任务管理器'),
@@ -2062,9 +2068,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Container(
       padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
-        color: YqPalette.dark.cardSubtleBg,
+        color: p.cardSubtleBg,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: YqPalette.dark.border),
+        border: Border.all(color: p.border),
       ),
       child: Wrap(
         spacing: 6,
@@ -2072,10 +2078,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
         children: shortcuts
             .map(
               (entry) => ActionChip(
-                backgroundColor: YqPalette.dark.cardBg,
-                side: const BorderSide(color: Color(0xFF303944)),
-                labelStyle: const TextStyle(
-                  color: Color(0xFFE9EEF5),
+                backgroundColor: p.cardBg,
+                side: BorderSide(color: p.border),
+                labelStyle: TextStyle(
+                  color: p.textPrimary,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
@@ -2094,27 +2100,17 @@ class _YqStreamHudState extends State<YqStreamHud> {
   }
 
   Widget _buildSendTextStrip() {
+    final p = YqTheme.paletteOf(context);
     return Row(
       children: [
         Expanded(
           child: TextField(
             controller: _textController,
             focusNode: _textFocusNode,
-            style: const TextStyle(color: Colors.white, fontSize: 13),
+            style: TextStyle(color: p.textPrimary, fontSize: 13),
             decoration: const InputDecoration(
               isDense: true,
-              filled: true,
-              fillColor: Color(0xFF191E25),
               hintText: '输入要发送到远端的文本（支持中文/密码）',
-              hintStyle: TextStyle(color: Color(0xFF929FB0), fontSize: 12),
-              border: OutlineInputBorder(
-                borderSide: BorderSide(color: Color(0xFF303944)),
-                borderRadius: BorderRadius.all(Radius.circular(8)),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderSide: BorderSide(color: YqTheme.primaryHover),
-                borderRadius: BorderRadius.all(Radius.circular(8)),
-              ),
               contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 9),
             ),
             onSubmitted: (_) => _submitText(),
@@ -2139,12 +2135,10 @@ class _NetworkDetailsCard extends StatelessWidget {
   const _NetworkDetailsCard({
     super.key,
     required this.session,
-    required this.signalColor,
     required this.onClose,
   });
 
   final YqSessionState session;
-  final Color signalColor;
   final VoidCallback onClose;
 
   String _formatBitrate(int kbps) {
@@ -2157,151 +2151,130 @@ class _NetworkDetailsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     final res = (session.width > 0 && session.height > 0)
         ? '${session.width}×${session.height}'
         : '--';
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(13),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x66000000),
-            blurRadius: 18,
-            offset: Offset(0, 6),
-          ),
-        ],
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(13),
-        child: RepaintBoundary(
-          child: Material(
-            color: YqTheme.uuPanelSurface,
-            borderRadius: BorderRadius.circular(13),
-            child: Container(
-              constraints: const BoxConstraints(maxWidth: 320),
-              padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(13),
-                border: Border.all(color: YqPalette.dark.border, width: 1.0),
-              ),
-              child: Column(
+    return RepaintBoundary(
+      child: Material(
+        color: p.cardBg,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: p.border),
+        ),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 320),
+          padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _SignalDot(color: signalColor),
-                      const SizedBox(width: 7),
-                      const Text(
-                        '网络与画质详情',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Flexible(
-                        child: Text(
-                          session.resolvedLinkLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: session.activeRoute.badgeColor,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      InkWell(
-                        key: const Key('hud_network_details_close'),
-                        borderRadius: BorderRadius.circular(6),
-                        onTap: onClose,
-                        child: const Padding(
-                          padding: EdgeInsets.all(2),
-                          child: Icon(
-                            Icons.close_rounded,
-                            size: 14,
-                            color: Color(0xFFB1BDCC),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 4,
-                    children: [
-                      _MetricPair(
-                        label: 'FPS',
-                        value: session.fps > 0 ? '${session.fps}' : '--',
-                      ),
-                      _MetricPair(
-                        label: '解码码率',
-                        value: _formatBitrate(session.bitrateKbps),
-                      ),
-                      _MetricPair(
-                        label: '往返延迟 RTT',
-                        value: session.formatRtt() ?? '暂无数据',
-                      ),
-                      _MetricPair(
-                        label: '画质',
-                        value: session.qualityTier.label,
-                      ),
-                      _MetricPair(label: '色彩', value: session.colorMode.label),
-                      _MetricPair(
-                        label: '目标帧率',
-                        value:
-                            '${session.targetFps > 0 ? session.targetFps : 60} Hz',
-                      ),
-                      _MetricPair(label: '分辨率', value: res),
-                      if (session.hudPeerGnbIp.trim().isNotEmpty)
-                        _MetricPair(
-                          key: const Key('hud_net_peer_gnb_ip'),
-                          label: '对端 GNB',
-                          value:
-                              '${session.hudPeerGnbIp.trim()}${session.activeRoute == YqSessionRoute.gnb ? ' (使用中)' : (session.canUpgradeToGnb ? ' (可切换)' : '')}',
-                        ),
-                      if (session.hudLocalGnbIp.trim().isNotEmpty)
-                        _MetricPair(
-                          key: const Key('hud_net_local_gnb_ip'),
-                          label: '本机 GNB',
-                          value: session.hudLocalGnbIp.trim(),
-                        ),
-                    ],
-                  ),
-                  if (session.highLatency) ...[
-                    const SizedBox(height: 5),
-                    Text(
-                      session.qualitySupported &&
-                              session.qualityTier != YqQualityTier.smooth
-                          ? '延迟较高，可尝试切换至「流畅」画质。'
-                          : '延迟较高，请检查两端的网络连接。',
-                      key: const Key('hud_latency_advice'),
-                      style: const TextStyle(
-                        color: _latencyWarning,
-                        fontSize: 12,
-                      ),
+                  _SignalDot(color: session.signalColor(p)),
+                  const SizedBox(width: 7),
+                  Text(
+                    '网络与画质详情',
+                    style: TextStyle(
+                      color: p.textPrimary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
                     ),
-                  ],
-                  if (session.phase == YqSessionPhase.connected &&
-                      session.hudTelemetry.isNotEmpty) ...[
-                    const SizedBox(height: 5),
-                    Text(
-                      session.hudTelemetry,
-                      style: YqTheme.monoStyle(
-                        color: YqPalette.dark.navActiveFg,
+                  ),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      session.resolvedLinkLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: session.activeRoute.badgeColorFor(p),
                         fontSize: 11,
-                        fontWeight: FontWeight.w600,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
-                  ],
+                  ),
+                  const SizedBox(width: 6),
+                  InkWell(
+                    key: const Key('hud_network_details_close'),
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: onClose,
+                    child: Padding(
+                      padding: const EdgeInsets.all(2),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 14,
+                        color: p.textSecondary,
+                      ),
+                    ),
+                  ),
                 ],
               ),
-            ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 12,
+                runSpacing: 4,
+                children: [
+                  _MetricPair(
+                    label: 'FPS',
+                    value: session.fps > 0 ? '${session.fps}' : '--',
+                  ),
+                  _MetricPair(
+                    label: '解码码率',
+                    value: _formatBitrate(session.bitrateKbps),
+                  ),
+                  _MetricPair(
+                    label: '往返延迟 RTT',
+                    value: session.formatRtt() ?? '暂无数据',
+                  ),
+                  _MetricPair(label: '画质', value: session.qualityTier.label),
+                  _MetricPair(label: '色彩', value: session.colorMode.label),
+                  _MetricPair(
+                    label: '目标帧率',
+                    value:
+                        '${session.targetFps > 0 ? session.targetFps : 60} Hz',
+                  ),
+                  _MetricPair(label: '分辨率', value: res),
+                  if (session.hudPeerGnbIp.trim().isNotEmpty)
+                    _MetricPair(
+                      key: const Key('hud_net_peer_gnb_ip'),
+                      label: '对端 GNB',
+                      value:
+                          '${session.hudPeerGnbIp.trim()}${session.activeRoute == YqSessionRoute.gnb ? ' (使用中)' : (session.canUpgradeToGnb ? ' (可切换)' : '')}',
+                    ),
+                  if (session.hudLocalGnbIp.trim().isNotEmpty)
+                    _MetricPair(
+                      key: const Key('hud_net_local_gnb_ip'),
+                      label: '本机 GNB',
+                      value: session.hudLocalGnbIp.trim(),
+                    ),
+                ],
+              ),
+              if (session.highLatency) ...[
+                const SizedBox(height: 5),
+                Text(
+                  session.qualitySupported &&
+                          session.qualityTier != YqQualityTier.smooth
+                      ? '延迟较高，可尝试切换至「流畅」画质。'
+                      : '延迟较高，请检查两端的网络连接。',
+                  key: const Key('hud_latency_advice'),
+                  style: TextStyle(color: p.warnFg, fontSize: 12),
+                ),
+              ],
+              if (session.phase == YqSessionPhase.connected &&
+                  session.hudTelemetry.isNotEmpty) ...[
+                const SizedBox(height: 5),
+                Text(
+                  session.hudTelemetry,
+                  style: YqTheme.monoStyle(
+                    color: p.navActiveFg,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -2317,19 +2290,20 @@ class _MetricPair extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
           '$label ',
-          style: const TextStyle(color: Color(0xFFB1BDCC), fontSize: 11),
+          style: TextStyle(color: p.textSecondary, fontSize: 11.5),
         ),
         Flexible(
           child: Text(
             value,
             style: YqTheme.monoStyle(
-              color: Colors.white,
-              fontSize: 11.2,
+              color: p.textPrimary,
+              fontSize: 12,
               fontWeight: FontWeight.w700,
             ),
           ),
@@ -2347,25 +2321,9 @@ class _SignalDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 10,
-      height: 10,
-      decoration: BoxDecoration(
-        color: color,
-        shape: BoxShape.circle,
-        border: Border.all(color: Colors.white.withAlpha(110), width: 1),
-        boxShadow: [
-          BoxShadow(
-            color: color.withAlpha(190),
-            blurRadius: 8,
-            spreadRadius: 1,
-          ),
-          BoxShadow(
-            color: color.withAlpha(90),
-            blurRadius: 14,
-            spreadRadius: 2,
-          ),
-        ],
-      ),
+      width: 9,
+      height: 9,
+      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
     );
   }
 }
@@ -2378,14 +2336,15 @@ class _HudSectionHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return Row(
       children: [
-        Icon(icon, size: 12.5, color: YqTheme.primaryHover),
+        Icon(icon, size: 14, color: p.textSecondary),
         const SizedBox(width: 5),
         Text(
           title,
-          style: const TextStyle(
-            color: Color(0xFFB1BDCC),
+          style: TextStyle(
+            color: p.textPrimary,
             fontSize: 11,
             fontWeight: FontWeight.w700,
             letterSpacing: 0.4,
@@ -2417,6 +2376,7 @@ class _FilterTabPillState extends State<_FilterTabPill> {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -2432,27 +2392,15 @@ class _FilterTabPillState extends State<_FilterTabPill> {
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(8),
-              gradient: widget.selected
-                  ? const LinearGradient(
-                      colors: [YqTheme.actionFill, YqTheme.primaryDark],
-                    )
-                  : null,
-              color: !widget.selected && _hovered
-                  ? YqPalette.dark.cardHoverBg
-                  : null,
-              border: Border.all(
-                color: widget.selected
-                    ? const Color(0x88B4CEEF)
-                    : (_hovered
-                          ? YqPalette.dark.borderStrong
-                          : Colors.transparent),
-              ),
+              color: widget.selected
+                  ? p.cardBg
+                  : (_hovered ? p.cardHoverBg : null),
               boxShadow: widget.selected
-                  ? const [
+                  ? [
                       BoxShadow(
-                        color: Color(0x40476997),
-                        blurRadius: 8,
-                        offset: Offset(0, 2),
+                        color: p.cardShadow,
+                        blurRadius: 3,
+                        offset: const Offset(0, 1),
                       ),
                     ]
                   : null,
@@ -2463,11 +2411,9 @@ class _FilterTabPillState extends State<_FilterTabPill> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: widget.selected
-                      ? Colors.white
-                      : (_hovered
-                            ? YqPalette.dark.textPrimary
-                            : YqPalette.dark.textSecondary),
+                  color: widget.selected || _hovered
+                      ? p.textPrimary
+                      : p.textSecondary,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                 ),
@@ -2499,9 +2445,9 @@ class _HudBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withAlpha(42),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withAlpha(155)),
+        color: color.withAlpha(14),
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: color.withAlpha(70)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -2554,22 +2500,23 @@ class _HudTelemetryMonoChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return Container(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 5.0 : 7.5,
         vertical: compact ? 2.0 : 2.5,
       ),
       decoration: BoxDecoration(
-        color: YqPalette.dark.cardSubtleBg,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: YqPalette.dark.border),
+        color: p.cardSubtleBg,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: p.border),
       ),
       child: Text(
         highLatency ? '延迟较高 · $text' : text,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: YqTheme.monoStyle(
-          color: highLatency ? _latencyWarning : const Color(0xFFCDD6E2),
+          color: highLatency ? p.warnFg : p.textSecondary,
           fontSize: compact ? 9.2 : 10.5,
           fontWeight: FontWeight.w700,
         ),
@@ -2596,11 +2543,12 @@ class _TopActionChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return Material(
-      color: active ? YqPalette.dark.navActiveBg : YqPalette.dark.cardBg,
-      borderRadius: BorderRadius.circular(999),
+      color: active ? p.infoBg : p.cardBg,
+      borderRadius: BorderRadius.circular(7),
       child: InkWell(
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(7),
         onTap: onTap,
         child: Container(
           padding: EdgeInsets.symmetric(
@@ -2608,10 +2556,8 @@ class _TopActionChip extends StatelessWidget {
             vertical: compact ? 3.5 : 4,
           ),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: active ? YqTheme.primary : YqPalette.dark.border,
-            ),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: active ? p.infoBorder : p.border),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -2619,15 +2565,13 @@ class _TopActionChip extends StatelessWidget {
               Icon(
                 icon,
                 size: compact ? 12 : 13,
-                color: active
-                    ? YqPalette.dark.navActiveFg
-                    : const Color(0xFFCDD6E2),
+                color: active ? p.infoFg : p.textPrimary,
               ),
               SizedBox(width: compact ? 3 : 4),
               Text(
                 label,
                 style: TextStyle(
-                  color: active ? Colors.white : const Color(0xFFCDD6E2),
+                  color: active ? p.infoFg : p.textPrimary,
                   fontSize: compact ? 10.2 : 11,
                   fontWeight: FontWeight.w600,
                 ),
@@ -2658,10 +2602,11 @@ class _TopIconBtn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return Tooltip(
       message: tooltip,
       child: Material(
-        color: active ? YqPalette.dark.navActiveBg : YqPalette.dark.cardBg,
+        color: active ? p.infoBg : p.cardBg,
         borderRadius: BorderRadius.circular(8),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
@@ -2670,16 +2615,12 @@ class _TopIconBtn extends StatelessWidget {
             padding: EdgeInsets.all(compact ? 4.5 : 6),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: active ? YqTheme.primary : YqPalette.dark.border,
-              ),
+              border: Border.all(color: active ? p.infoBorder : p.border),
             ),
             child: Icon(
               icon,
               size: compact ? 14 : 15,
-              color: active
-                  ? YqPalette.dark.navActiveFg
-                  : YqPalette.dark.textPrimary,
+              color: active ? p.infoFg : p.textPrimary,
             ),
           ),
         ),
@@ -2711,6 +2652,7 @@ class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     return Tooltip(
       message: widget.tooltip,
       child: MouseRegion(
@@ -2728,26 +2670,16 @@ class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(6),
-                gradient: widget.selected
-                    ? const LinearGradient(
-                        colors: [YqTheme.actionFill, YqTheme.primaryDark],
-                      )
-                    : null,
-                color: !widget.selected && _hovered
-                    ? YqPalette.dark.cardHoverBg
-                    : null,
-                boxShadow: widget.selected
-                    ? const [BoxShadow(color: Color(0x40476997), blurRadius: 6)]
-                    : null,
+                color: widget.selected
+                    ? YqTheme.actionFill
+                    : (_hovered ? p.cardHoverBg : null),
               ),
               child: Text(
                 widget.label,
                 style: TextStyle(
                   color: widget.selected
                       ? Colors.white
-                      : (_hovered
-                            ? YqPalette.dark.textPrimary
-                            : YqPalette.dark.textSecondary),
+                      : (_hovered ? p.textPrimary : p.textSecondary),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                 ),
@@ -2783,6 +2715,7 @@ class _QualityTierPillState extends State<_QualityTierPill> {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     final activeHover = widget.enabled && !widget.selected && _hovered;
     return MouseRegion(
       cursor: widget.enabled
@@ -2792,37 +2725,30 @@ class _QualityTierPillState extends State<_QualityTierPill> {
       onExit: (_) => setState(() => _hovered = false),
       child: Material(
         color: Colors.transparent,
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(7),
         child: InkWell(
-          borderRadius: BorderRadius.circular(999),
+          borderRadius: BorderRadius.circular(7),
           onTap: widget.enabled ? widget.onTap : null,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 130),
             padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 4),
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              gradient: widget.selected && widget.enabled
-                  ? const LinearGradient(
-                      colors: [YqTheme.actionFill, YqTheme.primaryDark],
-                    )
-                  : null,
-              color: widget.selected && !widget.enabled
-                  ? YqPalette.dark.border
-                  : (activeHover ? YqPalette.dark.cardHoverBg : null),
-              boxShadow: widget.selected && widget.enabled
-                  ? const [BoxShadow(color: Color(0x40476997), blurRadius: 7)]
-                  : null,
+              borderRadius: BorderRadius.circular(7),
+              color: widget.selected
+                  ? (widget.enabled ? YqTheme.actionFill : p.navActiveBg)
+                  : (activeHover ? p.cardHoverBg : null),
             ),
             child: Text(
               widget.label,
+              textAlign: TextAlign.center,
               style: TextStyle(
-                color: widget.enabled
-                    ? (widget.selected
-                          ? Colors.white
-                          : (activeHover
-                                ? Colors.white
-                                : const Color(0xFFCDD6E2)))
-                    : YqPalette.dark.textMuted,
+                color: !widget.enabled
+                    ? p.textMuted
+                    : widget.selected
+                    ? Colors.white
+                    : activeHover
+                    ? p.textPrimary
+                    : p.textSecondary,
                 fontSize: 11.5,
                 fontWeight: FontWeight.w700,
               ),
@@ -2842,7 +2768,6 @@ class _ActionTile extends StatefulWidget {
     required this.active,
     required this.tooltip,
     required this.onTap,
-    this.activeAccent = YqTheme.primaryHover,
     this.badgeCount = 0,
     this.badgeKey,
     this.compactHorizontal = false,
@@ -2853,7 +2778,6 @@ class _ActionTile extends StatefulWidget {
   final bool active;
   final String tooltip;
   final VoidCallback? onTap;
-  final Color activeAccent;
   final int badgeCount;
   final Key? badgeKey;
   final bool compactHorizontal;
@@ -2867,30 +2791,26 @@ class _ActionTileState extends State<_ActionTile> {
 
   @override
   Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
     final enabled = widget.onTap != null;
     final hovered = enabled && _hovered;
-    final bg = !enabled
-        ? YqPalette.dark.cardSubtleBg
-        : (widget.active
-              ? widget.activeAccent.withAlpha(hovered ? 70 : 48)
-              : (hovered ? YqPalette.dark.cardHoverBg : YqPalette.dark.cardBg));
-    final border = !enabled
-        ? const Color(0xFF252D38)
-        : (widget.active
-              ? widget.activeAccent
-              : (hovered
-                    ? YqPalette.dark.borderStrong
-                    : YqPalette.dark.border));
+    final active = enabled && widget.active;
+    final bg = active
+        ? p.infoBg
+        : hovered
+        ? p.cardHoverBg
+        : p.cardBg;
+    final border = active
+        ? p.infoBorder
+        : hovered
+        ? p.borderStrong
+        : p.border;
     final fg = !enabled
-        ? const Color(0xFF737E8F)
-        : (widget.active || hovered
-              ? Colors.white
-              : YqPalette.dark.textPrimary);
-    final iconColor = !enabled
-        ? const Color(0xFF737E8F)
-        : (widget.active
-              ? widget.activeAccent
-              : (hovered ? Colors.white : const Color(0xFFCDD6E2)));
+        ? p.textMuted
+        : active
+        ? p.infoFg
+        : p.textPrimary;
+    final iconColor = !enabled || active ? fg : p.textSecondary;
 
     return Tooltip(
       message: widget.tooltip,
@@ -2900,9 +2820,9 @@ class _ActionTileState extends State<_ActionTile> {
         onExit: (_) => setState(() => _hovered = false),
         child: Material(
           color: Colors.transparent,
-          borderRadius: BorderRadius.circular(11),
+          borderRadius: BorderRadius.circular(9),
           child: InkWell(
-            borderRadius: BorderRadius.circular(11),
+            borderRadius: BorderRadius.circular(9),
             onTap: widget.onTap,
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 130),
@@ -2911,20 +2831,8 @@ class _ActionTileState extends State<_ActionTile> {
                   : const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
               decoration: BoxDecoration(
                 color: bg,
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(
-                  color: border,
-                  width: widget.active ? 1.3 : 1.0,
-                ),
-                boxShadow: widget.active
-                    ? [
-                        BoxShadow(
-                          color: widget.activeAccent.withAlpha(48),
-                          blurRadius: 10,
-                          spreadRadius: -2,
-                        ),
-                      ]
-                    : null,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(color: border),
               ),
               child: Stack(
                 clipBehavior: Clip.none,
@@ -2980,8 +2888,8 @@ class _ActionTileState extends State<_ActionTile> {
                           vertical: 1,
                         ),
                         decoration: BoxDecoration(
-                          color: YqTheme.primaryHover,
-                          borderRadius: BorderRadius.circular(999),
+                          color: YqTheme.actionFill,
+                          borderRadius: BorderRadius.circular(7),
                         ),
                         child: Text(
                           '${widget.badgeCount}',

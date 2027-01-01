@@ -1,0 +1,58 @@
+{
+  "binary_sha256": "e1be3549fd958d27cfac91825fba6fa189b8da23f6f44f140fc03e394fe67049",
+  "logical_processors": 14,
+  "profile": "release default audio_loop with original loss, concealment, latency, late-drop and skew bounds",
+  "samples": [
+    {
+      "pair": 1,
+      "load_workers": 0,
+      "compression_blocks": 0,
+      "duration_s": 12.094,
+      "passed": true,
+      "exit_code": 0
+    },
+    {
+      "pair": 1,
+      "load_workers": 6,
+      "compression_blocks": 228176,
+      "duration_s": 12.047,
+      "passed": false,
+      "exit_code": 101,
+      "failed_test": "under_two_percent_loss_the_audio_stays_within_the_m10_bounds",
+      "location": "crates/yq-core/tests/audio_loop.rs:372",
+      "failure": "behind p50 45 ms is past M10's 40 ms"
+    },
+    {
+      "pair": 2,
+      "load_workers": 6,
+      "compression_blocks": 225325,
+      "duration_s": 12.047,
+      "passed": true,
+      "exit_code": 0
+    },
+    {
+      "pair": 2,
+      "load_workers": 0,
+      "compression_blocks": 0,
+      "duration_s": 12.062,
+      "passed": true,
+      "exit_code": 0
+    },
+    {
+      "pair": 3,
+      "load_workers": 0,
+      "compression_blocks": 0,
+      "duration_s": 12.031,
+      "passed": true,
+      "exit_code": 0
+    },
+    {
+      "pair": 3,
+      "load_workers": 6,
+      "compression_blocks": 229405,
+      "duration_s": 12.125,
+      "passed": true,
+      "exit_code": 0
+    }
+  ]
+}

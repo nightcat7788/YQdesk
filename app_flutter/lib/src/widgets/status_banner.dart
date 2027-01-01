@@ -206,8 +206,7 @@ class YqPillOption<T> {
   final IconData? icon;
 }
 
-/// Precision liquid-glass segmented pill selector for Theme mode, permission,
-/// refresh mode, color sampling, and GNB networking mode.
+/// Segmented control shared by settings and in-session options.
 class YqSegmentedPills<T> extends StatelessWidget {
   const YqSegmentedPills({
     super.key,
@@ -234,18 +233,18 @@ class YqSegmentedPills<T> extends StatelessWidget {
             duration: const Duration(milliseconds: 140),
             curve: Curves.easeOutCubic,
             decoration: BoxDecoration(
-              color: selected ? p.navActiveBg : Colors.transparent,
-              borderRadius: BorderRadius.circular(9),
+              color: selected ? p.cardBg : Colors.transparent,
+              borderRadius: BorderRadius.circular(7),
               border: Border.all(
-                color: selected ? p.navActiveBorder : Colors.transparent,
+                color: selected ? p.border : Colors.transparent,
                 width: 1.0,
               ),
             ),
             child: Material(
               color: Colors.transparent,
-              borderRadius: BorderRadius.circular(9),
+              borderRadius: BorderRadius.circular(7),
               child: InkWell(
-                borderRadius: BorderRadius.circular(9),
+                borderRadius: BorderRadius.circular(7),
                 onTap: () => onChanged(opt.value),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
@@ -295,7 +294,7 @@ class YqSegmentedPills<T> extends StatelessWidget {
         .toList(growable: false);
 
     return Container(
-      padding: const EdgeInsets.all(3.5),
+      padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         color: p.cardSubtleBg,
         borderRadius: BorderRadius.circular(12),
@@ -308,8 +307,6 @@ class YqSegmentedPills<T> extends StatelessWidget {
   }
 }
 
-/// Liquid-glass desktop micro-interaction hover container with 1px specular
-/// top highlight, crisp border, and subtle ambient depth shadow.
 class YqHoverCard extends StatefulWidget {
   const YqHoverCard({
     super.key,
@@ -344,110 +341,44 @@ class _YqHoverCardState extends State<YqHoverCard> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     final baseBg =
         widget.backgroundColor ?? (widget.elevated ? p.cardBg : p.cardSubtleBg);
-    final hoverBg = widget.hoverBackgroundColor ?? p.cardHoverBg;
-    final baseBorder = widget.borderColor ?? p.border;
-    final hoverBorder =
-        widget.hoverBorderColor ??
-        p.navActiveBorder.withAlpha(isDark ? 165 : 135);
     final radius = BorderRadius.circular(widget.borderRadius);
-    final useGlassGradient =
-        widget.elevated && widget.backgroundColor == null && !_hovered;
-    final specular = YqTheme.glassSpecularHighlight(isDark);
-
+    final content = Padding(padding: widget.padding, child: widget.child);
     return MouseRegion(
-      cursor: widget.onTap != null
-          ? SystemMouseCursors.click
-          : MouseCursor.defer,
-      onEnter: (_) {
-        if (!_hovered) setState(() => _hovered = true);
-      },
-      onExit: (_) {
-        if (_hovered) setState(() => _hovered = false);
-      },
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
+        duration: const Duration(milliseconds: 150),
         curve: Curves.easeOutCubic,
         decoration: BoxDecoration(
-          color: useGlassGradient ? null : (_hovered ? hoverBg : baseBg),
-          gradient: useGlassGradient ? YqTheme.glassCardGradient(isDark) : null,
+          color: _hovered
+              ? widget.hoverBackgroundColor ?? p.cardHoverBg
+              : baseBg,
           borderRadius: radius,
           border: Border.all(
-            color: _hovered ? hoverBorder : baseBorder,
-            width: 1.0,
+            color: _hovered
+                ? widget.hoverBorderColor ?? p.borderStrong
+                : widget.borderColor ?? p.border,
           ),
-          boxShadow: _hovered
-              ? [
-                  BoxShadow(
-                    color: p.cardShadow,
-                    blurRadius: isDark ? 20 : 14,
-                    offset: const Offset(0, 6),
-                  ),
-                ]
-              : (widget.elevated
-                    ? [
-                        BoxShadow(
-                          color: p.cardShadow,
-                          blurRadius: isDark ? 16 : 10,
-                          offset: const Offset(0, 3),
-                        ),
-                      ]
-                    : null),
         ),
-        child: ClipRRect(
+        child: Material(
+          color: Colors.transparent,
           borderRadius: radius,
-          child: Stack(
-            children: [
-              Material(
-                color: Colors.transparent,
-                borderRadius: radius,
-                child: widget.onTap != null
-                    ? InkWell(
-                        borderRadius: radius,
-                        onTap: widget.onTap,
-                        hoverColor: Colors.transparent,
-                        child: Padding(
-                          padding: widget.padding,
-                          child: widget.child,
-                        ),
-                      )
-                    : Padding(padding: widget.padding, child: widget.child),
-              ),
-              if (widget.elevated || _hovered)
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: IgnorePointer(
-                    child: Container(
-                      height: 1,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [
-                            specular.withAlpha(0),
-                            specular,
-                            specular,
-                            specular.withAlpha(0),
-                          ],
-                          stops: const [0.0, 0.08, 0.92, 1.0],
-                        ),
-                      ),
-                    ),
-                  ),
+          clipBehavior: Clip.antiAlias,
+          child: widget.onTap == null
+              ? content
+              : InkWell(
+                  onTap: widget.onTap,
+                  hoverColor: Colors.transparent,
+                  child: content,
                 ),
-            ],
-          ),
         ),
       ),
     );
   }
 }
 
-/// Liquid-Glass section card container featuring micro-gradient surface,
-/// top 1px specular inner highlight strip (dark rgba(255,255,255,0.07) /
-/// light rgba(255,255,255,0.9)), 1px crisp border, and soft depth shadow.
 class YqSectionCard extends StatelessWidget {
   const YqSectionCard({
     super.key,
@@ -469,13 +400,14 @@ class YqSectionCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final radius = BorderRadius.circular(14);
-    final specular = YqTheme.glassSpecularHighlight(isDark);
-
-    final content = Material(
-      color: Colors.transparent,
-      borderRadius: radius,
+    return Material(
+      key: const Key('section_card_surface'),
+      color: p.cardBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: p.border),
+      ),
+      clipBehavior: Clip.antiAlias,
       child: Padding(
         padding: padding,
         child: Column(
@@ -522,53 +454,6 @@ class YqSectionCard extends StatelessWidget {
               const SizedBox(height: 16),
             ],
             if (expandChild) Expanded(child: child) else child,
-          ],
-        ),
-      ),
-    );
-
-    return Container(
-      decoration: BoxDecoration(
-        color: p.cardBg,
-        gradient: YqTheme.glassCardGradient(isDark),
-        borderRadius: radius,
-        border: Border.all(color: p.border, width: 1.0),
-        boxShadow: [
-          BoxShadow(
-            color: p.cardShadow,
-            blurRadius: isDark ? 24 : 16,
-            offset: Offset(0, isDark ? 8 : 4),
-          ),
-        ],
-      ),
-      child: ClipRRect(
-        borderRadius: radius,
-        child: Stack(
-          fit: expandChild ? StackFit.expand : StackFit.loose,
-          children: [
-            content,
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: IgnorePointer(
-                child: Container(
-                  key: const Key('section_card_specular_highlight'),
-                  height: 1,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [
-                        specular.withAlpha(0),
-                        specular,
-                        specular,
-                        specular.withAlpha(0),
-                      ],
-                      stops: const [0.0, 0.06, 0.94, 1.0],
-                    ),
-                  ),
-                ),
-              ),
-            ),
           ],
         ),
       ),

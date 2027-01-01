@@ -185,14 +185,14 @@ void main() {
         expect(
           pendingRadar.color,
           theme.brightness == Brightness.dark
-              ? const Color(0xFF8EAFDA)
-              : const Color(0xFF476997),
+              ? YqTheme.primaryHover
+              : YqTheme.primary,
         );
         if (theme.brightness == Brightness.dark) {
           final scrimBox = tester.widget<ColoredBox>(
             find.byKey(const Key('connect_transition_overlay')),
           );
-          expect(scrimBox.color, const Color(0xCC15191F));
+          expect(scrimBox.color, YqPalette.dark.canvasBg.withAlpha(204));
         }
 
         // Inspect all Container/ColoredBox colors in overlay to verify 0 purple/indigo residue.
@@ -238,7 +238,7 @@ void main() {
           tester.widget<YqRadarRipple>(find.byType(YqRadarRipple)).color,
           theme.brightness == Brightness.dark
               ? const Color(0xFFD1AB73)
-              : const Color(0xFF795922),
+              : YqPalette.light.warnFg,
         );
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -428,6 +428,9 @@ void main() {
         await tester.tap(find.byKey(const Key('nav_item_devices')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        expect(find.byKey(const Key('devices_list_view')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('devices_view_grid_btn')));
+        await tester.pumpAndSettle();
         expect(find.byKey(const Key('devices_grid_view')), findsOneWidget);
 
         // 2. Narrow 360x800 verification across AssistScreen, DevicesScreen, ConnectOverlay & StreamHud.

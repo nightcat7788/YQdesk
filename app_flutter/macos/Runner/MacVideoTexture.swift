@@ -1,3 +1,4 @@
+import AppKit
 import CoreVideo
 import Darwin
 import FlutterMacOS
@@ -133,6 +134,13 @@ final class MacVideoTextureChannel {
       case "disposeTexture":
         self?.dispose()
         result(nil)
+      case "sessionWindowAction" where call.arguments as? String == "home":
+        guard let app = NSApp.delegate as? AppDelegate else {
+          result(false)
+          return
+        }
+        app.showMainWindow(nil)
+        result(true)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -147,7 +155,7 @@ final class MacVideoTextureChannel {
       self.registry.textureFrameAvailable(id)
     }
     let id = registry.register(texture)
-    guard id > 0 else { return nil }
+    guard id >= 0 else { return nil }
     registration = (id, texture, source)
     texture.attach()
     // Subscription immediately signals a buffer submitted before registration.

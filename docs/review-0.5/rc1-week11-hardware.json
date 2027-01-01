@@ -1,0 +1,48 @@
+{
+  "binary": "134ccc42a76746bfb80576be1093dabaaa97841a353624cad7cea18de221aa9e",
+  "samples": [
+    {
+      "condition": "Concurrent Rust compilation and tests",
+      "passed": false,
+      "rate_checks": 5,
+      "plain_fps": 59.4,
+      "fps": 47.8,
+      "mbps": 65.3,
+      "generate_p50_us": 1954.0,
+      "generate_max_us": 3282.0,
+      "encode_p50_ms": 17.63,
+      "encode_p99_ms": 27.98,
+      "keyframes": 1.0,
+      "output": [
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 14.31s",
+        "test synth_4k_frames_arrive_at_the_requested_cadence_and_encode ... FAILED",
+        "test synth_plain_4k_frames_stay_on_cadence_and_encode ... ok",
+        "synth 3840x2160@60 plain: warm-up 503.48ms; 120 frames in 2.02s = 59.4 fps; keyframes 1",
+        "synth 3840x2160@60 rich: 120 frames in 2.51s = 47.8 fps, 65.3 Mbit/s; generate µs/frame p50 1954 max 3282; encode ms/frame p50 17.63 p99 27.98; keyframes 1",
+        "a 60 fps synthetic source delivered 47.8 fps over the segment",
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.10s"
+      ]
+    },
+    {
+      "condition": "After compilation, concurrent Opus suite",
+      "passed": true,
+      "rate_checks": 5,
+      "plain_fps": 60.2,
+      "fps": 57.5,
+      "mbps": 78.5,
+      "generate_p50_us": 1944.0,
+      "generate_max_us": 2748.0,
+      "encode_p50_ms": 15.38,
+      "encode_p99_ms": 15.88,
+      "keyframes": 1.0,
+      "output": [
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 11.79s",
+        "test synth_4k_frames_arrive_at_the_requested_cadence_and_encode ... ok",
+        "test synth_plain_4k_frames_stay_on_cadence_and_encode ... ok",
+        "synth 3840x2160@60 rich: 120 frames in 2.09s = 57.5 fps, 78.5 Mbit/s; generate µs/frame p50 1944 max 2748; encode ms/frame p50 15.38 p99 15.88; keyframes 1",
+        "synth 3840x2160@60 plain: warm-up 454.43ms; 120 frames in 1.99s = 60.2 fps; keyframes 1",
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.39s"
+      ]
+    }
+  ]
+}

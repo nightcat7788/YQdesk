@@ -54,6 +54,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Local UAC helper for the bundled, pinned Windows virtual display driver.
+    #[cfg(windows)]
+    #[command(hide = true, name = "install-mtt-vdd")]
+    InstallMttVdd {
+        inf: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
     /// List bound account devices, recent peers, and optional LAN devices
     Devices {
         /// Actively probe local subnet for YQdesk LAN peers
@@ -272,6 +280,16 @@ async fn main() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<i32, String> {
+    #[cfg(windows)]
+    if let Commands::InstallMttVdd { inf, check } = &cli.command {
+        use yq_platform_windows::mtt_device;
+        if *check {
+            let present = mtt_device::preflight(inf)?;
+            println!("MttVDD package verified, root device present={present}");
+            return Ok(0);
+        }
+        return Ok(mtt_device::install(inf));
+    }
     if let Commands::Skill {
         sub: SkillSubcommand::Install { home },
     } = &cli.command
@@ -346,6 +364,8 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
             }
         },
         Commands::Skill { .. } => unreachable!(),
+        #[cfg(windows)]
+        Commands::InstallMttVdd { .. } => unreachable!(),
     }
 }
 

@@ -114,7 +114,9 @@ void main() {
       await tester.tap(find.byKey(const Key('nav_item_devices')));
       await tester.pumpAndSettle();
 
-      // Default Grid view shows both online & offline devices + presence labels.
+      expect(find.byKey(const Key('devices_list_view')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('devices_view_grid_btn')));
+      await tester.pumpAndSettle();
       expect(find.byKey(const Key('devices_grid_view')), findsOneWidget);
       expect(find.text('设计部渲染主机'), findsOneWidget);
       expect(find.text('CI 构建节点 Ubuntu'), findsOneWidget);
@@ -287,7 +289,7 @@ void main() {
   );
 
   testWidgets(
-    'R2 Gamepad overlay shows ViGEmBus/虚拟兼容模式 badge, dispatches XInput packets, and fits 360x800',
+    'R2 Gamepad distinguishes simulated, unknown and ViGEm input at 360x800',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock();
       addTearDown(bridge.dispose);
@@ -308,8 +310,19 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('gamepad_overlay')), findsOneWidget);
-      expect(find.text('虚拟兼容模式'), findsOneWidget);
+      expect(find.text('远端驱动不可用'), findsOneWidget);
+      expect(find.text('仅模拟'), findsOneWidget);
       expect(bridge.state.session.gamepadEnabled, isTrue);
+      expect(tester.takeException(), isNull);
+
+      bridge.setMockState(
+        bridge.state.copyWith(
+          session: bridge.state.session.copyWith(gamepadBackend: ''),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('远端状态未知'), findsOneWidget);
+      expect(find.text('已请求'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // Switch backend to vigem and verify badge updates.
@@ -320,6 +333,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('ViGEmBus'), findsOneWidget);
+      expect(find.text('已开启'), findsOneWidget);
 
       // Tap A button and drag Left Stick.
       bridge.clearMockInputLogs();

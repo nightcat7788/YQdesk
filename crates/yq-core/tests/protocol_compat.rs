@@ -654,6 +654,9 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::FileTreeNeedBatch { .. }
             | ControlMessage::ClipboardPullResumable { .. }
             | ControlMessage::WebRtcSignal { .. }
+            | ControlMessage::ResizeVirtualDisplay { .. }
+            | ControlMessage::VirtualDisplayResized { .. }
+            | ControlMessage::InputApplied { .. }
             | ControlMessage::FirstInputApplied => encode_control(msg),
         }
     }
@@ -1377,4 +1380,47 @@ fn virtual_display_feature_and_control_variants_append_and_round_trip() {
     let state_dbg = format!("{state_msg:?}");
     assert!(set_dbg.contains("SetVirtualDisplay"));
     assert!(state_dbg.contains("VirtualDisplayState"));
+}
+
+#[test]
+fn follow_window_requires_opt_in_and_appends_after_first_input_receipt() {
+    assert_eq!(FEATURE_VIRTUAL_DISPLAY_FOLLOW, 1 << 26);
+    assert_eq!(our_features() & FEATURE_VIRTUAL_DISPLAY_FOLLOW, 0);
+    assert_eq!(FEATURE_INPUT_ECHO, 1 << 27);
+    assert_eq!(our_features() & FEATURE_INPUT_ECHO, 0);
+    let request_id = u64::MAX - 1;
+    let cases = [
+        ControlMessage::FirstInputApplied,
+        ControlMessage::ResizeVirtualDisplay {
+            request_id,
+            display_id: 1,
+            width: 1610,
+            height: 900,
+            refresh_hz: 60,
+        },
+        ControlMessage::VirtualDisplayResized {
+            request_id,
+            accepted: true,
+            mode: VirtualDisplayMode::ExtendSecond,
+            driver_ready: true,
+            active_display_id: 1,
+            width: 1600,
+            height: 900,
+            message: "已匹配临近分辨率".to_owned(),
+        },
+        ControlMessage::InputApplied {
+            sent_ns: 123,
+            applied_ns: 456,
+        },
+    ];
+    for (index, msg) in (67u32..).zip(cases) {
+        let frame = encode_control(&msg).unwrap();
+        assert_eq!(&frame[4..8], &index.to_le_bytes());
+        assert!(frame.len() - 4 <= CONTROL_MAX_LEN);
+        assert!(matches!(
+            prefix_decode_control(&frame),
+            Err(ControlReadError::Unknown)
+        ));
+        assert_eq!(decode_control(&frame).unwrap(), msg);
+    }
 }

@@ -357,17 +357,29 @@ pub async fn write_input(
     send: &mut SendStream,
     event: &InputEvent,
 ) -> Result<(), iroh::endpoint::WriteError> {
+    write_input_batch(send, event, &[]).await
+}
+
+pub(crate) async fn write_input_batch(
+    send: &mut SendStream,
+    event: &InputEvent,
+    following: &[InputEvent],
+) -> Result<(), iroh::endpoint::WriteError> {
     // Encoding a plain enum without a size limit is statically infallible,
     // but an input event is droppable and a panic is not: on the (theoretical)
     // encode error, warn and go on without writing, matching the fallible
     // handling `clipboard.rs` gives the same encoder.
-    let frame = match encode_input(event) {
-        Ok(frame) => frame,
-        Err(e) => {
-            warn!(error = %e, "encoding an input event failed; dropping it");
-            return Ok(());
+    let mut frame = Vec::new();
+    for input in std::iter::once(event).chain(following) {
+        match encode_input(input) {
+            Ok(bytes) if frame.is_empty() => frame = bytes,
+            Ok(bytes) => frame.extend_from_slice(&bytes),
+            Err(e) => warn!(error = %e, "encoding an input event failed; dropping it"),
         }
-    };
+    }
+    if frame.is_empty() {
+        return Ok(());
+    }
     send.write_all(&frame).await
 }
 

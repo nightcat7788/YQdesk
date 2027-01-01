@@ -7,6 +7,8 @@
 //! requests `B8G8R8A8_UNORM`, and `ID3D11VideoProcessor` often reports
 //! unsupported (`flags = 0`) for FP16 input. A D3D11 FL10.0+ fullscreen-triangle
 //! pixel shader runs on every NVIDIA, AMD, and Intel GPU with zero CPU readback.
+//! The controller uses the same draw infrastructure with a separate SDR
+//! text shader. The two entry points never run on the same surface.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -94,6 +96,42 @@ float4 ps_main(VsOut inp) : SV_Target {
     }
     return float4(saturate(px.rgb), 1.0);
 }
+
+float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+float4 ps_hd_text(VsOut inp) : SV_Target {
+    int2 xy = int2(inp.pos.xy);
+    float4 src = srcTex.Load(int3(xy, 0));
+    uint w, h;
+    srcTex.GetDimensions(w, h);
+    // Load outside the texture returns black, which would outline its border.
+    if (xy.x == 0 || xy.y == 0 || xy.x + 1 >= int(w) || xy.y + 1 >= int(h))
+        return src;
+    float4 n = float4(
+        luma(srcTex.Load(int3(xy, 0), int2(-1,-1)).rgb),
+        luma(srcTex.Load(int3(xy, 0), int2( 1,-1)).rgb),
+        luma(srcTex.Load(int3(xy, 0), int2(-1, 1)).rgb),
+        luma(srcTex.Load(int3(xy, 0), int2( 1, 1)).rgb));
+    float y = luma(src.rgb);
+    float high = max(y, max(max(n.x, n.y), max(n.z, n.w)));
+    float low = min(y, min(min(n.x, n.y), min(n.z, n.w)));
+    // Suppress codec noise and coloured pixels. Diagonal taps restore both
+    // horizontal and vertical strokes without a second pass or extra sync.
+    float chroma = max(src.r, max(src.g, src.b)) - min(src.r, min(src.g, src.b));
+    float contrast = (high - low) * 255.0;
+    float gain = saturate((48.0 - chroma * 255.0) / 32.0);
+    // At the same target bitrate a UHD desktop leaves far fewer bits per
+    // stroke. On smaller frames a high-pass filter accentuates ringing:
+    // modestly expand edge contrast instead, leaving flat areas untouched.
+    bool uhd = w * h >= 3840u * 2160u;
+    gain *= uhd ? saturate((contrast - 16.0) / 48.0)
+                : saturate((contrast - 8.0) / 32.0);
+    // Restrict the lighter pass to near-white and near-black details.
+    // Preserve antialiased mid-tones in small fonts.
+    float endpoints = max(0.0, y - 191.0 / 255.0) - max(0.0, 64.0 / 255.0 - y);
+    float delta = uhd ? clamp(y - dot(n, 0.25), -24.0 / 255.0, 24.0 / 255.0)
+                      : endpoints * (6.0 / 64.0);
+    return float4(saturate(src.rgb + gain * delta), src.a);
+}
 "#;
 
 #[repr(C)]
@@ -105,7 +143,7 @@ struct ShaderParams {
 }
 
 /// Returns whether [`crate::capture_dxgi::DxgiCapture`] can capture this DXGI
-/// surface format directly (BGRA8) or through [`HdrTonemapper`].
+/// surface format directly (BGRA8) or through [`BgraPass`].
 pub(crate) fn is_supported_capture_format(fmt: DXGI_FORMAT) -> bool {
     matches!(
         fmt,
@@ -266,9 +304,8 @@ fn compile_shader(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, PlatformError>
     }
 }
 
-/// D3D11 shader converter turning HDR/ACM/10-bit capture textures into SDR
-/// `B8G8R8A8_UNORM` textures on the same GPU device.
-pub(crate) struct HdrTonemapper {
+/// Shared full-screen draw for capture tone mapping and HD text presentation.
+pub(crate) struct BgraPass {
     device: ID3D11Device,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -282,10 +319,18 @@ pub(crate) struct HdrTonemapper {
     rtv_cache: Vec<(usize, ID3D11RenderTargetView)>,
 }
 
-impl HdrTonemapper {
-    pub(crate) fn new(device: &ID3D11Device) -> Result<Self, PlatformError> {
+impl BgraPass {
+    pub(crate) fn for_capture(device: &ID3D11Device) -> Result<Self, PlatformError> {
+        Self::new(device, s!("ps_main"))
+    }
+
+    pub(crate) fn for_hd_text(device: &ID3D11Device) -> Result<Self, PlatformError> {
+        Self::new(device, s!("ps_hd_text"))
+    }
+
+    fn new(device: &ID3D11Device, pixel_entry: PCSTR) -> Result<Self, PlatformError> {
         let vs_bytes = compile_shader(s!("vs_main"), s!("vs_4_0"))?;
-        let ps_bytes = compile_shader(s!("ps_main"), s!("ps_4_0"))?;
+        let ps_bytes = compile_shader(pixel_entry, s!("ps_4_0"))?;
         let mut vs = None;
         let mut ps = None;
         let mut cbuf = None;
@@ -347,11 +392,16 @@ impl HdrTonemapper {
         }
         let rtv =
             rtv.ok_or_else(|| PlatformError::Other("CreateRenderTargetView returned null".into()))?;
-        if self.rtv_cache.len() >= 8 {
+        if self.rtv_cache.len() >= 4 {
             self.rtv_cache.clear();
         }
         self.rtv_cache.push((key, rtv.clone()));
         Ok(rtv)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_rtv_cache(&mut self) {
+        self.rtv_cache.clear();
     }
 
     fn ensure_srv_source(
@@ -415,10 +465,8 @@ impl HdrTonemapper {
         is_hdr10: bool,
     ) -> Result<(), PlatformError> {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
             src.GetDesc(&mut src_desc);
-            dst_bgra.GetDesc(&mut dst_desc);
         }
         let mode: u32 = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             0
@@ -448,14 +496,36 @@ impl HdrTonemapper {
         }
 
         let srv_tex = self.ensure_srv_source(context, src, &src_desc)?;
+        self.draw(context, &srv_tex, dst_bgra)
+    }
+
+    pub(crate) fn draw(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        srv_tex: &ID3D11Texture2D,
+        dst_bgra: &ID3D11Texture2D,
+    ) -> Result<(), PlatformError> {
         let mut srv: Option<ID3D11ShaderResourceView> = None;
         unsafe {
             self.device
-                .CreateShaderResourceView(&srv_tex, None, Some(&mut srv))
+                .CreateShaderResourceView(srv_tex, None, Some(&mut srv))
                 .map_err(|e| PlatformError::Other(format!("CreateShaderResourceView: {e}")))?;
         }
         let srv = srv
             .ok_or_else(|| PlatformError::Other("CreateShaderResourceView returned null".into()))?;
+        self.draw_with_srv(context, &srv, dst_bgra)
+    }
+
+    pub(crate) fn draw_with_srv(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        srv: &ID3D11ShaderResourceView,
+        dst_bgra: &ID3D11Texture2D,
+    ) -> Result<(), PlatformError> {
+        let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            dst_bgra.GetDesc(&mut dst_desc);
+        }
         let rtv = self.get_or_create_rtv(dst_bgra)?;
 
         let viewport = D3D11_VIEWPORT {
@@ -473,7 +543,7 @@ impl HdrTonemapper {
             context.VSSetShader(&self.vs, None);
             context.PSSetShader(&self.ps, None);
             context.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            context.PSSetShaderResources(0, Some(&[Some(srv)]));
+            context.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             context.RSSetViewports(Some(&[viewport]));
             context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
             context.Draw(3, 0);
@@ -488,7 +558,7 @@ impl HdrTonemapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{create_bgra_texture, pick_render_gpu, readback_bytes};
+    use crate::gpu::{create_bgra_texture, pick_render_gpu, readback_bytes, upload_bytes};
     use crate::gpu_wait::gpu_flush_and_wait;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG,
@@ -503,12 +573,51 @@ mod tests {
     }
 
     #[test]
+    fn hd_text_preserves_flat_fields_colour_and_borders_and_limits_stroke_gain() {
+        let Ok(gpu) = pick_render_gpu() else { return };
+        let src = create_bgra_texture(
+            &gpu.device,
+            8,
+            8,
+            D3D11_BIND_SHADER_RESOURCE,
+            Default::default(),
+        )
+        .unwrap();
+        let dst = create_bgra_texture(
+            &gpu.device,
+            8,
+            8,
+            D3D11_BIND_RENDER_TARGET,
+            Default::default(),
+        )
+        .unwrap();
+        let mut pixels = [[192u8, 192, 192, 255]; 64];
+        pixels[0] = [120, 120, 120, 255];
+        pixels[18] = [110, 110, 110, 255];
+        pixels[21] = [60, 95, 220, 255];
+        pixels[42] = [10, 10, 10, 255];
+        pixels[45] = [200, 200, 200, 255];
+        pixels[49] = [255; 4];
+        upload_bytes(&gpu.context, &src, pixels.as_flattened(), 32).unwrap();
+        let mut shader = BgraPass::for_hd_text(&gpu.device).unwrap();
+        shader.draw(&gpu.context, &src, &dst).unwrap();
+        gpu_flush_and_wait(&gpu.context).unwrap();
+        let out = readback_bytes(&gpu.context, &dst, 32, 8).unwrap();
+        let result = out.as_chunks::<4>().0;
+        for i in [0, 21, 32, 45, 49] {
+            assert_eq!(result[i], pixels[i], "pixel {i}");
+        }
+        assert_eq!(result[18], pixels[18]);
+        assert_eq!(result[42], [5, 5, 5, 255]);
+    }
+
+    #[test]
     fn fp16_scrgb_gpu_shader_converts_linear_colors_to_bgra8_srgb() {
         let Ok(gpu) = pick_render_gpu() else {
             return;
         };
         let mut mapper =
-            HdrTonemapper::new(&gpu.device).expect("HdrTonemapper shader must compile on D3D11");
+            BgraPass::for_capture(&gpu.device).expect("capture shader must compile on D3D11");
 
         // 4x1 R16G16B16A16_FLOAT pixels:
         // [0] black (0, 0, 0)

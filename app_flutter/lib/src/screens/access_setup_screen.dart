@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import '../bridge/yq_ffi_bridge.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
-import '../widgets/device_link_artwork.dart';
 import '../widgets/status_banner.dart';
 
 enum _Directory { builtin, team, none }
@@ -94,21 +93,20 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final width = MediaQuery.sizeOf(context).width;
-    final wide = width >= 850;
     final inset = width < 450 ? 12.0 : 30.0;
-    final content = Padding(
-      padding: EdgeInsets.all(width < 450 ? 18 : 34),
+    final content = YqSectionCard(
+      padding: EdgeInsets.all(width < 450 ? 16 : 26),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!wide) ...[const YqBrandLogo(), const SizedBox(height: 22)],
+          const YqBrandLogo(),
+          const SizedBox(height: 24),
           Text(
             '设置这台设备',
             style: TextStyle(
-              fontSize: 23,
-              fontWeight: FontWeight.w800,
+              fontSize: 20,
+              fontWeight: FontWeight.w600,
               color: p.textPrimary,
             ),
           ),
@@ -125,7 +123,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
           const SizedBox(height: 10),
           _choice(
             true,
-            Icons.sync_alt_rounded,
+            Icons.south_west_rounded,
             '也允许他人连接本机',
             '通过验证码或本机确认授权。只向信任的人提供验证码。',
             p,
@@ -231,7 +229,8 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
           const SizedBox(height: 24),
           FilledButton.icon(
             key: const Key('setup_finish'),
-            style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
+            style: FilledButton.styleFrom(minimumSize: const Size(0, 44)),
+            iconAlignment: IconAlignment.end,
             onPressed: _save,
             icon: Icon(
               _receive
@@ -252,86 +251,15 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
           child: SingleChildScrollView(
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: EdgeInsets.all(inset),
-            child: Container(
-              constraints: BoxConstraints(maxWidth: wide ? 920 : 550),
-              decoration: BoxDecoration(
-                color: p.cardBg,
-                border: Border.all(color: p.border),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: wide
-                  ? IntrinsicHeight(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Expanded(flex: 4, child: _welcome(p, dark)),
-                          Expanded(flex: 6, child: content),
-                        ],
-                      ),
-                    )
-                  : content,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 548),
+              child: content,
             ),
           ),
         ),
       ),
     );
   }
-
-  Widget _welcome(YqPalette p, bool dark) => DecoratedBox(
-    decoration: BoxDecoration(
-      borderRadius: const BorderRadius.horizontal(left: Radius.circular(19)),
-      gradient: LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [p.cardSubtleBg, p.navActiveBg],
-      ),
-    ),
-    child: Padding(
-      padding: const EdgeInsets.all(32),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          const YqBrandLogo(),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 20),
-            child: Center(
-              child: FittedBox(
-                child: SizedBox(
-                  width: 258,
-                  height: 258,
-                  child: Transform.scale(
-                    scale: 1.55,
-                    child: Center(
-                      child: CustomPaint(
-                        size: const Size(146, 166),
-                        painter: YqDeviceLinkArtwork(dark),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '欢迎使用 YQdesk',
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontSize: 23,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(height: 8),
-              _detail('同一局域网优先直连，跨网使用 GNB。连接后可查看实际线路。', p),
-            ],
-          ),
-        ],
-      ),
-    ),
-  );
 
   Widget _detail(String text, YqPalette p) => Text(
     text,
@@ -351,24 +279,22 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
       button: true,
       inMutuallyExclusiveGroup: true,
       child: Material(
-        color: selected ? p.navActiveBg : p.cardBg,
+        color: selected ? p.cardSubtleBg : p.cardBg,
         shape: RoundedRectangleBorder(
-          side: BorderSide(
-            color: selected ? p.navActiveBorder : p.borderStrong,
-          ),
-          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: selected ? p.infoBorder : p.border),
+          borderRadius: BorderRadius.circular(9),
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           key: Key(receive ? 'setup_receive' : 'setup_outgoing'),
           onTap: () => setState(() => _receive = receive),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
             child: Row(
               children: [
                 Icon(
                   icon,
-                  size: 21,
+                  size: 18,
                   color: selected ? p.navActiveFg : p.textSecondary,
                 ),
                 const SizedBox(width: 12),
@@ -395,7 +321,7 @@ class _AccessSetupScreenState extends State<AccessSetupScreen> {
                       ? Icons.check_circle_rounded
                       : Icons.radio_button_unchecked,
                   size: 19,
-                  color: selected ? p.navActiveFg : p.textMuted,
+                  color: selected ? p.infoFg : p.textMuted,
                 ),
               ],
             ),

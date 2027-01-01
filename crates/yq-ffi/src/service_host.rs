@@ -15,7 +15,7 @@
 //!   already exist so explicit DACLs applied during service installation are
 //!   preserved across updates.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,9 +31,11 @@ use crate::auth_store::{
     load_or_create_machine_node_key, recent_device_snapshots, security_from_settings,
 };
 use crate::controlled_host::{
-    ControlledBridge, ControlledHostOptions, spawn_controlled_host_with_options,
+    ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_with_options,
 };
-use crate::state::{AppState, SecuritySnapshot, format_auth_summary, refresh_to_mode, unix_ms_now};
+use crate::state::{
+    AppState, PromptSnapshot, SecuritySnapshot, format_auth_summary, refresh_to_mode, unix_ms_now,
+};
 
 pub const SERVICE_NAME: &str = "YQdeskService";
 pub const SERVICE_DISPLAY_NAME: &str = "YQdesk 无人值守远程服务";
@@ -132,6 +134,25 @@ impl Default for ServiceStatusFile {
 pub struct OwnerCodeFile {
     pub temp_code: String,
     pub updated_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_agent_pid: Option<u32>,
+}
+
+impl OwnerCodeFile {
+    fn live_prompt(&self, status: &ServiceStatusFile, now: u64) -> Option<&PromptSnapshot> {
+        let prompt = self.prompt.as_ref()?;
+        (status.allow_remote
+            && !status.being_controlled
+            && status.pid != 0
+            && self.prompt_agent_pid == Some(status.pid)
+            && is_status_fresh(status, now)
+            && self.updated_unix_ms != 0
+            && now.checked_sub(self.updated_unix_ms)? <= STATUS_FRESHNESS_MS
+            && !prompt.request_id.trim().is_empty())
+        .then_some(prompt)
+    }
 }
 
 /// Result of a read-only Windows Service Control Manager query.
@@ -251,18 +272,18 @@ pub fn is_status_fresh(status: &ServiceStatusFile, now_unix_ms: u64) -> bool {
 /// `service_status.json`) are preserved instead of being replaced by
 /// parent-inherited permissions on temp rename.
 pub fn write_preserving_dacl(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_in_place(path, bytes, true)
+}
+
+fn write_in_place(path: &Path, bytes: &[u8], create: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         crate::service_ipc::ensure_not_reparse_point(parent)?;
     }
     crate::service_ipc::ensure_not_reparse_point(path)?;
 
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-    {
+    let mut file = match std::fs::OpenOptions::new().write(true).open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|err| format!("无法创建目录 {}：{err}", parent.display()))?;
@@ -271,12 +292,18 @@ pub fn write_preserving_dacl(path: &Path, bytes: &[u8]) -> Result<(), String> {
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
-                .truncate(true)
+                .truncate(false)
                 .open(path)
                 .map_err(|err| format!("无法打开 {}：{err}", path.display()))?
         }
         Err(e) => return Err(format!("无法打开 {}：{e}", path.display())),
     };
+    file.lock()
+        .map_err(|e| format!("无法锁定 {}：{e}", path.display()))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("无法定位 {}：{e}", path.display()))?;
+    file.set_len(0)
+        .map_err(|e| format!("无法截断 {}：{e}", path.display()))?;
     file.write_all(bytes)
         .map_err(|e| format!("无法写入 {}：{e}", path.display()))?;
     file.flush()
@@ -291,25 +318,60 @@ pub fn write_service_status(root: &Path, status: &ServiceStatusFile) -> Result<(
 }
 
 pub fn write_owner_code(root: &Path, code: &OwnerCodeFile) -> Result<(), String> {
+    // Only the installer initializes a missing owner file, before applying its DACL.
     let json =
         serde_json::to_vec_pretty(code).map_err(|e| format!("序列化 owner_code.json 失败：{e}"))?;
-    write_preserving_dacl(&owner_code_path(root), &json)
+    write_in_place(
+        &owner_code_path(root),
+        &json,
+        code.temp_code.is_empty() && code.prompt.is_none(),
+    )
+}
+
+fn publish_agent_owner_code(
+    root: &Path,
+    last: &mut Option<OwnerCodeFile>,
+    temp_code: String,
+    mut prompt: Option<PromptSnapshot>,
+    now: u64,
+) -> Result<(), String> {
+    if let Some(p) = &mut prompt {
+        p.trust_offered = false;
+    }
+    // Keep a pending request fresh. Idle hosts only write on a code change
+    // or to remove a prompt, including after an agent restart.
+    if last.as_ref().is_some_and(|old| {
+        old.temp_code == temp_code
+            && old.prompt == prompt
+            && (prompt.is_none()
+                || now
+                    .checked_sub(old.updated_unix_ms)
+                    .is_some_and(|age| age < 1_000))
+    }) {
+        return Ok(());
+    }
+    let next = OwnerCodeFile {
+        temp_code,
+        updated_unix_ms: now,
+        prompt_agent_pid: prompt.as_ref().map(|_| std::process::id()),
+        prompt,
+    };
+    write_owner_code(root, &next)?;
+    *last = Some(next);
+    Ok(())
 }
 
 fn read_json_with_retry<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    for attempt in 0..2 {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(_) => return None,
-        };
-        if let Ok(parsed) = serde_json::from_slice(&bytes) {
-            return Some(parsed);
-        }
-        if attempt == 0 {
-            std::thread::sleep(Duration::from_millis(15));
-        }
+    let file = std::fs::File::open(path).ok()?;
+    let _ = file.lock_shared();
+    let mut bytes = Vec::new();
+    file.take(crate::service_ipc::MAX_IPC_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > crate::service_ipc::MAX_IPC_JSON_BYTES {
+        return None;
     }
-    None
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub fn read_service_status(root: &Path) -> Option<ServiceStatusFile> {
@@ -327,14 +389,46 @@ pub fn write_service_gnb_status(root: &Path, gnb: &ServiceGnbStatus) -> Result<(
         serde_json::to_vec_pretty(gnb).map_err(|e| format!("序列化 gnb_status.json 失败：{e}"))?;
     write_preserving_dacl(&status_path, &json)?;
 
-    // Propagate into `service_status.json` immediately so GUI polling observes
-    // updates even when no interactive console `--agent` is active.
-    let mut svc_status = read_service_status(root).unwrap_or_default();
+    // Propagate into `service_status.json` under a single cross-process lock so
+    // concurrent Session 1+ `--agent` heartbeats and Session 0 GNB ticks never
+    // tear or clobber each other's fields.
+    let svc_path = service_status_path(root);
+    crate::service_ipc::ensure_not_reparse_point(&svc_path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&svc_path)
+        .map_err(|e| format!("无法打开 {}：{e}", svc_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("无法锁定 {}：{e}", svc_path.display()))?;
+    let mut buf = Vec::new();
+    (&file)
+        .take(crate::service_ipc::MAX_IPC_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("无法读取 {}：{e}", svc_path.display()))?;
+    let mut svc_status =
+        if buf.is_empty() || buf.len() as u64 > crate::service_ipc::MAX_IPC_JSON_BYTES {
+            ServiceStatusFile::default()
+        } else {
+            serde_json::from_slice::<ServiceStatusFile>(&buf).unwrap_or_default()
+        };
     svc_status.gnb = Some(gnb.clone());
     if svc_status.updated_unix_ms == 0 {
         svc_status.updated_unix_ms = gnb.updated_unix_ms;
     }
-    write_service_status(root, &svc_status)
+    let svc_json = serde_json::to_vec_pretty(&svc_status)
+        .map_err(|e| format!("序列化 service_status.json 失败：{e}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("无法定位 {}：{e}", svc_path.display()))?;
+    file.set_len(0)
+        .map_err(|e| format!("无法截断 {}：{e}", svc_path.display()))?;
+    file.write_all(&svc_json)
+        .map_err(|e| format!("无法写入 {}：{e}", svc_path.display()))?;
+    file.flush()
+        .map_err(|e| format!("无法刷新 {}：{e}", svc_path.display()))?;
+    Ok(())
 }
 
 pub fn read_service_gnb_status(root: &Path) -> Option<ServiceGnbStatus> {
@@ -345,12 +439,17 @@ pub fn read_service_gnb_status(root: &Path) -> Option<ServiceGnbStatus> {
 }
 
 pub fn read_owner_code(root: &Path) -> Option<OwnerCodeFile> {
-    read_json_with_retry(&owner_code_path(root))
+    crate::service_ipc::ensure_not_reparse_point(root).ok()?;
+    let path = owner_code_path(root);
+    crate::service_ipc::ensure_not_reparse_point(&path).ok()?;
+    read_json_with_retry(&path)
 }
 
-/// Locates the sibling `yq-service.exe` next to the running executable (or via
-/// `YQDESK_SERVICE_BIN` override).
+/// Locates the sibling `yq-service.exe` next to the running executable
+/// (`YQDESK_SERVICE_BIN` override is restricted to debug/test builds so release
+/// UAC elevation cannot be redirected through inherited environment variables).
 pub fn find_service_binary() -> Option<PathBuf> {
+    #[cfg(any(debug_assertions, test))]
     if let Some(override_bin) = std::env::var_os("YQDESK_SERVICE_BIN") {
         let path = PathBuf::from(override_bin);
         if path.is_file() {
@@ -599,6 +698,7 @@ fn run_elevated_service_command(binary: &Path, args: &str) -> Result<u32, String
 struct GuiAccess {
     choice: Option<bool>,
     pending_service_change: Option<(bool, std::time::Instant)>,
+    answered_prompt: Option<String>,
 }
 
 /// One SCM/heartbeat observation drives both endpoint ownership and the
@@ -707,6 +807,7 @@ impl ServiceCoordinator {
             access: Mutex::new(GuiAccess {
                 choice,
                 pending_service_change: None,
+                answered_prompt: None,
             }),
             busy: AtomicBool::new(false),
             shutdown_tx,
@@ -741,6 +842,60 @@ impl ServiceCoordinator {
 
     pub fn status_root(&self) -> &Path {
         &self.status_root
+    }
+
+    pub fn answer_prompt(
+        &self,
+        request_id: &str,
+        answer: PromptAnswer,
+        trust: bool,
+    ) -> Result<(), String> {
+        let mut access = self
+            .access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if trust {
+            return Err("系统服务只支持本次授权".to_owned());
+        }
+        let stale = "远程连接请求已失效，请等待新的请求";
+        if !self.is_delegated()
+            || request_id.trim().is_empty()
+            || access.answered_prompt.as_deref() == Some(request_id)
+        {
+            return Err(stale.to_owned());
+        }
+        {
+            let s = self.state.lock();
+            if !s.allow_remote
+                || s.prompt.as_ref().map(|p| p.request_id.as_str()) != Some(request_id)
+            {
+                return Err(stale.to_owned());
+            }
+        }
+        // Re-read both files at click time. Access may have been revoked since
+        // the previous UI poll, or the service may have changed agents.
+        let status = read_service_status(&self.status_root)
+            .filter(|st| is_status_fresh(st, unix_ms_now()))
+            .ok_or_else(|| stale.to_owned())?;
+        let owner = read_owner_code(&self.status_root).ok_or_else(|| stale.to_owned())?;
+        if owner
+            .live_prompt(&status, unix_ms_now())
+            .map(|p| p.request_id.as_str())
+            != Some(request_id)
+        {
+            return Err(stale.to_owned());
+        }
+        crate::service_ipc::record_owner_prompt_reply(&self.status_root, request_id, answer)?;
+        access.answered_prompt = Some(request_id.to_owned());
+        self.state.update(|s| {
+            if s.prompt
+                .as_ref()
+                .is_some_and(|p| p.request_id == request_id)
+            {
+                s.prompt = None;
+            }
+        });
+        Ok(())
     }
 
     /// Records the user's preferred GUI `allow_remote` toggle without clobbering
@@ -926,6 +1081,19 @@ impl ServiceCoordinator {
             assign!(s.service.binary_found, binary_found);
 
             if delegated && let Some(st) = fresh_status {
+                let prompt = owner_code
+                    .as_ref()
+                    .and_then(|owner| owner.live_prompt(&st, now_unix_ms))
+                    .filter(|p| {
+                        delegated_allow == Some(true)
+                            && access.answered_prompt.as_deref() != Some(p.request_id.as_str())
+                    })
+                    .cloned()
+                    .map(|mut prompt| {
+                        prompt.trust_offered = false;
+                        prompt
+                    });
+                assign!(s.prompt, prompt);
                 assign!(s.service.active_desktop, st.active_desktop);
                 assign!(s.service.console_session_id, st.console_session_id);
                 assign!(s.service.account_username, st.account_username);
@@ -966,6 +1134,7 @@ impl ServiceCoordinator {
                 assign!(s.service.account_username, String::new());
                 assign!(s.service.account_bound, false);
                 if let Some(code) = local_code {
+                    s.prompt = None;
                     s.device_code = code;
                     s.being_controlled = false;
                     s.footer_online = false;
@@ -1289,6 +1458,7 @@ pub async fn run_headless_service_agent_async(
             allow_terminal: security.allow_terminal,
             account_auto_trust: security.account_auto_trust,
             account_require_password: security.account_require_password,
+            account_prompt_only: security.account_prompt_only,
             password_status: String::new(),
             trusted_devices: trusted_list,
         };
@@ -1324,7 +1494,7 @@ pub async fn run_headless_service_agent_async(
     );
 
     let pid = std::process::id();
-    let mut last_written_code = String::new();
+    let mut last_owner: Option<OwnerCodeFile> = None;
     let mut ctrl_tracker = crate::service_ipc::OwnerControlTracker::from_initial(
         initial_ctrl.as_ref(),
         initial_allow,
@@ -1350,6 +1520,19 @@ pub async fn run_headless_service_agent_async(
                     &controlled,
                 );
             }
+            if let Some(reply) = &ctrl.prompt_reply {
+                let published_id = last_owner
+                    .as_ref()
+                    .and_then(|last| last.prompt.as_ref())
+                    .filter(|_| !actions.disconnect && !actions.logout && state.lock().allow_remote)
+                    .map(|p| p.request_id.as_str());
+                let _ = crate::service_ipc::consume_owner_prompt_reply(
+                    &root_dir,
+                    reply,
+                    published_id,
+                    &controlled,
+                );
+            }
         }
 
         // A fresh agent heartbeat must not renew a stale or replaced GNB sample.
@@ -1369,6 +1552,11 @@ pub async fn run_headless_service_agent_async(
         let active_desktop = current_active_desktop_name();
         let has_fixed_password = has_fixed_password(&private_dir);
         let snap = state.lock();
+        let prompt = if snap.allow_remote && !snap.being_controlled {
+            snap.prompt.clone()
+        } else {
+            None
+        };
         let status = ServiceStatusFile {
             bounded_gnb_probes: true,
             running: true,
@@ -1387,23 +1575,19 @@ pub async fn run_headless_service_agent_async(
             updated_unix_ms: now_ms,
         };
         drop(snap);
+        if let Err(err) = publish_agent_owner_code(
+            &root_dir,
+            &mut last_owner,
+            auth_state.current_code(),
+            prompt,
+            now_ms,
+        ) {
+            tracing::warn!(error = %err, "写入 owner_code.json 失败");
+        }
         if let Err(err) = write_service_status(&root_dir, &status) {
             tracing::warn!(error = %err, "写入 service_status.json 失败");
         }
         drop(status);
-
-        let current_code = auth_state.current_code();
-        if current_code != last_written_code {
-            let owner_code = OwnerCodeFile {
-                temp_code: current_code.clone(),
-                updated_unix_ms: now_ms,
-            };
-            if let Err(err) = write_owner_code(&root_dir, &owner_code) {
-                tracing::warn!(error = %err, "写入 owner_code.json 失败");
-            } else {
-                last_written_code = current_code;
-            }
-        }
 
         if *shutdown_rx.borrow_and_update() {
             break;
@@ -1420,6 +1604,13 @@ pub async fn run_headless_service_agent_async(
 
     controlled.request_disconnect();
     controlled.shutdown();
+    let _ = publish_agent_owner_code(
+        &root_dir,
+        &mut last_owner,
+        auth_state.current_code(),
+        None,
+        unix_ms_now(),
+    );
     if let Some(host_task) = controlled.take_host_task() {
         let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
     }
@@ -1622,7 +1813,9 @@ mod tests {
         let owner = OwnerCodeFile {
             temp_code: "ABCD2345".to_owned(),
             updated_unix_ms: 100_000,
+            ..Default::default()
         };
+        write_owner_code(dir.path(), &OwnerCodeFile::default()).unwrap();
         write_owner_code(dir.path(), &owner).unwrap();
         let loaded_owner = read_owner_code(dir.path()).unwrap();
         assert_eq!(loaded_owner, owner);
@@ -1694,20 +1887,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn coordinator_pauses_gui_when_service_running_and_resumes_when_stopped() {
-        let dir = tempfile::tempdir().unwrap();
+    struct TestCoordinator {
+        coord: ServiceCoordinator,
+        allow_rx: watch::Receiver<bool>,
+        cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::controlled_host::ControlledCommand>,
+        presence_reload_rx: watch::Receiver<u64>,
+        delegated_rx: watch::Receiver<bool>,
+    }
+
+    fn test_coordinator(root: &Path) -> TestCoordinator {
         let state = Arc::new(AppState::default());
         let (allow_tx, allow_rx) = watch::channel(true);
-        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::channel(1);
-        let (presence_reload_tx, mut presence_reload_rx) = watch::channel(0u64);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (presence_reload_tx, presence_reload_rx) = watch::channel(0u64);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let controlled = Arc::new(ControlledBridge {
             allow_tx,
             cmd_tx,
-            prompt_tx,
-            prompt_trust: Arc::new(AtomicBool::new(false)),
+            pending_prompt: Default::default(),
             presence_reload_tx,
             shutdown_tx,
             host_task: Mutex::new(None),
@@ -1733,8 +1930,8 @@ mod tests {
         let (delegated_tx, delegated_rx) = watch::channel(false);
         let (coord_shut_tx, _coord_shut_rx) = watch::channel(false);
         let coord = ServiceCoordinator {
-            data_dir: dir.path().to_path_buf(),
-            status_root: dir.path().to_path_buf(),
+            data_dir: root.to_path_buf(),
+            status_root: root.to_path_buf(),
             state: Arc::clone(&state),
             controlled,
             auth_state,
@@ -1743,10 +1940,166 @@ mod tests {
             access: Mutex::new(GuiAccess {
                 choice: Some(true),
                 pending_service_change: None,
+                answered_prompt: None,
             }),
             busy: AtomicBool::new(false),
             shutdown_tx: coord_shut_tx,
         };
+        TestCoordinator {
+            coord,
+            allow_rx,
+            cmd_rx,
+            presence_reload_rx,
+            delegated_rx,
+        }
+    }
+
+    #[test]
+    fn delegated_prompt_is_owner_only_fresh_and_withdrawn_on_answer_or_handoff() {
+        use crate::service_ipc::{OwnerControlFile, read_owner_control, write_owner_control};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fixture = test_coordinator(root);
+        let coord = &fixture.coord;
+        let now = unix_ms_now();
+        let status = ServiceStatusFile {
+            running: true,
+            pid: std::process::id(),
+            updated_unix_ms: now,
+            ..Default::default()
+        };
+        let scm = ScmQueryResult {
+            supported: true,
+            installed: true,
+            running: true,
+            state: "running",
+            pid: 1,
+        };
+        let request = PromptSnapshot {
+            request_id: "owner-request".into(),
+            text: "仅供所有者确认".into(),
+            trust_offered: true,
+        };
+        let mut last = None;
+        let publish = |last: &mut Option<OwnerCodeFile>, prompt, time| {
+            publish_agent_owner_code(root, last, "CODE".into(), prompt, time)
+        };
+        // Never create a secret-bearing file without the installer-applied DACL.
+        assert!(publish(&mut last, Some(request.clone()), now).is_err());
+        write_owner_code(root, &OwnerCodeFile::default()).unwrap();
+        write_owner_control(root, &OwnerControlFile::default()).unwrap();
+        write_service_status(root, &status).unwrap();
+        publish(&mut last, Some(request.clone()), now).unwrap();
+        let owner = read_owner_code(root).unwrap();
+        assert!(!owner.prompt.as_ref().unwrap().trust_offered);
+        let public = std::fs::read_to_string(service_status_path(root)).unwrap();
+        assert!(!public.contains(&request.text));
+        assert!(!public.contains(&request.request_id));
+        assert!(!public.contains("prompt"));
+
+        let apply = |owner| {
+            coord.apply_snapshot(scm.clone(), true, Some(status.clone()), owner, now);
+        };
+        coord.state.update(|s| s.prompt = Some(request.clone()));
+        apply(None);
+        assert!(coord.state.snapshot().prompt.is_none());
+        for invalid in [
+            OwnerCodeFile {
+                updated_unix_ms: now - STATUS_FRESHNESS_MS - 1,
+                ..owner.clone()
+            },
+            OwnerCodeFile {
+                updated_unix_ms: now + 1,
+                ..owner.clone()
+            },
+            OwnerCodeFile {
+                prompt_agent_pid: Some(status.pid + 1),
+                ..owner.clone()
+            },
+        ] {
+            apply(Some(invalid));
+            assert!(coord.state.snapshot().prompt.is_none());
+        }
+        apply(Some(owner.clone()));
+        assert_eq!(coord.state.snapshot().prompt, owner.prompt);
+        assert!(
+            coord
+                .answer_prompt("wrong", PromptAnswer::Control, false)
+                .is_err()
+        );
+        assert!(
+            coord
+                .answer_prompt(&request.request_id, PromptAnswer::Control, true)
+                .is_err()
+        );
+        assert!(read_owner_control(root).unwrap().prompt_reply.is_none());
+        // The agent may withdraw the request before the next GUI tick.
+        publish(&mut last, None, now).unwrap();
+        assert!(
+            coord
+                .answer_prompt(&request.request_id, PromptAnswer::Control, false)
+                .is_err()
+        );
+        apply(read_owner_code(root));
+        assert!(coord.state.snapshot().prompt.is_none());
+        let next = PromptSnapshot {
+            request_id: "second".into(),
+            ..request
+        };
+        publish(&mut last, Some(next.clone()), now).unwrap();
+        apply(read_owner_code(root));
+        coord
+            .answer_prompt("second", PromptAnswer::View, false)
+            .unwrap();
+        assert_eq!(
+            read_owner_control(root)
+                .unwrap()
+                .prompt_reply
+                .unwrap()
+                .answer,
+            PromptAnswer::View
+        );
+        apply(read_owner_code(root));
+        assert!(coord.state.snapshot().prompt.is_none());
+        assert!(
+            coord
+                .answer_prompt("second", PromptAnswer::Control, false)
+                .is_err()
+        );
+
+        let third = PromptSnapshot {
+            request_id: "third".into(),
+            ..next
+        };
+        publish(&mut last, Some(third.clone()), now).unwrap();
+        apply(read_owner_code(root));
+        assert!(coord.state.snapshot().prompt.is_some());
+        coord.apply_snapshot(scm, true, None, read_owner_code(root), now);
+        assert!(coord.state.snapshot().prompt.is_none());
+        assert!(
+            coord
+                .answer_prompt("third", PromptAnswer::View, false)
+                .is_err()
+        );
+        // A later non-delegated heartbeat must leave a new local prompt alone.
+        coord.state.update(|s| s.prompt = Some(third.clone()));
+        coord.apply_snapshot(ScmQueryResult::unsupported(), false, None, None, now);
+        assert_eq!(coord.state.snapshot().prompt, Some(third));
+    }
+
+    #[test]
+    fn coordinator_pauses_gui_when_service_running_and_resumes_when_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let TestCoordinator {
+            coord,
+            allow_rx,
+            mut cmd_rx,
+            mut presence_reload_rx,
+            delegated_rx,
+        } = test_coordinator(dir.path());
+        let state = &coord.state;
+        let local_code = coord.auth_state.current_code();
 
         // Transition 1: service starts running -> GUI pauses local ControlledBridge
         // and overlays service status + owner code.
@@ -1777,6 +2130,7 @@ mod tests {
         let owner_code = OwnerCodeFile {
             temp_code: "SVCCODE9".to_owned(),
             updated_unix_ms: 50_000,
+            ..Default::default()
         };
         coord.apply_snapshot(
             running_scm.clone(),
@@ -1841,6 +2195,7 @@ mod tests {
         let stale_owner = OwnerCodeFile {
             temp_code: "STALE999".to_owned(),
             updated_unix_ms: 50_000,
+            ..Default::default()
         };
         coord.apply_snapshot(
             running_scm.clone(),
@@ -1885,6 +2240,7 @@ mod tests {
             Some(OwnerCodeFile {
                 temp_code: "FRESH123".to_owned(),
                 updated_unix_ms: 60_000,
+                ..Default::default()
             }),
             61_000,
         );

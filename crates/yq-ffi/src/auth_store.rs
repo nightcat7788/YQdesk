@@ -168,6 +168,7 @@ pub struct SecuritySettings {
     pub allow_terminal: bool,
     pub account_auto_trust: bool,
     pub account_require_password: bool,
+    pub account_prompt_only: bool,
 }
 
 /// In-memory controlled-side authorization state: temporary verification code
@@ -539,6 +540,7 @@ pub(crate) fn security_from_settings(data_dir: &Path, file: &SettingsFile) -> Se
         allow_terminal: file.allow_terminal,
         account_auto_trust: file.account_auto_trust,
         account_require_password: file.account_require_password,
+        account_prompt_only: file.account_prompt_only.unwrap_or(file.auth_dual),
     }
 }
 
@@ -552,6 +554,7 @@ pub fn save_security(data_dir: &Path, s: &SecuritySettings) -> Result<(), String
     loaded.allow_terminal = s.allow_terminal;
     loaded.account_auto_trust = s.account_auto_trust;
     loaded.account_require_password = s.account_require_password;
+    loaded.account_prompt_only = Some(s.account_prompt_only);
     settings
         .save(&loaded)
         .map_err(|e| format!("设置存储：{e}"))?;

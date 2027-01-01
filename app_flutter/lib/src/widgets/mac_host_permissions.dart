@@ -15,7 +15,8 @@ class MacHostPermissions extends StatefulWidget {
 class _MacHostPermissionsState extends State<MacHostPermissions>
     with WidgetsBindingObserver {
   static const _channel = MethodChannel('yqdesk/mac_host');
-  Map<String, bool>? _permissions;
+  Map<String, Object?>? _permissions;
+  bool _showPath = false;
   String? _error;
   int _request = 0;
 
@@ -39,9 +40,9 @@ class _MacHostPermissionsState extends State<MacHostPermissions>
 
   Future<void> _refresh() async {
     final request = ++_request;
-    Map<String, bool>? status;
+    Map<String, Object?>? status;
     try {
-      status = await _channel.invokeMapMethod<String, bool>('status');
+      status = await _channel.invokeMapMethod<String, Object?>('status');
     } on PlatformException {
       status = null;
     } on MissingPluginException {
@@ -74,6 +75,7 @@ class _MacHostPermissionsState extends State<MacHostPermissions>
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
     final data = _permissions;
+    final appPath = data?['appPath'];
     final supported = data?['supported'] == true;
     final screen = data?['screen'] == true;
     final control = data?['control'] == true;
@@ -82,6 +84,8 @@ class _MacHostPermissionsState extends State<MacHostPermissions>
         ? '正在检查被控权限'
         : !supported
         ? '共享屏幕需要 macOS 12.3 或更高版本'
+        : !screen && control && !input
+        ? '查看桌面需要屏幕录制权限，操作键鼠还需要辅助功能权限'
         : !screen
         ? '允许屏幕录制后，对端才能查看这台 Mac'
         : !control
@@ -120,6 +124,19 @@ class _MacHostPermissionsState extends State<MacHostPermissions>
             onPressed: _refresh,
             icon: const Icon(Icons.refresh_rounded, size: 18),
           ),
+          if (supported && (!screen || (control && !input)))
+            Text(
+              '请为当前应用授权，按系统提示从菜单栏选择「退出 YQdesk」后重新打开。',
+              style: TextStyle(color: p.textSecondary),
+            ),
+          if (appPath is String && appPath.isNotEmpty) ...[
+            TextButton(
+              onPressed: () => setState(() => _showPath = !_showPath),
+              child: Text(_showPath ? '收起应用路径' : '查看应用路径'),
+            ),
+            if (_showPath)
+              Text(appPath, style: TextStyle(color: p.textPrimary)),
+          ],
         ],
       ),
     );

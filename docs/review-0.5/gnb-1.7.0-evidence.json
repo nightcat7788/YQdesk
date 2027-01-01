@@ -1,0 +1,256 @@
+{
+  "client": "0.5.0+18",
+  "sourceArchiveSha256": "A1C0D2AA0809A495106425747F34605AD2B5506EE127FEEA0B336658AA4B9E8C",
+  "engine": "1.7.0",
+  "protocol": "1.7.0",
+  "windowsBuild": {
+    "target": "x86_64-windows-gnu",
+    "compiler": "Zig cc 0.13.0",
+    "compilerArchiveSha256": "D859994725EF9402381E557C60BB57497215682E355204D754EE3DF75EE3C158",
+    "threadLibrary": "mingw-w64-x86_64-winpthreads-14.0.0.r861.g1ab7bf398-1-any.pkg.tar.zst",
+    "threadLibraryArchiveSha256": "B5A0A25C86D45123A34670258848C72F5FEB0F7E462C3A87557E8FF4B846088C",
+    "cTranslationUnits": 95,
+    "manifestSha256": "BBF850B6A6AEF6EFFA45A6A3FEA2D081725CC48E2F1114FF1EAD3671C61A56D4",
+    "binaries": {
+      "gnb.exe": {
+        "sha256": "60126CFF972720D2D5BC6B0889E73D58FB5BD4D50887C39F085A9796456EF0A5",
+        "staticallyImportedSymbols": 179,
+        "administratorManifest": true,
+        "versionBanner": [
+          "GNB version 1.7.0 protocol version 1.7.0"
+        ]
+      },
+      "gnb_ctl.exe": {
+        "sha256": "DA9F5D0BA711CD974822C65C9B4D4DF2E370F96C2E16D2CDCB080C488C0A9988",
+        "staticallyImportedSymbols": 87,
+        "administratorManifest": true,
+        "versionBanner": [
+          "GNB version 1.7.0 protocol version 1.7.0"
+        ]
+      },
+      "gnb_crypto.exe": {
+        "sha256": "7B3AA9982EE7BF2BF0E2404DE5E5BE26B885BE2CA7C9DC6BA42F93450A0D2600",
+        "staticallyImportedSymbols": 69,
+        "administratorManifest": false,
+        "versionBanner": []
+      },
+      "gnb_es.exe": {
+        "sha256": "ADE23AC7C39D4B19A5A6780CE54C9302CC6F522ABBCD95986339590CB4C65F21",
+        "staticallyImportedSymbols": 183,
+        "administratorManifest": true,
+        "versionBanner": [
+          "GNB version 1.7.0 protocol version 1.7.0"
+        ]
+      }
+    }
+  },
+  "offlineScope": "The 1.7.0 argument parser and the port selection blocks from both index workers, with send calls replaced by in-memory counting. No network, service, driver or GNB process. Comparison uses the same 1.7.0 code, not the old Dev binary.",
+  "offlineCases": [
+    {
+      "case": "two_flags_only",
+      "settings": {
+        "range": 25,
+        "start": 1024,
+        "end": 65535,
+        "detectWorker": 0,
+        "multiSocket": 0,
+        "ipv4Sockets": 1,
+        "listenPort": 9002,
+        "indexWorker": 1,
+        "lite": 1
+      },
+      "dispatch": {
+        "ordinaryIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "secureIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "ordinaryIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        }
+      }
+    },
+    {
+      "case": "two_flags_only",
+      "settings": {
+        "range": 25,
+        "start": 1024,
+        "end": 65535,
+        "detectWorker": 0,
+        "multiSocket": 0,
+        "ipv4Sockets": 1,
+        "listenPort": 9901,
+        "indexWorker": 1,
+        "lite": 1
+      },
+      "dispatch": {
+        "ordinaryIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "secureIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "ordinaryIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        }
+      }
+    },
+    {
+      "case": "incomplete_range",
+      "settings": {
+        "range": 25,
+        "start": 1024,
+        "end": 65535,
+        "detectWorker": 0,
+        "multiSocket": 0,
+        "ipv4Sockets": 1,
+        "listenPort": 9002,
+        "indexWorker": 1,
+        "lite": 1
+      },
+      "dispatch": {
+        "ordinaryIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "secureIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "ordinaryIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        }
+      }
+    },
+    {
+      "case": "incomplete_range",
+      "settings": {
+        "range": 25,
+        "start": 1024,
+        "end": 65535,
+        "detectWorker": 0,
+        "multiSocket": 0,
+        "ipv4Sockets": 1,
+        "listenPort": 9901,
+        "indexWorker": 1,
+        "lite": 1
+      },
+      "dispatch": {
+        "ordinaryIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "secureIPv4": {
+          "total": 49,
+          "outsidePublishedPort": 48
+        },
+        "ordinaryIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        }
+      }
+    },
+    {
+      "case": "current",
+      "settings": {
+        "range": 0,
+        "start": 1024,
+        "end": 65535,
+        "detectWorker": 0,
+        "multiSocket": 0,
+        "ipv4Sockets": 1,
+        "listenPort": 9002,
+        "indexWorker": 1,
+        "lite": 1
+      },
+      "dispatch": {
+        "ordinaryIPv4": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv4": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "ordinaryIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        }
+      }
+    },
+    {
+      "case": "current",
+      "settings": {
+        "range": 0,
+        "start": 1024,
+        "end": 65535,
+        "detectWorker": 0,
+        "multiSocket": 0,
+        "ipv4Sockets": 1,
+        "listenPort": 9901,
+        "indexWorker": 1,
+        "lite": 1
+      },
+      "dispatch": {
+        "ordinaryIPv4": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv4": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "ordinaryIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        },
+        "secureIPv6": {
+          "total": 1,
+          "outsidePublishedPort": 0
+        }
+      }
+    }
+  ],
+  "windowsPackagesSha256": {
+    "windows-0.5.0-rc2-rc3-gnb170/YQdesk-Setup-0.5.0-x64.exe": "d4a54ba29320bf8c69d970056597bd0d8d5aefc187d00ae3e8684196817a2759",
+    "windows-0.5.0-rc2-rc3-gnb170/YQdesk-windows-x64.zip": "cc78a1fef452e21faf436b78d63b8a26b075132f55d0b79f2f086f9bae437a94",
+    "YQdesk-0.5.0+18-gnb170-test.zip": "a13cc57a0f730c1c2a0d12e7ea7ddf812907ddad1a1dcf0d082641e17c0ce6c7",
+    "YQdesk-0.5.0+18-gnb170-upgrade-lab.zip": "51fa2f1df76491557fa4764833b18e38a6d7b8367aa4e9cd4a2eb5d1a0a07ebe",
+    "rc23-gnb170/YQdesk-0.5.0-rc2-rc3-field.zip": "a6f380ee83931b3cf41b372b61537c9ca9c5c7ab2a6d5e1327ed567d97102ad5"
+  },
+  "packageChecks": {
+    "acceptedBuildPairs": 2,
+    "rejectedMixedOrReversedPairs": 4,
+    "installerEntries": 33,
+    "portableEntries": 33,
+    "runtimeEntries": 8
+  }
+}

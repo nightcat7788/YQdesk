@@ -692,7 +692,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('stream_toast_banner')), findsOneWidget);
-      expect(find.textContaining('已添加 1 个文件到发送队列'), findsOneWidget);
+      expect(find.textContaining('1 项已排队，远端确认后可粘贴'), findsOneWidget);
+      expect(find.textContaining('不支持时保存到远端接收目录'), findsOneWidget);
       expect(find.byKey(const Key('hud_ball_transfer_badge')), findsOneWidget);
 
       // Open File Transfer Drawer via toast action button.
@@ -1444,6 +1445,8 @@ void main() {
 
       // Open DevicesScreen.
       await tester.tap(find.byKey(const Key('nav_item_devices')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('devices_view_grid_btn')));
       await tester.pumpAndSettle();
 
       // Offline device 738491205 already has bound MAC -> shows MAC badge & 一键开机 (WOL).

@@ -55,15 +55,26 @@ const SEEDED_CONFIG_FILES: &[&str] = &[
     "account_peers.json",
 ];
 
-/// Validates a Windows SID string (`S-1-...`) and returns the trimmed SID.
+/// Validates a Windows SID string (`S-1-<authority>-<subauthority>...`) and returns the trimmed SID.
 pub fn validate_sid(owner_sid: &str) -> Result<&str, String> {
     let trimmed = owner_sid.trim();
-    if !trimmed.starts_with("S-1-")
-        || trimmed.len() < 7
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-')
-    {
+    let Some(rest) = trimmed.strip_prefix("S-1-") else {
+        return Err(format!("无效的 Windows SID：{trimmed}"));
+    };
+    let mut parts = rest.split('-');
+    let valid_authority = parts
+        .next()
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let mut sub_count = 0usize;
+    let mut valid_subs = true;
+    for sub in parts {
+        if sub.is_empty() || !sub.bytes().all(|b| b.is_ascii_digit()) {
+            valid_subs = false;
+            break;
+        }
+        sub_count += 1;
+    }
+    if !valid_authority || !valid_subs || sub_count == 0 {
         return Err(format!("无效的 Windows SID：{trimmed}"));
     }
     Ok(trimmed)
@@ -773,5 +784,15 @@ mod tests {
         assert!(dst.path().join("pins.json").is_file());
         assert!(dst.path().join("account.json").is_file());
         assert!(dst.path().join("account_peers.json").is_file());
+    }
+
+    #[test]
+    fn validate_sid_rejects_malformed_subauthorities() {
+        assert!(validate_sid("S-1-5-21-100-200-1001").is_ok());
+        assert!(validate_sid("S-1-5-18").is_ok());
+        assert!(validate_sid("S-1-SSS").is_err());
+        assert!(validate_sid("S-1---0").is_err());
+        assert!(validate_sid("S-1-5-").is_err());
+        assert!(validate_sid("S-1-5").is_err());
     }
 }

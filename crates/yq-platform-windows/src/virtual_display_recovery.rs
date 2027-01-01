@@ -204,7 +204,11 @@ pub(super) fn restore_verified(
     backend.restore_display_modes(record)?;
     let live = backend.capture_original_modes()?;
     let pending = record.plan(&live)?;
-    if !pending.restore.is_empty() || pending.detach.is_some() {
+    let sole_headless_virtual = record.displays.is_empty()
+        && live.len() == 1
+        && pending.restore.is_empty()
+        && pending.detach.is_some();
+    if !pending.restore.is_empty() || (pending.detach.is_some() && !sole_headless_virtual) {
         return Err(PlatformError::Other(
             "显示器布局回读未通过，已保留恢复记录".into(),
         ));

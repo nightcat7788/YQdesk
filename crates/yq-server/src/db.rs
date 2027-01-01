@@ -792,12 +792,14 @@ impl Db {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let now_i64 = now_unix_ms as i64;
+        let pk_bytes = decode_hex_32(public_key).ok_or(DbError::GnbDeviceNotOwned)?;
+        let pk_lower = public_key.to_ascii_lowercase();
 
         let owned: Option<i64> = tx
             .query_row(
                 "SELECT id FROM devices
-                 WHERE lower(hex(public_key)) = lower(?1) AND account_id = ?2",
-                params![public_key, account_id],
+                 WHERE public_key = ?1 AND account_id = ?2",
+                params![&pk_bytes[..], account_id],
                 |row| row.get(0),
             )
             .optional()?;
@@ -828,8 +830,8 @@ impl Db {
         let existing_slot: Option<u8> = tx
             .query_row(
                 "SELECT slot FROM gnb_account_leases
-                 WHERE account_id = ?1 AND lower(public_key) = lower(?2)",
-                params![account_id, public_key],
+                 WHERE account_id = ?1 AND public_key = ?2",
+                params![account_id, pk_lower],
                 |row| row.get::<_, u8>(0),
             )
             .optional()?;
@@ -879,7 +881,7 @@ impl Db {
                     params![
                         account_id,
                         next_slot,
-                        public_key,
+                        pk_lower,
                         short_id,
                         device_name,
                         now_i64
@@ -1225,6 +1227,32 @@ fn build_device_row(
         last_seen_unix_ms,
         account_bound: account_id.is_some(),
     })
+}
+
+/// Decodes a 64-character hex string into a 32-byte public key so queries hit
+/// SQLite `BLOB UNIQUE` indexes directly instead of `lower(hex(...))`.
+fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex_str.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            b'A'..=b'F' => pair[0] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            b'A'..=b'F' => pair[1] - b'A' + 10,
+            _ => return None,
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 /// A random non-zero 32-bit passcode encoded as 8 lowercase hex characters.

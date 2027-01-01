@@ -505,18 +505,52 @@ pub async fn accept_controller_auth_codecs(
     hooks: AuthHooks,
     announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError> {
+    accept_controller_auth_codecs_with_account(
+        node,
+        offer,
+        host_codecs,
+        busy,
+        tokens,
+        || (hooks, None),
+        announce_features,
+    )
+    .await
+}
+
+/// The host has verified the authenticated endpoint against its account directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountAccess {
+    Direct,
+    Confirm,
+}
+
+pub type AccountCheck = Box<
+    dyn FnOnce(EndpointId) -> Pin<Box<dyn Future<Output = Option<AccountAccess>> + Send>> + Send,
+>;
+
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_controller_auth_codecs_with_account(
+    node: &NodeEndpoint,
+    offer: VideoOffer,
+    host_codecs: &[Codec],
+    busy: bool,
+    tokens: TicketTokens,
+    build_hooks: impl FnOnce() -> (AuthHooks, Option<AccountCheck>) + Send,
+    announce_features: u64,
+) -> Result<AcceptOutcome, AcceptError> {
     let fallback = [offer.codec];
     let effective = if host_codecs.is_empty() {
         &fallback[..]
     } else {
         host_codecs
     };
-    let mut hooks = hooks;
-    let prompt = hooks.prompt.take();
-    let auth = AuthCtx {
-        tokens,
-        hooks,
-        announce_features,
+    let auth = move || {
+        let (hooks, account_check) = build_hooks();
+        AuthCtx {
+            tokens,
+            hooks,
+            account_check,
+        }
     };
     accept_inner(
         node,
@@ -526,9 +560,9 @@ pub async fn accept_controller_auth_codecs(
         busy,
         HANDSHAKE_TIMEOUT,
         AUTHORIZE_TIMEOUT,
-        prompt,
+        None,
         announce_features,
-        Some(auth),
+        Some(Box::new(auth)),
     )
     .await
 }
@@ -549,12 +583,10 @@ pub async fn accept_controller_auth_within(
     announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError> {
     let single = [offer.codec];
-    let mut hooks = hooks;
-    let prompt = hooks.prompt.take();
-    let auth = AuthCtx {
+    let auth = move || AuthCtx {
         tokens,
         hooks,
-        announce_features,
+        account_check: None,
     };
     accept_inner(
         node,
@@ -566,22 +598,18 @@ pub async fn accept_controller_auth_within(
         busy,
         handshake_timeout,
         authorize_timeout,
-        prompt,
+        None,
         announce_features,
-        Some(auth),
+        Some(Box::new(auth)),
     )
     .await
 }
 
-/// The ladder context the `accept_controller_auth*` entry points hand down
-/// through `accept_inner`: the ticket tokens this process issued, the three
-/// hooks, and the feature flags announced after `Welcome` (the same value
-/// the entry point passes on, carried here so the ladder path reads one
-/// bundle).
+/// Per-connection authorization policy.
 struct AuthCtx {
     tokens: TicketTokens,
     hooks: AuthHooks,
-    announce_features: u64,
+    account_check: Option<AccountCheck>,
 }
 
 /// The user-answer half of the prompt paths — the `_with` entry points'
@@ -608,7 +636,7 @@ async fn accept_inner(
     authorize_timeout: Duration,
     authorizer: Option<AuthorizerBoxed>,
     announce_features: u64,
-    auth: Option<AuthCtx>,
+    auth: Option<Box<dyn FnOnce() -> AuthCtx + Send + '_>>,
 ) -> Result<AcceptOutcome, AcceptError> {
     let incoming = match tokio::time::timeout(ACCEPT_TIMEOUT, node.endpoint.accept()).await {
         Ok(Some(incoming)) => incoming,
@@ -623,12 +651,12 @@ async fn accept_inner(
     // completes, so the expiry path below can still close it explicitly
     // (dropping the last handle would close ungracefully instead).
     let conn_slot = Arc::new(OnceLock::new());
-    // The announcement after the `Welcome`, picked before the handshake
-    // block consumes the ladder bundle: the bundle carries the same value
-    // its entry point passed on; the old entry points keep their parameter.
-    let announce_features = match auth.as_ref() {
-        Some(auth) => auth.announce_features,
-        None => announce_features,
+    // Read the host policy after waiting for a peer so the next connection
+    // reflects a settings change made during the accept timeout.
+    let mut auth = auth.map(|build| build());
+    let authorizer = match auth.as_mut() {
+        Some(ctx) => ctx.hooks.prompt.take(),
+        None => authorizer,
     };
     // Whether a ladder ran at all — the bundle itself is consumed by the
     // handshake below (review round 1, S1's empty-composition check reads
@@ -798,6 +826,7 @@ async fn accept_inner(
         permission: requested,
         granted,
         control_tx,
+        last_action_ns: Arc::default(),
         broadcast_tx,
         refused,
         peer_features,
@@ -940,12 +969,28 @@ async fn auth_ladder(
     let AuthCtx {
         tokens,
         hooks,
-        announce_features: _,
+        account_check,
     } = auth;
     let remote = conn.remote_id();
 
+    let trusted = (hooks.trusted)(&remote);
+    if let Some(check) = account_check
+        && !hooks
+            .password
+            .as_ref()
+            .is_some_and(|p| p.locked(&remote).is_some())
+        && let Some(access) = check(remote).await
+    {
+        // A remembered view-only grant stays a ceiling, never a way around confirmation.
+        let limit = clamp_grant(trusted.unwrap_or(permission::CONTROL), requested);
+        return match access {
+            AccountAccess::Confirm => Verdict::Accept(capabilities, limit, false, None),
+            AccountAccess::Direct => Verdict::Granted(capabilities, requested, limit, None),
+        };
+    }
+
     // Rung 1: the trusted list (the caller composes the session grace in).
-    if let Some(wish) = (hooks.trusted)(&remote) {
+    if let Some(wish) = trusted {
         // No announcement is consumed here — whatever the peer sent after
         // its `Hello` still flies to `read_task`, which records it.
         return Verdict::Granted(capabilities, requested, clamp_grant(wish, requested), None);
@@ -1234,6 +1279,8 @@ pub struct ControlledSession {
     control_tx: mpsc::Sender<ControlMessage>,
     /// Fan-out of incoming control messages, filled by the reader task.
     broadcast_tx: broadcast::Sender<ControlMessage>,
+    /// Shared with this session's capture thread, including after a rebuild.
+    pub(crate) last_action_ns: Arc<AtomicU64>,
     /// Streams [`next_incoming`](Self::next_incoming) stopped instead of
     /// handing out — view-only input/clipboard streams and unknown kinds —
     /// plus the `SetClipboardSync` and `SetSpeakerMute` messages the read
@@ -1246,6 +1293,21 @@ pub struct ControlledSession {
 }
 
 impl ControlledSession {
+    pub(crate) fn try_echo_input(&self, sent_ns: u64, applied_ns: u64) -> bool {
+        // A busy control stream must never block input or consume a sample.
+        self.permission() == crate::protocol::permission::CONTROL
+            && self
+                .peer_features()
+                .has(crate::protocol::FEATURE_INPUT_ECHO)
+            && self
+                .control_tx
+                .try_send(ControlMessage::InputApplied {
+                    sent_ns,
+                    applied_ns,
+                })
+                .is_ok()
+    }
+
     /// The controller's node id, as presented in the TLS handshake
     /// (`conn.remote_id()`): who is connected on the far end of this session.
     pub fn remote_id(&self) -> EndpointId {
@@ -1502,11 +1564,11 @@ impl ControlledSession {
     pub(crate) async fn open_owned_video(
         &self,
         header: &FrameHeader,
-        data: Vec<u8>,
+        data: Bytes,
     ) -> Result<(VideoWriter, Bytes), SessionError> {
         let mut writer = self.reserve_video(header).await?;
         let prefix = video_prefix(StreamKind::Video, header);
-        let rest = enqueue_prefix(&mut writer.send, &prefix, Bytes::from(data)).await?;
+        let rest = enqueue_prefix(&mut writer.send, &prefix, data).await?;
         Ok((writer, rest))
     }
 
@@ -1556,7 +1618,20 @@ impl ControlledSession {
 
     /// Closes the connection with the controller gracefully.
     pub async fn close(&self) {
-        self.conn.close(0u32.into(), b"bye");
+        // A second local close would replace the peer's reason with
+        // LocallyClosed before the session owner can inspect it.
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u32.into(), b"bye");
+        }
+    }
+
+    /// Only the controller's explicit end-of-session signal cancels resume.
+    pub fn controller_disconnected(&self) -> bool {
+        matches!(
+            self.conn.close_reason(),
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+                if close.error_code == VarInt::from(super::controller::CONTROLLER_DISCONNECT)
+        )
     }
 
     /// Opens a raw unidirectional stream whose first byte is `kind` — the
@@ -1799,6 +1874,7 @@ mod tests {
             permission: permission::CONTROL,
             granted: permission::CONTROL,
             control_tx,
+            last_action_ns: Arc::default(),
             broadcast_tx,
             refused: Arc::new(AtomicU64::new(0)),
             peer_features: watch::Sender::new(PeerFeatures::from_bits(0)),

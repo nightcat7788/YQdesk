@@ -91,7 +91,7 @@ use crate::media::fec::FecCodec;
 use crate::media::freeze::{FreezeMeter, FreezeReport};
 use crate::media::slot::DecoderSlot;
 use crate::platform::{CodedFrame, Decoder, Presenter};
-use crate::protocol::{Codec, ControlMessage, ReceiverReport, StreamReport};
+use crate::protocol::{Codec, ControlMessage, FLAG_STATIC_REFINE, ReceiverReport, StreamReport};
 use crate::stats::Samples;
 use crate::transport::controller::{ControllerSession, FrameReadError, FrameStream};
 
@@ -213,6 +213,16 @@ pub struct FrameTrace {
 /// not implement `Copy`, matching what Task 9 did for `SenderSnapshot`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReceiverSnapshot {
+    /// Send to injection receipt, including the return path on the controller clock.
+    pub input_ack_rtt_ns: Option<u64>,
+    /// Local input to submission of the first capture after sampled injection.
+    /// This is not confirmation that the target application handled the input.
+    pub input_echo_ns: Option<u64>,
+    /// Local submission of the newest distinct capture, independent of render ACKs.
+    pub last_submit_ns: Option<u64>,
+    /// Last 32 submission intervals, excluding cached frames and known idle gaps.
+    pub submit_interval_p95_ns: Option<u64>,
+    pub submit_interval_samples: u32,
     pub report: ReceiverReport,
     /// Median glass-to-glass over the most recent [`SNAPSHOT_TRACE_WINDOW`]
     /// traces; `None` until confirmed frames exist.
@@ -422,8 +432,9 @@ pub(crate) struct Pipeline {
     request_point_tx: watch::Sender<u64>,
     // Coalesce completed recovery keys while control writes are blocked.
     recovery_decoded: tokio::sync::Notify,
-    /// Submission timestamps of presented frames, pruned by the report task.
-    submitted_times: Mutex<Vec<u64>>,
+    /// (Host capture, local submission) since the last report. A zero capture
+    /// counts toward FPS only, including cached refinements with a new stamp.
+    submitted_times: Mutex<Vec<(u64, u64)>>,
     /// Freeze meter, fed by the decode thread's render reclaim (confirmed
     /// renders at `render_done_ns`, unconfirmed frames at `submitted_ns`).
     freeze_meter: Mutex<FreezeMeter>,
@@ -1268,7 +1279,13 @@ fn decode_loop<D: Decoder, P: Presenter>(
                                 render_done_ns: None,
                                 glass_to_glass_ns: None,
                             });
-                            lock_shared(&pipeline.submitted_times).push(submitted_ns);
+                            let header = &frame.coded.header;
+                            let capture_ns = if header.flags & FLAG_STATIC_REFINE == 0 {
+                                header.capture_ns
+                            } else {
+                                0
+                            };
+                            lock_shared(&pipeline.submitted_times).push((capture_ns, submitted_ns));
                             // 解码成功的关键帧让管线重新同步：resync 与 break_sync
                             // 在同一个原子上做 compare-exchange——比断点旧的关键帧
                             //（K 对 K+2 的断点）清不掉，刚落下的断点也不会被在途
@@ -1298,11 +1315,9 @@ fn decode_loop<D: Decoder, P: Presenter>(
                 }
                 Err(err) => {
                     consecutive_decode += 1;
-                    // A failed IDR may be the last packet of a static desktop.
-                    // Start the existing rate-limited request path immediately.
-                    if frame.coded.header.is_keyframe() {
-                        pipeline.break_sync(frame.coded.header.seq);
-                    }
+                    // Even a delta may be the last update after a click. There
+                    // may be no next frame to reveal the broken reference chain.
+                    pipeline.break_sync(frame.coded.header.seq);
                     warn!(
                         error = %err,
                         consecutive = consecutive_decode,
@@ -1455,6 +1470,115 @@ fn trace_snapshot(traces: &VecDeque<FrameTrace>, offset_ns: Option<i64>) -> Rece
     }
 }
 
+/// Owned by one receiver's report task. Switching screens, pausing or
+/// reconnecting starts a new receiver, including a fresh interval baseline.
+#[derive(Default)]
+struct Submissions {
+    fps_times: VecDeque<u64>,
+    captures: VecDeque<(u64, u64)>,
+    idle_until_ns: u64,
+    intervals: VecDeque<u64>,
+    p95_ns: Option<u64>,
+}
+
+impl Submissions {
+    fn update(&mut self, batch: &[(u64, u64)], now: u64, snapshot: &mut ReceiverSnapshot) {
+        let mut changed = false;
+        for &(capture, submitted) in batch {
+            self.fps_times.push_back(submitted);
+            if capture == 0 || submitted == 0 {
+                continue;
+            }
+            if let Some(&(prev_capture, prev_submit)) = self.captures.back() {
+                if capture <= prev_capture || submitted <= prev_submit {
+                    continue;
+                }
+                if prev_submit >= self.idle_until_ns {
+                    if self.intervals.len() == 32 {
+                        self.intervals.pop_front();
+                    }
+                    self.intervals.push_back(submitted - prev_submit);
+                    changed = true;
+                }
+            }
+            self.captures.push_back((capture, submitted));
+        }
+        while self
+            .fps_times
+            .front()
+            .is_some_and(|&t| now.saturating_sub(t) > WINDOW_NS)
+        {
+            self.fps_times.pop_front();
+        }
+        // Keep the latest real submission even after the echo window expires.
+        while self.captures.len() > 1
+            && now.saturating_sub(self.captures[0].1) > InputEcho::MATCH_NS
+        {
+            self.captures.pop_front();
+        }
+        if changed {
+            let mut samples = Samples::new();
+            for &ns in &self.intervals {
+                samples.push(ns as f64);
+            }
+            self.p95_ns = samples.percentile(95.0).map(|p| p as u64);
+        }
+        snapshot.fps = self.fps_times.len() as f32;
+        snapshot.last_submit_ns = self.captures.back().map(|&(_, t)| t);
+        snapshot.submit_interval_samples = self.intervals.len() as u32;
+        snapshot.submit_interval_p95_ns = self.p95_ns;
+    }
+}
+
+#[derive(Default)]
+struct InputEcho {
+    last_sent: u64,
+    received_ns: Option<u64>,
+    pending_applied_ns: Option<u64>,
+    submitted_ns: Option<u64>,
+}
+
+impl InputEcho {
+    // Receipts may trail video. Match clocks on each end separately and never
+    // let late receipts from a prior receiver or an idle interval create samples.
+    const MATCH_NS: u64 = 2 * WINDOW_NS;
+
+    fn receipt(&mut self, sent: u64, applied: u64, now: u64) {
+        if sent > self.last_sent && sent <= now && now - sent <= Self::MATCH_NS && applied != 0 {
+            // Publish only one operation. A fresh receipt invalidates the previous frame.
+            self.last_sent = sent;
+            self.received_ns = Some(now);
+            self.pending_applied_ns = Some(applied);
+            self.submitted_ns = None;
+        }
+    }
+
+    fn sample(&mut self, frames: &VecDeque<(u64, u64)>, now: u64) -> (Option<u64>, Option<u64>) {
+        let Some(received) = self.received_ns else {
+            return (None, None);
+        };
+        let sent = self.last_sent;
+        if let Some(applied) = self.pending_applied_ns {
+            // Both clocks increase independently in the distinct capture window.
+            let first = frames
+                .partition_point(|&(capture, submitted)| capture < applied || submitted < sent);
+            if let Some(&(_, submitted)) = frames.get(first)
+                && submitted - sent <= Self::MATCH_NS
+                && now.saturating_sub(submitted) <= Self::MATCH_NS
+            {
+                self.submitted_ns = Some(submitted);
+            }
+            if self.submitted_ns.is_some() || now.saturating_sub(sent) >= Self::MATCH_NS {
+                self.pending_applied_ns = None;
+            }
+        }
+        if now.saturating_sub(self.submitted_ns.unwrap_or(received)) >= 5 * WINDOW_NS {
+            return (None, None);
+        }
+        (Some(received - sent), self.submitted_ns.map(|t| t - sent))
+    }
+}
+
 /// Unit 5: reports, refreshes the snapshot, sends every `KeyframeRequest`,
 /// and stops everything when the connection closes.
 async fn report_task(
@@ -1480,6 +1604,12 @@ async fn report_task(
     let mut last_decoded: Option<(u64, Instant)> = None;
     let mut zero_decode_ticks: u64 = 0;
     let mut fresh_sent_fps = None;
+    let mut batch = Vec::new();
+    let mut submissions = Submissions::default();
+    let mut echo = InputEcho {
+        last_sent: monotonic_ns(),
+        ..Default::default()
+    };
     let mut control_rx = session.subscribe_control();
     let mut control_open = true;
     while !closed && !stopping {
@@ -1540,6 +1670,10 @@ async fn report_task(
             }
             msg = control_rx.recv(), if control_open => {
                 match msg {
+                    Ok(ControlMessage::InputApplied { sent_ns, applied_ns })
+                        if session.permission() == crate::protocol::permission::CONTROL => {
+                        echo.receipt(sent_ns, applied_ns, monotonic_ns());
+                    }
                     Ok(ControlMessage::SenderStats(stats)) => {
                         if pipeline.decoded.load(Ordering::Relaxed) == 0 && zero_decode_ticks % 10 == 1
                         {
@@ -1556,6 +1690,7 @@ async fn report_task(
                         fresh_sent_fps = Some(stats.sent_fps);
                         let mut silent = lock_shared(&pipeline.sender_silent_since);
                         if stats.sent_fps == 0.0 {
+                            submissions.idle_until_ns = now_ns;
                             if silent.is_none() {
                                 *silent = Some(now_ns);
                             }
@@ -1623,13 +1758,14 @@ async fn report_task(
             }
         }
         let offset = session.clock().offset_ns;
-        let timings = trace_snapshot(&lock_shared(&pipeline.traces), offset);
-        let fps = {
-            let now_ns = monotonic_ns();
-            let mut times = lock_shared(&pipeline.submitted_times);
-            times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
-            times.len() as f32
-        };
+        let mut timings = trace_snapshot(&lock_shared(&pipeline.traces), offset);
+        // Release the presenter's lock before matching receipts or computing percentiles.
+        std::mem::swap(&mut *lock_shared(&pipeline.submitted_times), &mut batch);
+        let now_ns = monotonic_ns();
+        submissions.update(&batch, now_ns, &mut timings);
+        batch.clear();
+        (timings.input_ack_rtt_ns, timings.input_echo_ns) =
+            echo.sample(&submissions.captures, now_ns);
         // 接收码率：本轮与上一轮 decoded_bytes 读数的差，按两轮之间经过的
         // 时间折算成每秒；第一轮没有上一轮，是 0。
         let now_bytes = pipeline.decoded_bytes.load(Ordering::Relaxed);
@@ -1671,7 +1807,7 @@ async fn report_task(
         // keeps its last reference rate until normal spacing resumes.
         let (longest_gap_ns, interval_report) = {
             let mut meter = lock_shared(&pipeline.freeze_meter);
-            let interval_report = meter.take_at_rate(fps, fresh_sent_fps);
+            let interval_report = meter.take_at_rate(timings.fps, fresh_sent_fps);
             (meter.longest_gap_ns(), interval_report)
         };
         {
@@ -1685,7 +1821,6 @@ async fn report_task(
         pipeline.snapshot_tx.send_replace(ReceiverSnapshot {
             report,
             decoded_bytes_per_sec,
-            fps,
             awaiting_keyframe: pipeline.awaiting(),
             last_seq: pipeline.last_seq.load(Ordering::Relaxed),
             freeze: *lock_shared(&pipeline.freeze_totals),
@@ -1819,6 +1954,85 @@ mod tests {
         FLAG_KEYFRAME, FrameHeader, MAX_VIDEO_FRAME_BYTES, MAX_VIDEO_FRAME_DIM,
         VIDEO_PAYLOAD_STREAM_INIT_CAP,
     };
+
+    #[test]
+    fn input_echo_matches_late_receipts_without_comparing_different_clocks() {
+        let mut echo = InputEcho {
+            last_sent: 50,
+            ..Default::default()
+        };
+        echo.receipt(49, 1, 100);
+        echo.receipt(501, 1, 100);
+        echo.receipt(90, 0, 100);
+        assert_eq!(echo.sample(&VecDeque::new(), 100), (None, None));
+        echo.receipt(100, 90_000, 300);
+        echo.receipt(100, 89_999, 301);
+        let mut frames = VecDeque::from([(89_999, 160)]);
+        assert_eq!(echo.sample(&frames, 305), (Some(200), None));
+        frames.extend([(90_001, 180), (90_002, 200)]);
+        assert_eq!(echo.sample(&frames, 320), (Some(200), Some(80)));
+        assert_eq!(echo.sample(&frames, 180 + 5 * WINDOW_NS), (None, None));
+        echo.receipt(6 * WINDOW_NS, 100_000, 6 * WINDOW_NS);
+        frames.push_back((100_010, 9 * WINDOW_NS));
+        assert_eq!(echo.sample(&frames, 9 * WINDOW_NS), (Some(0), None));
+        // The age indicator retains the last frame after the match window closes.
+        echo.receipt(9 * WINDOW_NS, 100_010, 9 * WINDOW_NS);
+        assert_eq!(echo.sample(&frames, 12 * WINDOW_NS), (Some(0), None));
+        assert_eq!(echo.sample(&frames, 14 * WINDOW_NS), (None, None));
+    }
+
+    #[test]
+    fn input_echo_never_pairs_a_new_receipt_with_an_older_frame() {
+        let mut echo = InputEcho::default();
+        let mut frames = VecDeque::from([(500, 160)]);
+        echo.receipt(100, 500, 140);
+        assert_eq!(echo.sample(&frames, 160), (Some(40), Some(60)));
+        echo.receipt(105, 501, 170);
+        echo.receipt(110, 502, 180);
+        echo.receipt(109, 501, 181);
+        frames.push_back((501, 200));
+        assert_eq!(echo.sample(&frames, 205), (Some(70), None));
+        frames.push_back((502, 220));
+        assert_eq!(echo.sample(&frames, 230), (Some(70), Some(110)));
+    }
+
+    #[test]
+    fn submission_window_skips_repeats_and_silence_but_retains_the_last_real_stamp() {
+        let mut window = Submissions::default();
+        let mut snap = ReceiverSnapshot::default();
+        window.update(&[(10, 100), (10, 105), (0, 110), (9, 115)], 120, &mut snap);
+        assert_eq!(snap.fps, 4.0);
+        assert_eq!(snap.last_submit_ns, Some(100));
+        assert_eq!(snap.submit_interval_samples, 0);
+        assert_eq!(snap.submit_interval_p95_ns, None);
+        window.update(&[(11, 120)], 120, &mut snap);
+        assert_eq!(snap.submit_interval_p95_ns, Some(20));
+        let later = 10 * WINDOW_NS;
+        window.idle_until_ns = later;
+        window.update(&[], later, &mut snap);
+        assert_eq!(snap.fps, 0.0);
+        assert_eq!(snap.last_submit_ns, Some(120));
+        window.update(&[(12, later + 1)], later + 1, &mut snap);
+        assert_eq!(snap.submit_interval_samples, 1);
+        assert_eq!(snap.submit_interval_p95_ns, Some(20));
+        assert_eq!(snap.last_submit_ns, Some(later + 1));
+        Submissions::default().update(&[], later + 2, &mut snap);
+        assert_eq!(snap, ReceiverSnapshot::default());
+    }
+
+    #[test]
+    fn submission_p95_uses_only_the_latest_32_adjacent_intervals() {
+        let mut window = Submissions::default();
+        let mut snap = ReceiverSnapshot::default();
+        let mut t = 1;
+        window.update(&[(1, t)], t, &mut snap);
+        for i in 1..=35 {
+            t += if i <= 3 { 100_000 } else { (i - 3) * 100 };
+            window.update(&[(i + 1, t)], t, &mut snap);
+        }
+        assert_eq!(snap.submit_interval_samples, 32);
+        assert_eq!(snap.submit_interval_p95_ns, Some(3045));
+    }
 
     #[test]
     fn trace_snapshot_keeps_missing_times_absent_and_idle_samples_stable() {

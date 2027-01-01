@@ -659,6 +659,34 @@ pub enum ControlMessage {
     },
     /// Host → opted-in controller, once after successful injection.
     FirstInputApplied,
+    /// Controller → host, only with FEATURE_VIRTUAL_DISPLAY_FOLLOW and
+    /// CONTROL. IDs increase strictly from a positive value per session.
+    /// The target must already be the session's active virtual output.
+    ResizeVirtualDisplay {
+        request_id: u64,
+        display_id: u8,
+        width: u16,
+        height: u16,
+        refresh_hz: u16,
+    },
+    /// Host → controller. Successful resizes follow DisplaySwitched and
+    /// report the actual dimensions selected by the driver.
+    VirtualDisplayResized {
+        request_id: u64,
+        accepted: bool,
+        mode: VirtualDisplayMode,
+        driver_ready: bool,
+        active_display_id: u8,
+        width: u16,
+        height: u16,
+        message: String,
+    },
+    /// Host → opted-in controller. Echo only timestamps, never input contents.
+    /// sent_ns uses the controller clock, applied_ns the host capture clock.
+    InputApplied {
+        sent_ns: u64,
+        applied_ns: u64,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -1013,6 +1041,40 @@ impl std::fmt::Debug for ControlMessage {
                 .field("eof", eof)
                 .field("payload_len", &payload.len())
                 .finish(),
+            Self::ResizeVirtualDisplay {
+                request_id,
+                display_id,
+                width,
+                height,
+                refresh_hz,
+            } => f
+                .debug_struct("ResizeVirtualDisplay")
+                .field("request_id", request_id)
+                .field("display_id", display_id)
+                .field("width", width)
+                .field("height", height)
+                .field("refresh_hz", refresh_hz)
+                .finish(),
+            Self::VirtualDisplayResized {
+                request_id,
+                accepted,
+                mode,
+                driver_ready,
+                active_display_id,
+                width,
+                height,
+                message,
+            } => f
+                .debug_struct("VirtualDisplayResized")
+                .field("request_id", request_id)
+                .field("accepted", accepted)
+                .field("mode", mode)
+                .field("driver_ready", driver_ready)
+                .field("active_display_id", active_display_id)
+                .field("width", width)
+                .field("height", height)
+                .field("message", message)
+                .finish(),
             Self::FileSetPaused {
                 transfer_id,
                 paused,
@@ -1074,6 +1136,7 @@ impl std::fmt::Debug for ControlMessage {
                 .field("batch_id", batch_id)
                 .finish(),
             Self::FirstInputApplied => f.write_str("FirstInputApplied"),
+            Self::InputApplied { .. } => f.write_str("InputApplied"),
             Self::WebRtcSignal {
                 session_tag,
                 kind,

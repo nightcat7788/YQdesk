@@ -30,6 +30,7 @@ class _YqPromptApprovalDialogState extends State<YqPromptApprovalDialog> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final onDecision = widget.onDecision;
     return AlertDialog(
       title: Row(
         children: [
@@ -78,15 +79,15 @@ class _YqPromptApprovalDialogState extends State<YqPromptApprovalDialog> {
       ),
       actions: [
         OutlinedButton(
-          onPressed: () => widget.onDecision('reject', false),
+          onPressed: () => onDecision('reject', false),
           child: const Text('拒绝'),
         ),
         OutlinedButton(
-          onPressed: () => widget.onDecision('view', _trustDevice),
+          onPressed: () => onDecision('view', _trustDevice),
           child: const Text('仅允许观看'),
         ),
         FilledButton(
-          onPressed: () => widget.onDecision('control', _trustDevice),
+          onPressed: () => onDecision('control', _trustDevice),
           child: const Text('允许控制桌面'),
         ),
       ],

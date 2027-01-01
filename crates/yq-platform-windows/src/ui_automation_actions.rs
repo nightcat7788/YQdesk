@@ -406,8 +406,8 @@ fn send_foreground_keys(keys: &[ParsedKey]) -> Result<(), PlatformError> {
         });
     }
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent == 0 {
-        return Err(PlatformError::Other("SendInput 按键注入失败".into()));
+    if sent as usize != inputs.len() {
+        return Err(PlatformError::Other("SendInput 按键注入未完全送达".into()));
     }
     Ok(())
 }

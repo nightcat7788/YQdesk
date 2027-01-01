@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -6,7 +7,7 @@ import '../models/device_directory.dart';
 import '../models/gnb_network.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
-import '../widgets/device_link_artwork.dart';
+import '../widgets/status_banner.dart';
 import '../widgets/dialogs.dart';
 
 /// The shell listens to bridge snapshots. No second polling loop or command
@@ -54,7 +55,7 @@ class _GnbScreenState extends State<GnbScreen> {
       context,
       widget.bridge,
       access,
-      alwaysPrompt: true,
+      alwaysPrompt: !access.canTryAccountConnect,
       viaGnb: true,
       headlessFiles: !access.canDesktop,
     );
@@ -117,8 +118,8 @@ class _GnbScreenState extends State<GnbScreen> {
       '内网节点  ${nodes.length}',
       style: TextStyle(
         color: p.textPrimary,
-        fontSize: 17,
-        fontWeight: FontWeight.w700,
+        fontSize: 15,
+        fontWeight: FontWeight.w600,
       ),
     );
     return Align(
@@ -156,48 +157,53 @@ class _GnbScreenState extends State<GnbScreen> {
             }
             if (visible.isEmpty) {
               final noMatch = _search.text.isNotEmpty;
-              return _Panel(
-                child: Column(
-                  children: [
-                    Icon(
-                      noMatch
-                          ? Icons.search_off_rounded
-                          : Icons.devices_rounded,
-                      size: 32,
-                      color: p.textMuted,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      noMatch ? '没有匹配的节点' : '还没有内网节点',
-                      style: TextStyle(
-                        color: p.textPrimary,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
+              return YqSectionCard(
+                child: Center(
+                  child: Column(
+                    children: [
+                      Icon(
+                        noMatch
+                            ? Icons.search_off_rounded
+                            : Icons.devices_rounded,
+                        size: 32,
+                        color: p.textMuted,
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      noMatch
-                          ? '试试其他设备名称或 IP。'
-                          : g.running
-                          ? '请让另一台设备加入相同的网络，并确认两端都已启动 YQdesk。'
-                          : '已发现的局域网设备和账号设备仍可在「我的设备」中查看。',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: p.textSecondary),
-                    ),
-                    if (!noMatch && g.supported)
-                      TextButton(
-                        onPressed: widget.onDevices,
-                        child: const Text('查看我的设备'),
+                      const SizedBox(height: 12),
+                      Text(
+                        noMatch ? '没有匹配的节点' : '还没有内网节点',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
-                  ],
+                      const SizedBox(height: 6),
+                      Text(
+                        noMatch
+                            ? '试试其他设备名称或 IP。'
+                            : g.running
+                            ? '请让另一台设备加入相同的网络，并确认两端都已启动 YQdesk。'
+                            : '已发现的局域网设备和账号设备仍可在「我的设备」中查看。',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: p.textSecondary),
+                      ),
+                      if (!noMatch && g.supported)
+                        TextButton(
+                          onPressed: widget.onDevices,
+                          child: const Text('查看我的设备'),
+                        ),
+                    ],
+                  ),
                 ),
               );
             }
             final node = visible[index - 2];
-            return Padding(
+            return Container(
               key: ValueKey(node.ip),
-              padding: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: p.border)),
+              ),
               child: _NodeCard(
                 node: node,
                 busy: g.busy,
@@ -231,6 +237,9 @@ class _Overview extends StatelessWidget {
   final VoidCallback onDevices;
   final VoidCallback onRefresh;
 
+  bool get _isMac => defaultTargetPlatform == TargetPlatform.macOS;
+  bool get _missingTools => !g.binaryFound || (!_isMac && !g.wintunFound);
+
   (String, String) get _description {
     if (g.busy) return ('正在更新组网状态', '更新完成后可以选择设备。');
     if (g.running) {
@@ -243,7 +252,10 @@ class _Overview extends StatelessWidget {
       return ('内网运行中', '等待对端打通。请确认对方已开启 GNB。同一局域网可直接连接。');
     }
     if (!g.supported) return ('此平台暂不支持 GNB 组网', '可以连接同一局域网内的设备。');
-    if (!g.binaryFound || !g.wintunFound) {
+    if (_missingTools) {
+      if (_isMac) {
+        return ('组网组件不完整', '请换用包含 OpenGNB 的 Mac 版。仍可连接同一局域网内的设备。');
+      }
       final missing = [
         if (!g.binaryFound) 'gnb.exe',
         if (!g.wintunFound) 'wintun.dll',
@@ -256,6 +268,7 @@ class _Overview extends StatelessWidget {
       return ('内网尚未就绪', g.statusMessage.trim());
     }
     if (g.enabled) return ('内网尚未就绪', '请检查组网配置和运行状态，确认两端使用同一网络。');
+    if (_isMac) return ('将异地设备接入同一内网', '请在两台设备上登录同一账号，或加入同一房间。');
     return ('将异地设备接入同一内网', '用同一账号组网，或与伙伴加入同一房间。也可以导入已有的 OpenGNB 配置。');
   }
 
@@ -265,7 +278,7 @@ class _Overview extends StatelessWidget {
     final (title, subtitle) = _description;
     final mode = switch (g.mode) {
       'room' => '房间组网',
-      'custom_conf' => '自定义配置',
+      'custom_conf' => _isMac ? '请选择组网模式' : '自定义配置',
       _ => '同账号组网',
     };
     final route = usesGnbRoute ? YqSessionRoute.gnb : YqSessionRoute.lan;
@@ -278,8 +291,8 @@ class _Overview extends StatelessWidget {
         Row(
           children: [
             Icon(
-              Icons.hub_rounded,
-              size: 22,
+              Icons.hub_outlined,
+              size: 18,
               color: ready ? p.okFg : p.navActiveFg,
             ),
             const SizedBox(width: 9),
@@ -302,7 +315,7 @@ class _Overview extends StatelessWidget {
                         dimension: 18,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : const Icon(Icons.refresh_rounded, size: 21),
+                    : const Icon(Icons.refresh_rounded, size: 18),
               ),
           ],
         ),
@@ -310,9 +323,9 @@ class _Overview extends StatelessWidget {
         Text(
           title,
           style: TextStyle(
-            fontSize: 23,
-            height: 1.32,
-            fontWeight: FontWeight.w800,
+            fontSize: 18,
+            height: 1.35,
+            fontWeight: FontWeight.w600,
             color: p.textPrimary,
           ),
         ),
@@ -348,7 +361,7 @@ class _Overview extends StatelessWidget {
                 child: Text(
                   configureRoute
                       ? '调整连接方式'
-                      : (!g.binaryFound || !g.wintunFound)
+                      : _missingTools
                       ? '检查组件'
                       : '配置内网',
                 ),
@@ -363,28 +376,7 @@ class _Overview extends StatelessWidget {
         ),
       ],
     );
-    return _Panel(
-      tint: ready ? p.okBg : p.navActiveBg,
-      child: LayoutBuilder(
-        builder: (context, box) {
-          if (!ready || count == 0 || box.maxWidth < 780) return content;
-          return Row(
-            children: [
-              Expanded(child: content),
-              const SizedBox(width: 24),
-              ExcludeSemantics(
-                child: CustomPaint(
-                  size: const Size(165, 164),
-                  painter: YqDeviceLinkArtwork(
-                    Theme.of(context).brightness == Brightness.dark,
-                  ),
-                ),
-              ),
-            ],
-          );
-        },
-      ),
-    );
+    return YqSectionCard(child: content);
   }
 }
 
@@ -437,18 +429,14 @@ class _NodeCard extends StatelessWidget {
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
             color: p.textPrimary,
-            fontSize: 16,
-            fontWeight: FontWeight.w700,
+            fontSize: 14,
+            fontWeight: FontWeight.w600,
           ),
         ),
         const SizedBox(height: 4),
         Text(
           meta,
-          style: TextStyle(
-            color: node.direct ? p.okFg : p.textSecondary,
-            fontSize: 13,
-            height: 1.5,
-          ),
+          style: TextStyle(color: p.textSecondary, fontSize: 12.5, height: 1.5),
         ),
       ],
     );
@@ -461,7 +449,7 @@ class _NodeCard extends StatelessWidget {
         if (node.canConnect &&
             access?.gnbReady == true &&
             access?.canConnect == true)
-          FilledButton.icon(
+          OutlinedButton.icon(
             key: ValueKey('gnb_connect_${node.ip}'),
             onPressed: () => onConnect(access!),
             icon: Icon(
@@ -476,79 +464,47 @@ class _NodeCard extends StatelessWidget {
           TextButton(onPressed: onDevices, child: const Text('查看设备')),
       ],
     );
-    return _Panel(
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final compact =
-              constraints.maxWidth < 610 ||
-              MediaQuery.textScalerOf(context).scale(14) > 17;
-          final summary = Row(
-            children: [
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: node.direct ? p.okBg : p.cardSubtleBg,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(10),
-                  child: Icon(
-                    device == null
-                        ? Icons.lan_outlined
-                        : Icons.desktop_windows_rounded,
-                    color: node.direct ? p.okFg : p.textSecondary,
-                    size: 21,
-                  ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact =
+            constraints.maxWidth < 610 ||
+            MediaQuery.textScalerOf(context).scale(14) > 17;
+        final summary = Row(
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: node.direct ? p.okBg : p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Icon(
+                  device == null
+                      ? Icons.lan_outlined
+                      : Icons.desktop_windows_rounded,
+                  color: node.direct ? p.okFg : p.textSecondary,
+                  size: 18,
                 ),
               ),
-              const SizedBox(width: 12),
-              Expanded(child: details),
-            ],
+            ),
+            const SizedBox(width: 12),
+            Expanded(child: details),
+          ],
+        );
+        if (compact) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [summary, const SizedBox(height: 12), actions],
           );
-          if (compact) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [summary, const SizedBox(height: 12), actions],
-            );
-          }
-          return Row(
-            children: [
-              Expanded(child: summary),
-              const SizedBox(width: 14),
-              actions,
-            ],
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _Panel extends StatelessWidget {
-  const _Panel({required this.child, this.tint});
-  final Widget child;
-  final Color? tint;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = YqTheme.paletteOf(context);
-    return Container(
-      padding: EdgeInsets.all(tint == null ? 16 : 20),
-      decoration: BoxDecoration(
-        color: p.cardBg,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: p.border),
-        gradient: tint == null
-            ? null
-            : LinearGradient(
-                begin: Alignment.topRight,
-                end: Alignment.bottomLeft,
-                colors: [
-                  Color.alphaBlend(tint!.withValues(alpha: 0.54), p.cardBg),
-                  p.cardBg,
-                ],
-              ),
-      ),
-      child: child,
+        }
+        return Row(
+          children: [
+            Expanded(child: summary),
+            const SizedBox(width: 14),
+            actions,
+          ],
+        );
+      },
     );
   }
 }

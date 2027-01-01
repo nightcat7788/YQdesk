@@ -6,7 +6,7 @@ import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 
 /// Interactive UU-style virtual Xbox / XInput controller overlay with backend
-/// status badge (`ViGEmBus` / `虚拟兼容模式`), dual analog sticks, D-Pad,
+/// status badge, dual analog sticks, D-Pad,
 /// ABXY face buttons, shoulders, triggers, and Start/Back.
 class YqGamepadOverlay extends StatefulWidget {
   const YqGamepadOverlay({
@@ -118,20 +118,16 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
     _emitCurrent();
   }
 
-  String _backendLabel(YqSessionState session) {
-    final backend = session.gamepadBackend.toLowerCase().trim();
-    if (backend == 'vigem' || backend == 'vigembus') {
-      return 'ViGEmBus';
-    }
-    return '虚拟兼容模式';
-  }
-
   @override
   Widget build(BuildContext context) {
     final session = widget.session;
-    final isVigem =
-        session.gamepadBackend.toLowerCase().trim() == 'vigem' ||
-        session.gamepadBackend.toLowerCase().trim() == 'vigembus';
+    final backend = session.gamepadBackend.trim().toLowerCase();
+    // The Windows fallback tracks state in memory without a system gamepad.
+    final (badge, status, isVigem) = switch (backend) {
+      'vigem' || 'vigembus' => ('ViGEmBus', '已开启', true),
+      'fallback' => ('远端驱动不可用', '仅模拟', false),
+      _ => ('远端状态未知', '已请求', false),
+    };
 
     return SafeArea(
       top: false,
@@ -145,7 +141,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
               final compact = maxW < 420.0;
               return Material(
                 key: const Key('gamepad_overlay'),
-                color: const Color(0xEE1B2027),
+                color: const Color(0xEE171717),
                 borderRadius: BorderRadius.circular(18),
                 elevation: 16,
                 child: Container(
@@ -195,17 +191,17 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 ),
                                 decoration: BoxDecoration(
                                   color: isVigem
-                                      ? const Color(0x2865A795)
-                                      : const Color(0x28D1AB73),
+                                      ? const Color(0x2810B981)
+                                      : const Color(0x28FCD38F),
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
                                     color: isVigem
                                         ? YqTheme.emerald
-                                        : const Color(0xFFD1AB73),
+                                        : const Color(0xFFFCD38F),
                                   ),
                                 ),
                                 child: Text(
-                                  _backendLabel(session),
+                                  badge,
                                   style: TextStyle(
                                     color: isVigem
                                         ? YqTheme.emeraldBright
@@ -221,9 +217,9 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(
-                                session.gamepadEnabled ? '已开启' : '未启用',
+                                session.gamepadEnabled ? status : '未启用',
                                 style: TextStyle(
-                                  color: session.gamepadEnabled
+                                  color: session.gamepadEnabled && isVigem
                                       ? YqTheme.emeraldBright
                                       : YqPalette.dark.textSecondary,
                                   fontSize: 11.5,
@@ -255,7 +251,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 icon: const Icon(
                                   Icons.close_rounded,
                                   size: 16,
-                                  color: Color(0xFFB1BDCC),
+                                  color: Color(0xFFC6C6C6),
                                 ),
                               ),
                             ],
@@ -435,7 +431,7 @@ class _PadButton extends StatelessWidget {
         child: Text(
           label,
           style: TextStyle(
-            color: enabled ? Colors.white : const Color(0xFF737E8F),
+            color: enabled ? Colors.white : const Color(0xFF8A8A8A),
             fontSize: 11,
             fontWeight: FontWeight.w700,
           ),
@@ -539,7 +535,7 @@ class _DpadBtn extends StatelessWidget {
         child: Icon(
           icon,
           size: 18,
-          color: enabled ? Colors.white : const Color(0xFF737E8F),
+          color: enabled ? Colors.white : const Color(0xFF8A8A8A),
         ),
       ),
     );
@@ -647,7 +643,7 @@ class _FaceButton extends StatelessWidget {
           style: TextStyle(
             color: active
                 ? YqTheme.uuDeepSurface
-                : (enabled ? accent : const Color(0xFF737E8F)),
+                : (enabled ? accent : const Color(0xFF8A8A8A)),
             fontSize: 12,
             fontWeight: FontWeight.w800,
           ),

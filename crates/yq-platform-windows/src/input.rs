@@ -895,6 +895,9 @@ impl InputInjector for SendInputInjector {
                 crate::input_guard::CLIPBOARD_BARRIER_SETTLE,
             );
         }
+        // Refresh observed desktop before checking Winlogon so the first key
+        // after unlocking does not observe stale Winlogon and invert Caps Lock.
+        self.sync_desktop_if_due(false);
         // Isolate forgotten host Caps Lock on Winlogon lock-screen password boxes.
         let is_winlogon =
             crate::desktop_switch::last_observed_desktop().eq_ignore_ascii_case("Winlogon");

@@ -36,6 +36,8 @@ Future<YqFfiBridge> _open(
   YqGnbState network = _gnb,
   ThemeMode theme = ThemeMode.light,
   String? lanFailure,
+  String? peerPlatform,
+  bool preview = false,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
@@ -46,6 +48,15 @@ Future<YqFfiBridge> _open(
       networkRouteMode: reason == 'gnb_disabled' ? 'standard' : 'gnb_first',
       gnb: network,
       devices: [
+        if (peerPlatform != null)
+          YqDeviceItem(
+            id: '987654321',
+            name: '书房',
+            platform: peerPlatform,
+            online: true,
+            accountBound: true,
+            controlled: false,
+          ),
         if (lanFailure != null)
           const YqDeviceItem(
             id: '987654321',
@@ -60,7 +71,12 @@ Future<YqFfiBridge> _open(
     ),
   );
   addTearDown(bridge.dispose);
-  bridge.connect(target: '987654321', code: '', permission: 'view');
+  bridge.connect(
+    target: '987654321',
+    code: '',
+    permission: 'view',
+    preview: preview,
+  );
   bridge.setMockState(
     bridge.state.copyWith(
       session: const YqSessionState(
@@ -91,6 +107,31 @@ Future<YqFfiBridge> _open(
 }
 
 void main() {
+  for (final platform in ['macos', 'macos-desktop', 'windows']) {
+    testWidgets('route advice for an online $platform without a LAN address', (
+      tester,
+    ) async {
+      final bridge = await _open(
+        tester,
+        'gnb_not_ready',
+        peerPlatform: platform,
+      );
+      expect(find.text('两条线路均不可用'), findsOneWidget);
+      expect(find.text('未找到同网段地址'), findsOneWidget);
+      expect(find.text('GNB 尚未打通'), findsOneWidget);
+      final mac = platform != 'windows';
+      expect(find.textContaining('Mac 端'), mac ? findsOneWidget : findsNothing);
+      expect(find.textContaining('保存并应用'), mac ? findsOneWidget : findsNothing);
+      await tester.tap(find.text('查看 GNB 节点'));
+      await tester.pumpAndSettle();
+      expect(_key('gnb_refresh_status'), findsOneWidget);
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'connect'),
+        isEmpty,
+      );
+    });
+  }
+
   for (final (failure, terminal, title) in [
     ('lan_failed', 'gnb_not_running', '局域网直连失败'),
     ('timeout', 'lan_failed', '局域网直连超时'),
@@ -247,6 +288,40 @@ void main() {
     },
   );
 
+  testWidgets(
+    'preview identifies the selected device and preserves read-only mode',
+    (tester) async {
+      final bridge = await _open(
+        tester,
+        'password_required',
+        peerPlatform: 'windows',
+        preview: true,
+        size: const Size(360, 640),
+      );
+      expect(find.text('书房'), findsOneWidget);
+      expect(find.text('桌面预览 · 仅观看'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.enterText(_key('stream_error_retry_code_input'), 'ABCD');
+      await tester.tap(_key('stream_error_retry_connect_btn'));
+      await tester.pump();
+      expect(bridge.startInDesktopPreview, isTrue);
+      expect(
+        bridge.mockDispatchedCommands.lastWhere(
+          (c) => c['op'] == 'connect',
+        )['permission'],
+        'view',
+      );
+    },
+  );
+
+  testWidgets('unlisted targets never expose the raw dial target', (
+    tester,
+  ) async {
+    await _open(tester, 'password_required');
+    expect(find.text('仅观看'), findsOneWidget);
+    expect(find.textContaining('987654321'), findsNothing);
+  });
+
   testWidgets('a changed room invalidates a credential request', (
     tester,
   ) async {
@@ -265,6 +340,37 @@ void main() {
       isEmpty,
     );
   });
+
+  testWidgets('local GNB setup takes priority over advice for a Mac peer', (
+    tester,
+  ) async {
+    await _open(
+      tester,
+      'gnb_not_ready',
+      peerPlatform: 'macos',
+      network: const YqGnbState(supported: true, serviceManaged: true),
+    );
+    expect(find.text('打开组网设置'), findsOneWidget);
+    expect(find.textContaining('Mac 端'), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('Mac repair only requires the bundled OpenGNB tools', (
+    tester,
+  ) async {
+    final bridge = await _open(
+      tester,
+      'gnb_not_ready',
+      peerPlatform: 'macos-desktop',
+      network: const YqGnbState(supported: true),
+    );
+    expect(find.textContaining('包含 OpenGNB 的 Mac 版'), findsOneWidget);
+    bridge.setMockState(
+      bridge.state.copyWith(gnb: bridge.state.gnb.copyWith(binaryFound: true)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('打开组网设置'), findsOneWidget);
+    expect(find.textContaining('Wintun'), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('missing Wintun jumps to the actual component settings', (
     tester,

@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:ui' show AppExitResponse, ImageFilter;
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
@@ -33,8 +33,14 @@ import '../widgets/virtual_keybar.dart';
 /// normalized mouse/wheel/keyboard scancode forwarding, focus-loss input
 /// release, floating dark capsule HUD, and 4-state session UI.
 class StreamScreen extends StatefulWidget {
-  const StreamScreen({super.key, required this.bridge, this.onRepair});
+  const StreamScreen({
+    super.key,
+    required this.bridge,
+    this.onRepair,
+    this.onShowHome,
+  });
 
+  final VoidCallback? onShowHome;
   final ValueChanged<YqRepairDestination>? onRepair;
 
   final YqFfiBridge bridge;
@@ -44,6 +50,38 @@ class StreamScreen extends StatefulWidget {
 }
 
 enum _WorkbenchDrawer { files, terminal, portForward }
+
+(int, int) _windowResolution(Size canvas, double dpr) {
+  final pixels = canvas * dpr;
+  return (
+    ((pixels.width + 1e-6).floor() & ~1).clamp(640, 3840),
+    ((pixels.height + 1e-6).floor() & ~1).clamp(480, 2160),
+  );
+}
+
+// Never persist this choice across connections, screen switches or retries.
+class _WindowFollow {
+  _WindowFollow(
+    this.owner,
+    this.displayId,
+    this.mode,
+    this.reportSeq,
+    this.fit,
+  );
+
+  final Record owner;
+  final int displayId;
+  final YqVirtualDisplayMode mode;
+  final DisplayFollowMode fit;
+  double? requestedScale;
+  Size? correctingCanvas;
+  int reportSeq;
+  int? requestId;
+  int fallbacks = 0;
+  Timer? debounce;
+  (int, int)? canvas;
+  bool dirty = false;
+}
 
 class _StreamScreenState extends State<StreamScreen>
     with WidgetsBindingObserver, TextInputClient {
@@ -69,30 +107,40 @@ class _StreamScreenState extends State<StreamScreen>
   Timer? _imeCompactTimer;
   bool _isImeComposing = false;
   Offset _lastPointerLocalPos = const Offset(320, 240);
+  ({Record target, Offset point})? _imeAnchor;
   DateTime? _lastHardwareBackspaceAt;
   DateTime? _lastHardwareEnterAt;
   YqSessionPhase _lastSessionPhase = YqSessionPhase.idle;
 
   StreamSubscription<List<String>>? _dropSub;
+  Object? _fileDragOwner;
+  DialogRoute<bool>? _dropDialog;
   AppLifecycleListener? _appLifecycleListener;
   Timer? _toastTimer;
   Timer? _displayTimeout;
   DisplayRequest? _displayRequest;
   Record? _displayOwner;
+  static int _followSerial = 0;
+  _WindowFollow? _follow;
   int? _textureId;
   YqVideoTextureChannel? _textureOwner;
   int _textureGeneration = 0;
   Timer? _textureRetry;
   int _textureFailures = 0;
   bool _hadControl = false;
-  bool _foreground =
-      WidgetsBinding.instance.lifecycleState == null ||
-      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  late bool _foreground;
+  bool get _sessionWindow => widget.onShowHome != null;
+  bool _acceptsWindowKeys() => mounted && (!_sessionWindow || _foreground);
   Record? _macCanvas;
   bool get _mac => defaultTargetPlatform == TargetPlatform.macOS;
   bool get _desktopLifecycle =>
       _mac || defaultTargetPlatform == TargetPlatform.windows;
   late bool _desktopPreview;
+  String? _windowMode;
+  bool _windowBarReady = false;
+  bool _confirmingDisconnect = false;
+  String? _titlePeer;
+  String _peerTitle = '';
   Record? _stageInputs;
   Widget? _videoStage;
   bool _isFullscreen = false;
@@ -102,6 +150,7 @@ class _StreamScreenState extends State<StreamScreen>
   Offset _viewportPan = Offset.zero;
   Record? _viewportTarget;
   bool _mapOpen = false;
+  final _minimapKey = GlobalKey<ViewportMinimapState>();
   YqDropTarget _dropTarget = YqDropTarget.clipboard;
   bool _isFileDrawerOpen = false;
   bool _isTerminalDrawerOpen = false;
@@ -124,6 +173,7 @@ class _StreamScreenState extends State<StreamScreen>
   @override
   void initState() {
     super.initState();
+    _bindWindowLifecycle();
     WidgetsBinding.instance.addObserver(this);
     _appLifecycleListener = AppLifecycleListener(
       onExitRequested: _handleExitRequested,
@@ -140,8 +190,7 @@ class _StreamScreenState extends State<StreamScreen>
     _lastRemoteCursorLocked =
         initialSession.phase == YqSessionPhase.connected &&
         initialSession.remoteCursorLocked;
-    _wasHeadlessWorkbench =
-        initialSession.headlessTerminal || initialSession.headlessFiles;
+    _wasHeadlessWorkbench = initialSession.isHeadless;
     _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
     _syncTexture(initialSession);
     if (initialSession.phase == YqSessionPhase.connected) {
@@ -154,37 +203,67 @@ class _StreamScreenState extends State<StreamScreen>
   @override
   void didUpdateWidget(covariant StreamScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final windowChanged = (oldWidget.onShowHome != null) != _sessionWindow;
+    if (oldWidget.bridge != widget.bridge || windowChanged) {
+      _cancelFileDrag(oldWidget.bridge);
+      _unbindWindowLifecycle(oldWidget.bridge);
+      _bindWindowLifecycle();
+    }
     if (oldWidget.bridge != widget.bridge) {
+      _resetSessionWindow(oldWidget);
+      _titlePeer = null;
       _desktopPreview = widget.bridge.startInDesktopPreview;
       _detachImeConnection();
+      _dropSub?.cancel();
+      _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
       oldWidget.bridge.removeListener(_handleBridgeChanged);
       oldWidget.bridge.desktopVisibility.cancelPending();
       oldWidget.bridge.setControlSurfaceMounted(false);
       _releaseTexture();
       widget.bridge.addListener(_handleBridgeChanged);
+    } else if (windowChanged) {
+      _syncControlSurface();
     }
     _syncOverlayVisibilityWithSession();
-    if (_shouldAttachIme != (_imeConnection?.attached ?? false)) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+  }
+
+  void _bindWindowLifecycle() {
+    // Both views share an engine. The app may already be resumed while the
+    // devices window still has the keyboard. Wait for the session HWND.
+    if (_sessionWindow) {
+      _foreground = false;
+      widget.bridge.videoTexture.onSessionLifecycle = _applyWindowLifecycle;
+    } else {
+      final state = WidgetsBinding.instance.lifecycleState;
+      _foreground = state == null || state == AppLifecycleState.resumed;
+    }
+  }
+
+  void _unbindWindowLifecycle(YqFfiBridge bridge) {
+    final channel = bridge.videoTexture;
+    if (channel.onSessionLifecycle == _applyWindowLifecycle) {
+      channel.onSessionLifecycle = null;
     }
   }
 
   void _handleBridgeChanged() {
     if (!mounted) return;
     setState(_syncOverlayVisibilityWithSession);
-    if (_shouldAttachIme != (_imeConnection?.attached ?? false)) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
-    }
   }
 
   void _syncOverlayVisibilityWithSession() {
     final session = widget.bridge.state.session;
+    if (_fileDragOwner != null &&
+        (!widget.bridge.canTransferFiles ||
+            _fileDragOwner != widget.bridge.fileSessionIdentity())) {
+      _cancelFileDrag(widget.bridge);
+    }
     _syncDisplayRequest(session);
     final becameConnected =
         session.phase == YqSessionPhase.connected &&
         _lastSessionPhase != YqSessionPhase.connected;
     _lastSessionPhase = session.phase;
-    final isHeadless = session.headlessTerminal || session.headlessFiles;
+    final isHeadless = session.isHeadless;
     if (_viewportTarget != null &&
         (session.phase != YqSessionPhase.connected ||
             isHeadless ||
@@ -213,8 +292,7 @@ class _StreamScreenState extends State<StreamScreen>
     }
     if (isHeadless ||
         session.relativeMouse ||
-        (session.phase != YqSessionPhase.connected &&
-            session.phase != YqSessionPhase.reconnecting)) {
+        !session.isConnectedOrReconnecting) {
       _hudExpanded = false;
     }
     if ((_wasHeadlessWorkbench && !isHeadless) ||
@@ -240,6 +318,9 @@ class _StreamScreenState extends State<StreamScreen>
         _hudTextFocused = false;
       }
     }
+    if (_shouldAttachIme != (_imeConnection?.attached ?? false)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+    }
   }
 
   void _handleSwitchHeadlessToDesktop() {
@@ -250,8 +331,6 @@ class _StreamScreenState extends State<StreamScreen>
     } else {
       if (_hudTextFocused) {
         setState(() => _hudTextFocused = false);
-      } else {
-        _hudTextFocused = false;
       }
       _restoreCanvasFocusIfIdle();
     }
@@ -299,19 +378,10 @@ class _StreamScreenState extends State<StreamScreen>
         !HardwareKeyboard.instance.isMetaPressed &&
         event.character != null &&
         event.character!.isNotEmpty) {
-      if (event is KeyRepeatEvent &&
-          _recentHardwareChars.isNotEmpty &&
-          _recentHardwareChars.last.ch == event.character!) {
-        _recentHardwareChars[_recentHardwareChars.length - 1] = (
-          ch: event.character!,
-          at: now,
-        );
-      } else {
-        if (_recentHardwareChars.length >= 16) {
-          _recentHardwareChars.removeAt(0);
-        }
-        _recentHardwareChars.add((ch: event.character!, at: now));
+      if (_recentHardwareChars.length >= 16) {
+        _recentHardwareChars.removeAt(0);
       }
+      _recentHardwareChars.add((ch: event.character!, at: now));
     }
     if (mapped.code == 0x0E && !mapped.extended) {
       _lastHardwareBackspaceAt = now;
@@ -320,17 +390,25 @@ class _StreamScreenState extends State<StreamScreen>
     }
   }
 
-  bool _consumeMatchingHardwareChar(String committed, DateTime now) {
+  String _stripHardwareEchoes(String committed, DateTime now) {
     _recentHardwareChars.removeWhere(
       (item) => now.difference(item.at).inMilliseconds > 300,
     );
-    for (var i = 0; i < _recentHardwareChars.length; i++) {
-      if (_recentHardwareChars[i].ch == committed) {
+    // One editing update can contain several WM_CHAR echoes followed by
+    // new Unicode input. Only consume echoes in their original order.
+    var offset = 0;
+    var i = 0;
+    while (i < _recentHardwareChars.length && offset < committed.length) {
+      final ch = _recentHardwareChars[i].ch;
+      if (committed.startsWith(ch, offset)) {
+        offset += ch.length;
         _recentHardwareChars.removeAt(i);
-        return true;
+      } else {
+        // A filtered keystroke need not generate a WM_CHAR at all.
+        i++;
       }
     }
-    return false;
+    return committed.substring(offset);
   }
 
   Future<AppExitResponse> _handleExitRequested() async {
@@ -374,7 +452,7 @@ class _StreamScreenState extends State<StreamScreen>
     return (
       _textureGeneration,
       session.peerLabel,
-      session.displays.where((d) => d.active).firstOrNull?.idLabel,
+      session.activeDisplay?.idLabel,
       session.width,
       session.height,
     );
@@ -402,11 +480,7 @@ class _StreamScreenState extends State<StreamScreen>
   // the existing surface during transient reconnects to avoid a black flash.
   void _syncTexture(YqSessionState session) {
     final channel = widget.bridge.videoTexture;
-    final desktop =
-        !session.headlessFiles &&
-        !session.headlessTerminal &&
-        (session.phase == YqSessionPhase.connected ||
-            session.phase == YqSessionPhase.reconnecting);
+    final desktop = !session.isHeadless && session.isConnectedOrReconnecting;
     if (_textureOwner != null &&
         (!desktop || !identical(_textureOwner, channel))) {
       _releaseTexture();
@@ -463,6 +537,7 @@ class _StreamScreenState extends State<StreamScreen>
   void _retryVideo() {
     final session = widget.bridge.state.session;
     if (session.phase != YqSessionPhase.connected) return;
+    if (_follow != null) setState(_stopFollowing);
     if (_textureId == null) {
       _resetTextureRetries();
       _syncTexture(session);
@@ -489,29 +564,100 @@ class _StreamScreenState extends State<StreamScreen>
     unawaited(owner.disposeTexture());
   }
 
-  void _showToast(
+  void _setToastFields(
     String message, {
     bool isWarning = false,
     bool offerOpenFiles = false,
     bool readOnlyNotice = false,
   }) {
     _toastTimer?.cancel();
-    setState(() {
-      _toastMessage = message;
-      _toastIsWarning = isWarning;
-      _toastReadOnly = readOnlyNotice;
-      _toastOfferOpenFiles = offerOpenFiles;
-    });
+    _toastMessage = message;
+    _toastIsWarning = isWarning;
+    _toastReadOnly = readOnlyNotice;
+    _toastOfferOpenFiles = offerOpenFiles;
     _toastTimer = Timer(const Duration(seconds: 4), () {
       if (!mounted) return;
       setState(() => _toastMessage = null);
     });
   }
 
-  void _handleFilesDropped(List<String> paths) {
-    if (!mounted || _desktopPreview || paths.isEmpty) return;
-    final session = widget.bridge.state.session;
-    if (session.phase != YqSessionPhase.connected) {
+  void _showToast(
+    String message, {
+    bool isWarning = false,
+    bool offerOpenFiles = false,
+    bool readOnlyNotice = false,
+  }) {
+    setState(
+      () => _setToastFields(
+        message,
+        isWarning: isWarning,
+        offerOpenFiles: offerOpenFiles,
+        readOnlyNotice: readOnlyNotice,
+      ),
+    );
+  }
+
+  void _cancelFileDrag(YqFfiBridge bridge) {
+    if (_fileDragOwner == null) return;
+    _fileDragOwner = null;
+    final dialog = _dropDialog;
+    if (dialog == null) {
+      unawaited(bridge.videoTexture.cancelFileDrag());
+    } else {
+      _dropDialog = null;
+      // A bridge replacement can happen while the navigator is rebuilding.
+      scheduleMicrotask(() {
+        if (dialog.isActive) dialog.navigator?.removeRoute(dialog);
+      });
+    }
+  }
+
+  ValueChanged<YqTransferItem>? get _dragFile =>
+      defaultTargetPlatform == TargetPlatform.windows &&
+          widget.bridge.canTransferFiles
+      ? _startFileDrag
+      : null;
+
+  Future<void> _startFileDrag(YqTransferItem item) async {
+    final bridge = widget.bridge;
+    final session = bridge.state.session;
+    if (_fileDragOwner != null ||
+        _confirmingDisconnect ||
+        _desktopPreview ||
+        !bridge.canTransferFiles ||
+        (!session.headlessFiles && !_isFileDrawerOpen) ||
+        !session.fileTransfer.transfers.contains(item)) {
+      return;
+    }
+    final owner = _fileDragOwner = bridge.fileSessionIdentity();
+    final result = await bridge.videoTexture.startFileDrag(
+      item,
+      session.fileTransfer.receiveDir,
+    );
+    if (!mounted || _fileDragOwner != owner) return;
+    _fileDragOwner = null;
+    if (result == 'cancelled') return;
+    _showToast(switch (result) {
+      'copied' => '目标应用已接收复制请求，原件保留在接收目录',
+      'missing' => '文件已移动或删除，请重新下载',
+      'invalid' => '接收文件已更改或路径无效，请重新下载',
+      'busy' => '已有文件正在拖出',
+      _ => '无法拖出文件，请打开所在文件夹后复制',
+    }, isWarning: result != 'copied');
+  }
+
+  Future<void> _handleFilesDropped(List<String> paths) async {
+    if (!mounted ||
+        _desktopPreview ||
+        paths.isEmpty ||
+        _fileDragOwner != null ||
+        _confirmingDisconnect ||
+        ModalRoute.isCurrentOf(context) == false) {
+      return;
+    }
+    final bridge = widget.bridge;
+    final session = bridge.state.session;
+    if (session.phase != YqSessionPhase.connected || session.pinAlert != null) {
       _showToast('请先建立远端连接后再拖拽传输文件', isWarning: true);
       return;
     }
@@ -523,17 +669,69 @@ class _StreamScreenState extends State<StreamScreen>
       _showToast('远端设备暂不支持文件传输', isWarning: true);
       return;
     }
-    final mountClipboard = _dropTarget == YqDropTarget.clipboard;
-    final res = widget.bridge.fileSend(paths, mountClipboard: mountClipboard);
+    if (!bridge.canTransferFiles) {
+      _showToast('请等待当前操作完成后再拖入文件', isWarning: true);
+      return;
+    }
+    var mountClipboard =
+        _dropTarget == YqDropTarget.clipboard && session.clipboardOn;
+    if (defaultTargetPlatform == TargetPlatform.windows) {
+      final peer = _desktopPeerTitle;
+      _fileDragOwner = bridge.fileSessionIdentity();
+      _releaseAllRemoteInput();
+      if (session.relativeMouse) _releaseCursorLockIfActive();
+      final dialog = _dropDialog = DialogRoute<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          scrollable: true,
+          title: Text('发送 ${paths.length} 项到远端'),
+          content: Text(
+            '接收设备　${peer.isEmpty ? '远端设备' : peer}\n'
+            '接收位置　远端接收目录\n'
+            '${mountClipboard ? '同时请求同步到远端剪贴板，不会自动粘贴。\n' : ''}'
+            '\n${paths.join('\n')}',
+          ),
+          actions: [
+            TextButton(
+              autofocus: true,
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('native_file_drop_confirm'),
+              onPressed: () {
+                if (ModalRoute.isCurrentOf(context) == true) {
+                  Navigator.pop(context, true);
+                }
+              },
+              child: const Text('确认发送'),
+            ),
+          ],
+        ),
+      );
+      final confirmed = await Navigator.of(context).push(dialog);
+      if (!mounted || _dropDialog != dialog) return;
+      _dropDialog = null;
+      final owner = _fileDragOwner;
+      _fileDragOwner = null;
+      if (confirmed != true ||
+          !bridge.canTransferFiles ||
+          owner != bridge.fileSessionIdentity()) {
+        return;
+      }
+      mountClipboard = mountClipboard && bridge.state.session.clipboardOn;
+    }
+    final res = bridge.fileSend(paths, mountClipboard: mountClipboard);
     if (res.ok) {
       if (_dropTarget == YqDropTarget.queue && !session.headlessFiles) {
         _setWorkbenchDrawer(_WorkbenchDrawer.files);
       }
       final msg = switch (_dropTarget) {
-        YqDropTarget.clipboard =>
-          '已添加 ${paths.length} 个文件到发送队列，完成后可在远端直接 Ctrl+V 粘贴',
-        YqDropTarget.downloads => '已添加 ${paths.length} 个文件直传远端下载目录',
-        YqDropTarget.queue => '已添加 ${paths.length} 个文件到文件传输队列',
+        YqDropTarget.clipboard when mountClipboard =>
+          '${paths.length} 项已排队，远端确认后可粘贴，不支持时保存到远端接收目录',
+        YqDropTarget.clipboard => '剪贴板同步已关闭，${paths.length} 项已排队发送到远端接收目录',
+        YqDropTarget.downloads ||
+        YqDropTarget.queue => '已添加 ${paths.length} 个文件到发送队列，目标为远端接收目录',
       };
       _showToast(
         msg,
@@ -544,6 +742,22 @@ class _StreamScreenState extends State<StreamScreen>
     } else {
       _showToast(
         res.message.isNotEmpty ? res.message : '拖拽发送文件失败',
+        isWarning: true,
+      );
+    }
+  }
+
+  void _submitFileTransfer(List<String> paths, {required bool pull}) {
+    if (!widget.bridge.canTransferFiles) {
+      _showToast('当前会话无法传输文件', isWarning: true);
+      return;
+    }
+    final result = pull
+        ? widget.bridge.filePull(paths)
+        : widget.bridge.fileSend(paths);
+    if (!result.ok) {
+      _showToast(
+        result.message.isEmpty ? '文件任务未提交' : result.message,
         isWarning: true,
       );
     }
@@ -564,6 +778,11 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_sessionWindow) _applyWindowLifecycle(state);
+  }
+
+  void _applyWindowLifecycle(AppLifecycleState state) {
+    if (!mounted) return;
     if (_desktopLifecycle) {
       // Desktop inactive means visible but unfocused, including file pickers.
       // Only hidden means all views disappeared. Visibility can return before
@@ -585,6 +804,7 @@ class _StreamScreenState extends State<StreamScreen>
       });
       _syncControlSurface();
       _syncImeConnection();
+      if (_sessionWindow && _foreground) _restoreCanvasFocusIfIdle();
     }
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
@@ -601,6 +821,8 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void dispose() {
+    _cancelFileDrag(widget.bridge);
+    _unbindWindowLifecycle(widget.bridge);
     _detachImeConnection(fromDispose: true);
     _canvasFocusNode.removeListener(_handleCanvasFocusChanged);
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
@@ -612,6 +834,7 @@ class _StreamScreenState extends State<StreamScreen>
     _dropSub?.cancel();
     _toastTimer?.cancel();
     _displayTimeout?.cancel();
+    _follow?.debounce?.cancel();
     _imeCompactTimer?.cancel();
     _releaseAllRemoteInput();
     unawaited(widget.bridge.unlockCursor());
@@ -621,6 +844,7 @@ class _StreamScreenState extends State<StreamScreen>
     if (_isBorderless) {
       unawaited(widget.bridge.videoTexture.setBorderless(false));
     }
+    _resetSessionWindow(widget);
     _releaseTexture();
     _canvasFocusNode.dispose();
     super.dispose();
@@ -651,7 +875,7 @@ class _StreamScreenState extends State<StreamScreen>
     widget.bridge,
     widget.bridge.state.connectionTrace?.attemptId,
     session.peerLabel,
-    session.displays.where((d) => d.active).firstOrNull?.idLabel,
+    session.activeDisplay?.idLabel,
   );
 
   void _setViewportScale(double scale, {bool nativePixels = false}) {
@@ -732,11 +956,13 @@ class _StreamScreenState extends State<StreamScreen>
   void _selectDisplay(Object id) {
     final state = widget.bridge.state;
     if (state.session.phase != YqSessionPhase.connected ||
+        _follow?.displayId.toString() == id.toString() ||
         state.session.pinAlert != null ||
         state.prompt != null ||
         (_desktopLifecycle && !_foreground)) {
       return;
     }
+    if (_follow != null) setState(_stopFollowing);
     final result = widget.bridge.selectDisplay(id);
     if (result.ok) {
       if (_displayRequest != null) setState(_clearDisplayRequest);
@@ -776,15 +1002,63 @@ class _StreamScreenState extends State<StreamScreen>
     widget.bridge.sendMouseButton(2, false, nx, ny);
   }
 
+  // Resolve a directory name once per peer, never on every video frame.
+  String get _desktopPeerTitle {
+    final state = widget.bridge.state;
+    final peer = state.session.peerLabel;
+    if (_titlePeer == peer) return _peerTitle;
+    _titlePeer = peer;
+    return _peerTitle = desktopPeerTitle(state);
+  }
+
+  void _resetSessionWindow(StreamScreen owner) {
+    if (_windowMode == null) return;
+    _windowMode = null;
+    _windowBarReady = false;
+    final channel = owner.bridge.videoTexture;
+    channel.onSessionClose = null;
+    // A detached HWND is destroyed. Resetting its chrome after teardown
+    // could instead resize the still-open devices window.
+    if (owner.onShowHome == null) unawaited(channel.setSessionWindow('home'));
+  }
+
+  Future<void> _syncSessionWindow(String mode) async {
+    _windowMode = mode;
+    final channel = widget.bridge.videoTexture;
+    channel.onSessionClose = _confirmDisconnect;
+    final ok = await channel.setSessionWindow(mode);
+    if (!mounted ||
+        _windowMode != mode ||
+        channel != widget.bridge.videoTexture) {
+      return;
+    }
+    final ready = mode == 'bar' && ok;
+    if (_windowBarReady != ready) {
+      setState(() => _windowBarReady = ready);
+    }
+  }
+
   Future<void> _confirmDisconnect() async {
     final session = widget.bridge.state.session;
-    if (session.phase == YqSessionPhase.connected ||
-        session.phase == YqSessionPhase.reconnecting) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (_) => YqDisconnectConfirmDialog(peerLabel: session.peerLabel),
-      );
-      if (confirmed != true || !mounted) return;
+    if (_confirmingDisconnect || !session.isActive) return;
+    _cancelFileDrag(widget.bridge);
+    if (session.isConnectedOrReconnecting) {
+      _confirmingDisconnect = true;
+      try {
+        if (session.relativeMouse) _releaseCursorLockIfActive();
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (_) =>
+              YqDisconnectConfirmDialog(peerLabel: _desktopPeerTitle),
+        );
+        if (confirmed != true ||
+            !mounted ||
+            !widget.bridge.state.session.isActive) {
+          return;
+        }
+      } finally {
+        _confirmingDisconnect = false;
+      }
     }
     _releaseAllRemoteInput();
     widget.bridge.disconnectSession();
@@ -819,6 +1093,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   bool _handleGlobalKeyEvent(KeyEvent event) {
+    if (!_acceptsWindowKeys()) return false;
     // Local Ctrl+Alt+M emergency hotkey unconditionally unlocks relative/game
     // mouse mode regardless of session phase, readOnly state, or overlay/drawer
     // text input focus.
@@ -887,6 +1162,20 @@ class _StreamScreenState extends State<StreamScreen>
 
   bool get _shouldAttachIme => _canForwardIme && _canvasFocusNode.hasFocus;
 
+  Future<void> _enableChineseIme() async {
+    // Closing the control menu returns focus to the canvas on the next frame.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || !_foreground || !_shouldAttachIme) return;
+    final enabled = await widget.bridge.videoTexture.enableChineseIme();
+    if (!mounted || !_shouldAttachIme) return;
+    _showToast(
+      enabled
+          ? '本机已切到中文输入，候选框位置根据最近一次点击估算'
+          : '请在主控电脑按 Win + 空格选择中文输入法，再按 Shift 切到「中」',
+      isWarning: !enabled,
+    );
+  }
+
   bool get _supportsSoftKeyboard =>
       !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.android ||
@@ -903,7 +1192,9 @@ class _StreamScreenState extends State<StreamScreen>
       if (_imeConnection == null || !_imeConnection!.attached) {
         _imeConnection = TextInput.attach(
           this,
-          const TextInputConfiguration(
+          TextInputConfiguration(
+            // Windows rejects the entire text client without its Flutter view.
+            viewId: View.of(context).viewId,
             inputType: TextInputType.text,
             autocorrect: false,
             enableSuggestions: false,
@@ -920,7 +1211,7 @@ class _StreamScreenState extends State<StreamScreen>
           ),
         );
         _resetImeEditingState();
-        _updateImeGeometry(_lastPointerLocalPos);
+        _updateImeGeometry();
         if (_isDesktopPlatform || _softKeyboardOpen) {
           // Enables Win32 IMM32/TSF (Microsoft Pinyin / Sogou) & macOS/Linux IME
           // on the desktop canvas without popping an on-screen touch keyboard.
@@ -928,7 +1219,7 @@ class _StreamScreenState extends State<StreamScreen>
         }
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
-            _updateImeGeometry(_lastPointerLocalPos);
+            _updateImeGeometry();
           }
         });
       }
@@ -939,6 +1230,7 @@ class _StreamScreenState extends State<StreamScreen>
 
   void _detachImeConnection({bool fromDispose = false}) {
     _imeCompactTimer?.cancel();
+    _recentHardwareChars.clear();
     _isImeComposing = false;
     if (_imeComposingText.isNotEmpty || _softKeyboardOpen) {
       _softKeyboardOpen = false;
@@ -979,13 +1271,40 @@ class _StreamScreenState extends State<StreamScreen>
     });
   }
 
-  void _updateImeGeometry(Offset localPos) {
-    _lastPointerLocalPos = localPos;
+  void _sendCanvasButton(int button, bool down, double nx, double ny) {
+    widget.bridge.sendMouseButton(button, down, nx, ny);
+    final session = widget.bridge.state.session;
+    if (!down ||
+        button != 1 ||
+        session.relativeMouse ||
+        !widget.bridge.canControlDesktop) {
+      return;
+    }
+    // Remote caret coordinates are not available. Estimate from the last
+    // primary click sent to this display, never from subsequent mouse hover.
+    _imeAnchor = (target: _pixelTarget(session), point: Offset(nx, ny));
+    _updateImeGeometry();
+    if (_imeComposingText.isNotEmpty) setState(() {});
+  }
+
+  Offset _imeLocalPoint(Size size) {
+    final anchor = _imeAnchor;
+    final session = widget.bridge.state.session;
+    if (anchor == null || anchor.target != _pixelTarget(session)) {
+      return size.center(Offset.zero);
+    }
+    final rect = _layoutFor(context, size, session).rect;
+    return rect.topLeft +
+        Offset(rect.width * anchor.point.dx, rect.height * anchor.point.dy);
+  }
+
+  void _updateImeGeometry() {
     final conn = _imeConnection;
     if (conn == null || !conn.attached || !mounted) return;
     final renderObj = _canvasFocusNode.context?.findRenderObject();
     if (renderObj is RenderBox && renderObj.hasSize) {
       final size = renderObj.size;
+      final localPos = _imeLocalPoint(size);
       final cx = localPos.dx.clamp(0.0, size.width);
       final cy = localPos.dy.clamp(0.0, size.height);
       final caret = Rect.fromLTWH(cx, cy, 1, 20);
@@ -1041,15 +1360,14 @@ class _StreamScreenState extends State<StreamScreen>
     _imeCompactTimer?.cancel();
 
     final wasComposing = _isImeComposing;
+    // Windows starts composition at [caret, caret] and ends it at [-1, -1].
     final composing =
-        value.composing.isValid &&
-        !value.composing.isCollapsed &&
-        value.composing.start >= 0 &&
-        value.composing.end <= value.text.length &&
-        value.composing.start < value.composing.end;
+        value.isComposingRangeValid &&
+        (!value.composing.isCollapsed ||
+            defaultTargetPlatform == TargetPlatform.windows);
     _isImeComposing = composing;
     if (!wasComposing && composing) {
-      _updateImeGeometry(_lastPointerLocalPos);
+      _updateImeGeometry();
       _releaseActiveNonModifierKeys();
     }
 
@@ -1115,12 +1433,13 @@ class _StreamScreenState extends State<StreamScreen>
       _scheduleIdleImeCompaction();
     }
 
-    if (committed.isEmpty) return;
-
-    // Deduplicate single characters already dispatched as hardware scancodes.
-    if (_consumeMatchingHardwareChar(committed, now)) {
-      return;
+    // A candidate may itself be Latin text identical to a recent key.
+    // Pending hardware echoes belong only to the pre-composition prefix.
+    if (!wasComposing && committed.isNotEmpty) {
+      committed = _stripHardwareEchoes(committed, now);
     }
+    if (composing) _recentHardwareChars.clear();
+    if (committed.isEmpty) return;
 
     if (committed == '\n' || committed == '\r\n') {
       final recentHwEnter =
@@ -1134,7 +1453,7 @@ class _StreamScreenState extends State<StreamScreen>
       return;
     }
 
-    widget.bridge.sendText(committed);
+    _sendInput(committed, shortcut: false);
     _keybarController.consumeLatchedModifiers();
   }
 
@@ -1305,6 +1624,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_acceptsWindowKeys()) return KeyEventResult.ignored;
     final session = widget.bridge.state.session;
     final hidUsage = event.physicalKey.usbHidUsage;
     if (event is KeyUpEvent && _imeSwallowedHidUsages.remove(hidUsage)) {
@@ -1352,6 +1672,13 @@ class _StreamScreenState extends State<StreamScreen>
       if (event is KeyDownEvent) {
         _releaseActiveNonModifierKeys();
         _imeSwallowedHidUsages.add(hidUsage);
+      }
+      // Action callbacks may arrive after Enter has committed the candidate.
+      if (_isImeComposing && mapped?.code == 0x1C) {
+        _lastHardwareEnterAt = DateTime.now();
+        if (defaultTargetPlatform == TargetPlatform.windows) {
+          return KeyEventResult.handled;
+        }
       }
       return KeyEventResult.ignored;
     }
@@ -1405,8 +1732,7 @@ class _StreamScreenState extends State<StreamScreen>
     final readOnlyDesktop =
         session.phase == YqSessionPhase.connected &&
         session.desktopReadOnly &&
-        !session.headlessFiles &&
-        !session.headlessTerminal;
+        !session.isHeadless;
     if (!readOnlyDesktop && _toastReadOnly) {
       _toastTimer?.cancel();
       _toastReadOnly = false;
@@ -1426,6 +1752,7 @@ class _StreamScreenState extends State<StreamScreen>
               notice.contains('仅观看') ||
               notice.contains('仅允许观看'));
       if (permissionNotice ||
+          notice.contains('远端接收目录') ||
           notice.contains('隐私屏') ||
           notice.contains('画质') ||
           notice.contains('虚拟') ||
@@ -1434,6 +1761,7 @@ class _StreamScreenState extends State<StreamScreen>
         final isWarning =
             permissionNotice ||
             notice.contains('未安装') ||
+            notice.contains('不可用') ||
             notice.contains('无法') ||
             notice.contains('失败') ||
             notice.contains('不支持') ||
@@ -1467,11 +1795,15 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _syncDisplayRequest(YqSessionState session) {
+    final follow = _follow;
+    if (follow != null) {
+      _syncFollow(follow, session);
+      return;
+    }
     final request = _displayRequest;
     if (request == null) return;
     if (session.phase != YqSessionPhase.connected ||
-        session.headlessFiles ||
-        session.headlessTerminal ||
+        session.isHeadless ||
         session.desktopReadOnly ||
         !session.virtualDisplaySupported ||
         (!session.remoteVddReady &&
@@ -1485,8 +1817,11 @@ class _StreamScreenState extends State<StreamScreen>
     final target = request.target;
     // Old peers have no request ID. Even a newer matching observation
     // must not signal success or advance the renderer's first-frame gate.
-    if (request.status != DisplayRequestStatus.waiting ||
+    if ((request.status != DisplayRequestStatus.waiting &&
+            request.status != DisplayRequestStatus.awaitingFrame &&
+            request.status != DisplayRequestStatus.frameTimedOut) ||
         report == null ||
+        report.requestId != 0 ||
         report.seq <= request.afterSeq ||
         report.width <= 0 ||
         report.height <= 0 ||
@@ -1495,13 +1830,228 @@ class _StreamScreenState extends State<StreamScreen>
             (report.width != target.width || report.height != target.height))) {
       return;
     }
-    _displayTimeout?.cancel();
-    _displayTimeout = null;
+    final ready = widget.bridge.hasDesktopFrame;
+    if (!ready && request.status == DisplayRequestStatus.frameTimedOut) return;
+    if (ready) {
+      _displayTimeout?.cancel();
+      _displayTimeout = null;
+    }
     _displayRequest = (
       target: target,
       afterSeq: request.afterSeq,
-      status: DisplayRequestStatus.observed,
+      status: ready
+          ? DisplayRequestStatus.observed
+          : DisplayRequestStatus.awaitingFrame,
     );
+  }
+
+  bool get _canStartFollowing =>
+      _foreground &&
+      !_desktopPreview &&
+      widget.bridge.hasDesktopFrame &&
+      widget.bridge.followDisplayId != null &&
+      (_displayRequest == null ||
+          _displayRequest!.status == DisplayRequestStatus.observed);
+
+  void _setFollowWindow(DisplayFollowMode fit) {
+    if (fit == DisplayFollowMode.off) {
+      setState(_stopFollowing);
+      return;
+    }
+    if (!_canStartFollowing || _follow?.fit == fit) return;
+    final session = widget.bridge.state.session;
+    if (fit == DisplayFollowMode.text) {
+      if (session.remoteDpiScale == null) return;
+      if (_viewportTarget != null) _setViewportScale(1);
+    }
+    setState(() {
+      _follow?.debounce?.cancel();
+      _clearDisplayRequest();
+      _follow = _WindowFollow(
+        _displayIdentity(session),
+        widget.bridge.followDisplayId!,
+        session.virtualDisplayMode,
+        session.displayReport.seq,
+        fit,
+      );
+    });
+  }
+
+  void _stopFollowing([String? reason]) {
+    if (_follow == null) return;
+    _follow!.debounce?.cancel();
+    _follow = null;
+    _clearDisplayRequest();
+    if (reason != null) {
+      _lastSeenNotice = widget.bridge.state.session.notice;
+      // Callers always invoke `_stopFollowing` inside `setState` or
+      // `didUpdateWidget`; mutate toast fields inline to avoid re-entrant `setState`.
+      _setToastFields('$reason。已停止跟随，请手动选择分辨率。', isWarning: true);
+    }
+  }
+
+  void _observeCanvas(_WindowFollow follow, Size size, double dpr) {
+    // Flutter already supplies logical pixels. Matching text size uses the
+    // remote DPI instead of the local one, never both. Pointer mapping stays
+    // relative to the actual video rectangle.
+    final scale = follow.fit == DisplayFollowMode.text
+        ? widget.bridge.state.session.remoteDpiScale
+        : dpr;
+    final next = _foreground && !size.isEmpty && size.isFinite && scale != null
+        ? _windowResolution(size, scale)
+        : null;
+    if (next == follow.canvas) return;
+    follow.canvas = next;
+    follow.debounce?.cancel();
+    follow.dirty = next != null;
+    if (next != null) {
+      follow.debounce = Timer(
+        const Duration(milliseconds: 300),
+        () => _sendFollow(follow),
+      );
+    }
+  }
+
+  void _sendFollow(_WindowFollow follow) {
+    final bridge = widget.bridge;
+    if (!mounted ||
+        follow != _follow ||
+        !_foreground ||
+        !follow.dirty ||
+        follow.requestId != null ||
+        !bridge.hasDesktopFrame) {
+      return;
+    }
+    final session = bridge.state.session;
+    if (follow.owner != _displayIdentity(session) ||
+        follow.mode != session.virtualDisplayMode ||
+        follow.displayId != bridge.followDisplayId ||
+        follow.reportSeq != session.displayReport.seq) {
+      setState(() => _stopFollowing('无法确认当前虚拟屏'));
+      return;
+    }
+    follow.dirty = false;
+    final (width, height) = follow.canvas!;
+    if ((width, height) == session.remoteDesktopSize) return;
+    if (follow.fit == DisplayFollowMode.text) {
+      final scale = session.remoteDpiScale;
+      if (scale == null ||
+          _windowResolution(_canvasSize, scale) != follow.canvas) {
+        return;
+      }
+      follow.requestedScale = scale;
+    }
+    final refreshHz = session.targetFps > 0 ? session.targetFps : 60;
+    if (_followSerial < session.displayReport.requestId) {
+      _followSerial = session.displayReport.requestId;
+    }
+    final id = ++_followSerial;
+    // A mock or a synchronous native refresh can notify during dispatch.
+    setState(() {
+      follow.requestId = id;
+      _displayRequest = (
+        target: (
+          mode: follow.mode,
+          width: width,
+          height: height,
+          refreshHz: refreshHz,
+        ),
+        afterSeq: follow.reportSeq,
+        status: DisplayRequestStatus.waiting,
+      );
+      _displayTimeout = Timer(const Duration(seconds: 5), () {
+        if (mounted && follow == _follow && follow.requestId == id) {
+          setState(() => _stopFollowing('等待远端回报或新画面超时'));
+        }
+      });
+    });
+    final result = bridge.resizeVirtualDisplay(
+      requestId: id,
+      displayId: follow.displayId,
+      width: width,
+      height: height,
+      refreshHz: refreshHz,
+    );
+    if (!result.ok && follow == _follow) {
+      setState(
+        () => _stopFollowing(result.message.isEmpty ? '请求未发送' : result.message),
+      );
+    }
+  }
+
+  void _syncFollow(_WindowFollow follow, YqSessionState session) {
+    if (follow.owner != _displayIdentity(session) ||
+        session.phase != YqSessionPhase.connected ||
+        session.desktopReadOnly ||
+        session.isHeadless) {
+      _stopFollowing();
+      return;
+    }
+    final report = session.displayReport;
+    final changed = report.seq != follow.reportSeq;
+    if (changed &&
+        (report.seq < follow.reportSeq ||
+            report.requestId != follow.requestId ||
+            report.displayId != follow.displayId)) {
+      _stopFollowing('无法关联远端回报');
+      return;
+    }
+    if (changed && !report.accepted) {
+      _stopFollowing('远端拒绝调整分辨率');
+      return;
+    }
+    if (follow.displayId != widget.bridge.followDisplayId ||
+        follow.mode != session.virtualDisplayMode) {
+      _stopFollowing('当前虚拟屏已不可用');
+      return;
+    }
+    if (changed) {
+      final target = _displayRequest!.target;
+      final ready = widget.bridge.hasDesktopFrame;
+      _displayRequest = (
+        target: target,
+        afterSeq: follow.reportSeq,
+        status: ready
+            ? DisplayRequestStatus.observed
+            : DisplayRequestStatus.awaitingFrame,
+      );
+      if (!ready) return;
+      _displayTimeout?.cancel();
+      _displayTimeout = null;
+      follow.reportSeq = report.seq;
+      follow.requestId = null;
+      if (follow.fit == DisplayFollowMode.text) {
+        final scale = session.remoteDpiScale;
+        if (scale == null) {
+          _stopFollowing('未能确认当前屏幕的系统缩放');
+          return;
+        }
+        // Windows can change DPI when the virtual mode changes. Allow one
+        // correction, but stop if two mode changes would chase each other.
+        if (scale == follow.requestedScale) {
+          follow.correctingCanvas = null;
+        } else if (follow.correctingCanvas == _canvasSize) {
+          _stopFollowing('远端系统缩放连续变化');
+          return;
+        } else {
+          follow.correctingCanvas = _canvasSize;
+        }
+      }
+      if ((report.width, report.height) == (target.width, target.height)) {
+        follow.fallbacks = 0;
+      } else if (++follow.fallbacks >= 2) {
+        _stopFollowing('远端连续两次改用其他分辨率');
+        return;
+      }
+    }
+    // Leave the listener before dispatching the latest stable size. A resize
+    // still being dragged keeps its original debounce deadline.
+    if (follow.dirty &&
+        follow.requestId == null &&
+        follow.debounce?.isActive != true &&
+        widget.bridge.hasDesktopFrame) {
+      follow.debounce = Timer(Duration.zero, () => _sendFollow(follow));
+    }
   }
 
   void _handleSelectVirtualDisplayMode(
@@ -1516,21 +2066,13 @@ class _StreamScreenState extends State<StreamScreen>
       return;
     }
     if (mode != YqVirtualDisplayMode.off && !session.remoteVddReady) {
-      _showToast(
-        mode == YqVirtualDisplayMode.extend
-            ? '被控端未安装虚拟显示器驱动（MttVDD），暂无法开启扩展副屏'
-            : '远端虚拟显示驱动未就绪，请先调整本地缩放。',
-        isWarning: true,
-      );
+      _showToast('被控端暂无可用虚拟屏，请在被控端设置中重新检测驱动。', isWarning: true);
       return;
     }
-    final physicalSize = _canvasSize * MediaQuery.devicePixelRatioOf(context);
-    final width =
-        resolution?.$1 ??
-        ((physicalSize.width + 1e-6).floor() & ~1).clamp(640, 3840);
-    final height =
-        resolution?.$2 ??
-        ((physicalSize.height + 1e-6).floor() & ~1).clamp(480, 2160);
+    if (_follow != null) setState(_stopFollowing);
+    final (width, height) =
+        resolution ??
+        _windowResolution(_canvasSize, MediaQuery.devicePixelRatioOf(context));
     final refreshHz = session.targetFps > 0 ? session.targetFps : 60;
     final target = (
       mode: mode,
@@ -1540,7 +2082,8 @@ class _StreamScreenState extends State<StreamScreen>
     );
     final pending = _displayRequest;
     if (pending != null &&
-        pending.status == DisplayRequestStatus.waiting &&
+        (pending.status == DisplayRequestStatus.waiting ||
+            pending.status == DisplayRequestStatus.awaitingFrame) &&
         (pending.target == target ||
             (mode == YqVirtualDisplayMode.off &&
                 pending.target.mode == mode))) {
@@ -1575,7 +2118,10 @@ class _StreamScreenState extends State<StreamScreen>
           _displayRequest = (
             target: target,
             afterSeq: afterSeq,
-            status: DisplayRequestStatus.timedOut,
+            status:
+                _displayRequest?.status == DisplayRequestStatus.awaitingFrame
+                ? DisplayRequestStatus.frameTimedOut
+                : DisplayRequestStatus.timedOut,
           );
           _displayTimeout = null;
         });
@@ -1636,6 +2182,10 @@ class _StreamScreenState extends State<StreamScreen>
         return false;
       }
     }
+    return _sendInput(value, shortcut: shortcut);
+  }
+
+  bool _sendInput(String value, {required bool shortcut}) {
     final result = shortcut
         ? widget.bridge.sendShortcut(value)
         : widget.bridge.sendText(value);
@@ -1651,10 +2201,12 @@ class _StreamScreenState extends State<StreamScreen>
   void _restoreCanvasFocusIfIdle() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _hudTextFocused || _hasInputOverlay) return;
+      if (_sessionWindow &&
+          (!_foreground || ModalRoute.isCurrentOf(context) == false)) {
+        return;
+      }
       final session = widget.bridge.state.session;
-      if (session.phase != YqSessionPhase.connected ||
-          session.headlessTerminal ||
-          session.headlessFiles) {
+      if (session.phase != YqSessionPhase.connected || session.isHeadless) {
         return;
       }
       if (!_canvasFocusNode.hasFocus) {
@@ -1665,11 +2217,13 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _openDesktopPreview() {
+    _cancelFileDrag(widget.bridge);
     _releaseAllRemoteInput();
     _releaseCursorLockIfActive();
     _detachImeConnection();
     _canvasFocusNode.unfocus();
     setState(() {
+      _stopFollowing();
       _desktopPreview = true;
       widget.bridge.setControlSurfaceMounted(false);
       _hadControl = false;
@@ -1685,6 +2239,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _setWorkbenchDrawer(_WorkbenchDrawer? target) {
+    if (target != _WorkbenchDrawer.files) _cancelFileDrag(widget.bridge);
     if (target != null) {
       _releaseAllRemoteInput();
       _releaseCursorLockIfActive();
@@ -1855,8 +2410,33 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   Widget build(BuildContext context) {
+    final screen = _buildStream(context);
+    if (!_sessionWindow) return screen;
+    // Keep the view and native texture alive while the user works in the
+    // devices window. Neither HUD actions nor the canvas may claim its keys.
+    return ExcludeFocus(excluding: !_foreground, child: screen);
+  }
+
+  Widget _buildStream(BuildContext context) {
     _syncMacCanvas();
     final session = widget.bridge.state.session;
+    final window = MediaQuery.sizeOf(context);
+    final isNarrow = window.width < 760.0;
+    final showBar =
+        _desktopLifecycle &&
+        !isNarrow &&
+        window.height >= 440 &&
+        !_desktopPreview &&
+        !session.isHeadless &&
+        !_isFullscreen &&
+        !_isBorderless &&
+        !session.relativeMouse &&
+        session.isConnectedOrReconnecting;
+    final mode = showBar ? 'bar' : 'session';
+    if (defaultTargetPlatform == TargetPlatform.windows &&
+        _windowMode != mode) {
+      unawaited(_syncSessionWindow(mode));
+    }
     if (session.phase == YqSessionPhase.error) {
       return SessionRepair(
         key: ValueKey(widget.bridge.state.connectionTrace?.attemptId),
@@ -1870,8 +2450,7 @@ class _StreamScreenState extends State<StreamScreen>
         session.phase == YqSessionPhase.connected &&
         session.pinAlert == null &&
         widget.bridge.state.prompt == null &&
-        !session.headlessTerminal &&
-        !session.headlessFiles) {
+        !session.isHeadless) {
       return LiveDeviceOverview(
         session: session,
         textureId: _textureId,
@@ -1892,26 +2471,15 @@ class _StreamScreenState extends State<StreamScreen>
     }
     _syncNoticeToast(session);
     _syncRemoteCursorLockHint(session);
-    final window = MediaQuery.sizeOf(context);
-    final isNarrow = window.width < 760.0;
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final showBar =
-        _desktopLifecycle &&
-        !isNarrow &&
-        window.height >= 440 &&
-        !_isFullscreen &&
-        !_isBorderless &&
-        !session.relativeMouse &&
-        (session.phase == YqSessionPhase.connected ||
-            session.phase == YqSessionPhase.reconnecting);
     // Keep the start of the video on a physical pixel at fractional DPI.
     final barHeight = showBar ? (48 * dpr).round() / dpr : 0.0;
-    final canvas = Size(window.width, window.height - barHeight);
-    final region = ViewportRegion(
+    late final canvas = Size(window.width, window.height - barHeight);
+    late final region = ViewportRegion(
       canvas,
       _layoutFor(context, canvas, session).rect,
     );
-    final showNavigator =
+    late final showNavigator =
         _desktopLifecycle &&
         _foreground &&
         !_hasInputOverlay &&
@@ -1923,9 +2491,7 @@ class _StreamScreenState extends State<StreamScreen>
         ? _toggleSoftKeyboard
         : null;
 
-    if (session.headlessTerminal &&
-        (session.phase == YqSessionPhase.connected ||
-            session.phase == YqSessionPhase.reconnecting)) {
+    if (session.headlessTerminal && session.isConnectedOrReconnecting) {
       return Scaffold(
         backgroundColor: YqTheme.uuDeepSurface,
         body: Stack(
@@ -1954,17 +2520,17 @@ class _StreamScreenState extends State<StreamScreen>
       );
     }
 
-    if (session.headlessFiles &&
-        (session.phase == YqSessionPhase.connected ||
-            session.phase == YqSessionPhase.reconnecting)) {
+    if (session.headlessFiles && session.isConnectedOrReconnecting) {
       return Scaffold(
-        backgroundColor: YqTheme.uuDeepSurface,
+        backgroundColor: YqTheme.paletteOf(context).canvasBg,
         body: Stack(
           fit: StackFit.expand,
           children: [
             YqFileTransferDrawer(
               fullScreen: true,
               session: session,
+              fileSessionIdentity: widget.bridge.fileSessionIdentity,
+              onDragFile: _dragFile,
               onClose: () {},
               onPickAndSendFiles: () => unawaited(_pickAndSendFiles()),
               onOpenLocation: widget.bridge.fileOpenLocation,
@@ -1973,8 +2539,8 @@ class _StreamScreenState extends State<StreamScreen>
               onBrowseRemote: widget.bridge.fileBrowseRemote,
               onBackRemote: widget.bridge.fileBackRemote,
               onMkdirRemote: widget.bridge.fileMkdirRemote,
-              onSendFiles: widget.bridge.fileSend,
-              onPullFiles: widget.bridge.filePull,
+              onSendFiles: (paths) => _submitFileTransfer(paths, pull: false),
+              onPullFiles: (paths) => _submitFileTransfer(paths, pull: true),
               onCancelTransfer: widget.bridge.fileCancel,
               onPauseTransfer: widget.bridge.filePause,
               onResumeTransfer: widget.bridge.fileResume,
@@ -2071,6 +2637,7 @@ class _StreamScreenState extends State<StreamScreen>
             YqConnectTransitionOverlay(
               session: session,
               onCancel: widget.bridge.disconnectSession,
+              acceptsWindowKeys: _acceptsWindowKeys,
             ),
           if (session.phase == YqSessionPhase.reconnecting)
             _buildReconnectingOverlay(session),
@@ -2116,6 +2683,7 @@ class _StreamScreenState extends State<StreamScreen>
                 right: 14,
                 bottom: 106,
                 child: ViewportMinimap(
+                  key: _minimapKey,
                   region: region,
                   onPan: (pan) => setState(() => _viewportPan = pan),
                   onStep: _panViewport,
@@ -2136,8 +2704,7 @@ class _StreamScreenState extends State<StreamScreen>
             ),
           ],
           ..._sessionNotices(session, topInset: barHeight),
-          if (session.phase == YqSessionPhase.connected ||
-              session.phase == YqSessionPhase.reconnecting)
+          if (session.isConnectedOrReconnecting)
             IgnorePointer(
               key: const Key('stream_hud_ignore_pointer'),
               ignoring: session.relativeMouse,
@@ -2150,8 +2717,27 @@ class _StreamScreenState extends State<StreamScreen>
                     ? session.copyWith(frameSeq: 0)
                     : session,
                 displayRequest: _displayRequest,
+                followWindow: _follow?.fit ?? DisplayFollowMode.off,
+                onFollowWindow: _follow != null || _canStartFollowing
+                    ? _setFollowWindow
+                    : null,
                 desktopBarHeight: barHeight,
+                peerTitle: showBar ? _desktopPeerTitle : session.peerLabel,
+                onShowHome: widget.onShowHome,
+                onWindowAction: _windowBarReady
+                    ? widget.bridge.videoTexture.sessionWindowAction
+                    : null,
                 attemptId: widget.bridge.state.connectionTrace?.attemptId,
+                onInputFeedback:
+                    _foreground &&
+                        !_hasWorkbenchOverlay &&
+                        !session.desktopReadOnly &&
+                        session.pinAlert == null &&
+                        widget.bridge.state.prompt == null &&
+                        widget.bridge.hasDesktopFrame &&
+                        ModalRoute.isCurrentOf(context) != false
+                    ? widget.bridge.setInputFeedback
+                    : null,
                 onDesktopPreview: session.phase == YqSessionPhase.connected
                     ? _openDesktopPreview
                     : null,
@@ -2251,6 +2837,10 @@ class _StreamScreenState extends State<StreamScreen>
                   );
                 },
                 onToggleVirtualKeybar: _toggleVirtualKeybar,
+                onEnableChineseIme:
+                    defaultTargetPlatform == TargetPlatform.windows
+                    ? _enableChineseIme
+                    : null,
                 onToggleMacKeySwap: (enabled) =>
                     _handleToggleMacKeySwap(enabled, showToast: true),
                 onToggleGamepadOverlay: _toggleGamepadOverlay,
@@ -2309,11 +2899,9 @@ class _StreamScreenState extends State<StreamScreen>
               onClose: () => setState(() => _isKeybarOpen = false),
             ),
           _buildAnimatedWorkbenchDrawer(context, session),
-          if (_isMacroRecorderOpen &&
-              (session.phase == YqSessionPhase.connected ||
-                  session.phase == YqSessionPhase.reconnecting))
+          if (_isMacroRecorderOpen && session.isConnectedOrReconnecting)
             ColoredBox(
-              color: const Color(0x8815191F),
+              color: Colors.black45,
               child: YqMacroRecorderDialog(
                 session: session,
                 macros: widget.bridge.state.shortcutMacros,
@@ -2348,9 +2936,6 @@ class _StreamScreenState extends State<StreamScreen>
     BuildContext context,
     YqSessionState session,
   ) {
-    final canShowDrawer =
-        session.phase == YqSessionPhase.connected ||
-        session.phase == YqSessionPhase.reconnecting;
     final disableAnimations =
         MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     final isDesktopDrawer = MediaQuery.sizeOf(context).width >= 600.0;
@@ -2359,14 +2944,17 @@ class _StreamScreenState extends State<StreamScreen>
       key: ValueKey<String>('workbench_drawer_none'),
     );
 
-    if (canShowDrawer) {
+    if (session.isConnectedOrReconnecting) {
       if (_isFileDrawerOpen) {
         activeDrawer = KeyedSubtree(
           key: const ValueKey<String>('workbench_drawer_files'),
           child: YqFileTransferDrawer(
             key: const Key('file_transfer_drawer'),
             session: session,
+            fileSessionIdentity: widget.bridge.fileSessionIdentity,
+            onDragFile: _dragFile,
             onClose: () {
+              _cancelFileDrag(widget.bridge);
               setState(() {
                 _isFileDrawerOpen = false;
                 _hudTextFocused = false;
@@ -2380,8 +2968,8 @@ class _StreamScreenState extends State<StreamScreen>
             onBrowseRemote: widget.bridge.fileBrowseRemote,
             onBackRemote: widget.bridge.fileBackRemote,
             onMkdirRemote: widget.bridge.fileMkdirRemote,
-            onSendFiles: widget.bridge.fileSend,
-            onPullFiles: widget.bridge.filePull,
+            onSendFiles: (paths) => _submitFileTransfer(paths, pull: false),
+            onPullFiles: (paths) => _submitFileTransfer(paths, pull: true),
             onCancelTransfer: widget.bridge.fileCancel,
             onPauseTransfer: widget.bridge.filePause,
             onResumeTransfer: widget.bridge.fileResume,
@@ -2482,7 +3070,7 @@ class _StreamScreenState extends State<StreamScreen>
           _RouteNotice(
             key: ObjectKey(widget.bridge),
             route: session.activeRoute,
-            firstFrame: session.headlessFiles || session.headlessTerminal
+            firstFrame: session.isHeadless
                 ? null
                 : widget.bridge.state.connectionTrace?.firstFrameSubmitted,
             aboveToast: _toastMessage != null && !_toastReadOnly,
@@ -2492,6 +3080,7 @@ class _StreamScreenState extends State<StreamScreen>
       ];
 
   Widget _buildToastBanner(double topInset) {
+    final p = YqTheme.paletteOf(context);
     final bottomInset = MediaQuery.sizeOf(context).width < 600.0 ? 64.0 : 24.0;
     return Align(
       alignment: _toastReadOnly ? Alignment.topCenter : Alignment.bottomCenter,
@@ -2506,22 +3095,16 @@ class _StreamScreenState extends State<StreamScreen>
         ),
         child: Material(
           key: const Key('stream_toast_banner'),
-          color: _toastIsWarning
-              ? const Color(0xF039332A)
-              : const Color(0xF01B2027),
-          borderRadius: BorderRadius.circular(12),
-          elevation: 12,
-          child: Container(
+          color: p.cardBg,
+          surfaceTintColor: Colors.transparent,
+          shadowColor: p.cardShadow,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: BorderSide(color: _toastIsWarning ? p.warnBorder : p.border),
+          ),
+          elevation: 6,
+          child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: _toastIsWarning
-                    ? const Color(0xFFD1AB73)
-                    : YqTheme.primary,
-                width: 1.2,
-              ),
-            ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -2530,16 +3113,14 @@ class _StreamScreenState extends State<StreamScreen>
                       ? Icons.warning_amber_rounded
                       : Icons.check_circle_outline_rounded,
                   size: 17,
-                  color: _toastIsWarning
-                      ? YqPalette.dark.warnFg
-                      : YqTheme.primaryHover,
+                  color: _toastIsWarning ? p.warnFg : p.okFg,
                 ),
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
                     _toastMessage ?? '',
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: p.textPrimary,
                       fontSize: 12.5,
                       fontWeight: FontWeight.w600,
                     ),
@@ -2550,7 +3131,7 @@ class _StreamScreenState extends State<StreamScreen>
                   TextButton(
                     key: const Key('stream_toast_open_files_btn'),
                     style: TextButton.styleFrom(
-                      foregroundColor: YqPalette.dark.navActiveFg,
+                      foregroundColor: p.infoFg,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
                         vertical: 4,
@@ -2569,12 +3150,12 @@ class _StreamScreenState extends State<StreamScreen>
                 InkWell(
                   borderRadius: BorderRadius.circular(6),
                   onTap: () => setState(() => _toastMessage = null),
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
+                  child: Padding(
+                    padding: const EdgeInsets.all(2),
                     child: Icon(
                       Icons.close_rounded,
                       size: 15,
-                      color: Color(0xFFB1BDCC),
+                      color: p.textSecondary,
                     ),
                   ),
                 ),
@@ -2594,31 +3175,14 @@ class _StreamScreenState extends State<StreamScreen>
     final isConfirm = sync.isConfirm;
     final isSyncing = sync.isSyncing;
 
-    final surfaceColor = isError
-        ? const Color(0xCC402B30)
+    final p = YqTheme.paletteOf(context);
+    final (borderColor, accentColor) = isError
+        ? (p.errorBorder, p.errorFg)
         : isConfirm
-        ? const Color(0xCC39332A)
-        : isVirtualReady
-        ? const Color(0xCC203732)
-        : const Color(0xDC1B2027);
-    final borderColor = isError
-        ? const Color(0xFFA65F63)
-        : isConfirm
-        ? const Color(0xFFD1AB73)
-        : isVirtualReady
-        ? YqTheme.emerald
-        : isReady
-        ? YqTheme.emerald
-        : YqTheme.primary;
-    final accentColor = isError
-        ? YqPalette.dark.errorFg
-        : isConfirm
-        ? YqPalette.dark.warnFg
-        : isVirtualReady
-        ? YqTheme.emeraldBright
-        : isReady
-        ? YqTheme.emeraldBright
-        : YqTheme.primaryHover;
+        ? (p.warnBorder, p.warnFg)
+        : isVirtualReady || isReady
+        ? (p.okBorder, p.okFg)
+        : (p.infoBorder, p.infoFg);
 
     final headline = _clipboardSyncHeadline(sync);
     final subline = _clipboardSyncSubline(sync);
@@ -2633,8 +3197,7 @@ class _StreamScreenState extends State<StreamScreen>
         : '同步到远端剪贴板';
     final hasTopWorkbenchOrHud =
         (!session.headlessTerminal || session.headlessFiles) &&
-        (session.phase == YqSessionPhase.connected ||
-            session.phase == YqSessionPhase.reconnecting);
+        session.isConnectedOrReconnecting;
 
     return SafeArea(
       bottom: false,
@@ -2666,9 +3229,7 @@ class _StreamScreenState extends State<StreamScreen>
                           child: Icon(
                             Icons.close_rounded,
                             size: 16,
-                            color: isError
-                                ? YqPalette.dark.errorFg
-                                : YqPalette.dark.textSecondary,
+                            color: isError ? p.errorFg : p.textSecondary,
                           ),
                         ),
                       )
@@ -2678,20 +3239,17 @@ class _StreamScreenState extends State<StreamScreen>
                     ? FilledButton.tonal(
                         key: const Key('clipboard_sync_confirm_btn'),
                         style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0x33D1AB73),
-                          foregroundColor: YqPalette.dark.warnFg,
+                          backgroundColor: YqTheme.actionFill,
+                          foregroundColor: Colors.white,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 11,
                             vertical: 6,
                           ),
-                          minimumSize: Size.zero,
+                          minimumSize: const Size(0, 30),
+                          visualDensity: VisualDensity.standard,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(999),
-                            side: const BorderSide(
-                              color: Color(0x88D1AB73),
-                              width: 1,
-                            ),
+                            borderRadius: BorderRadius.circular(7),
                           ),
                         ),
                         onPressed: () => widget.bridge.clipboardConfirmSync(),
@@ -2709,16 +3267,17 @@ class _StreamScreenState extends State<StreamScreen>
                     ? TextButton(
                         key: const Key('clipboard_sync_cancel_btn'),
                         style: TextButton.styleFrom(
-                          foregroundColor: const Color(0xFFCDD6E2),
-                          backgroundColor: const Color(0x26B1BDCC),
+                          foregroundColor: p.textPrimary,
+                          backgroundColor: p.cardSubtleBg,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
                           ),
-                          minimumSize: Size.zero,
+                          minimumSize: const Size(0, 30),
+                          visualDensity: VisualDensity.standard,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(999),
+                            borderRadius: BorderRadius.circular(7),
                           ),
                         ),
                         onPressed: () => widget.bridge.clipboardCancelSync(),
@@ -2736,20 +3295,17 @@ class _StreamScreenState extends State<StreamScreen>
                     ? FilledButton.tonalIcon(
                         key: const Key('clipboard_sync_resumable_pull_btn'),
                         style: FilledButton.styleFrom(
-                          backgroundColor: YqPalette.dark.navActiveBg,
-                          foregroundColor: YqPalette.dark.navActiveFg,
+                          backgroundColor: p.infoBg,
+                          foregroundColor: p.infoFg,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
                           ),
-                          minimumSize: Size.zero,
+                          minimumSize: const Size(0, 30),
+                          visualDensity: VisualDensity.standard,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(999),
-                            side: const BorderSide(
-                              color: Color(0x99476997),
-                              width: 1,
-                            ),
+                            borderRadius: BorderRadius.circular(7),
                           ),
                         ),
                         onPressed: () => widget.bridge.clipboardPullResumable(),
@@ -2768,20 +3324,17 @@ class _StreamScreenState extends State<StreamScreen>
                     ? TextButton.icon(
                         key: const Key('clipboard_sync_open_loc_btn'),
                         style: TextButton.styleFrom(
-                          foregroundColor: YqTheme.emeraldBright,
-                          backgroundColor: const Color(0x2265A795),
+                          foregroundColor: p.okFg,
+                          backgroundColor: p.okBg,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
                           ),
-                          minimumSize: Size.zero,
+                          minimumSize: const Size(0, 30),
+                          visualDensity: VisualDensity.standard,
                           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(999),
-                            side: const BorderSide(
-                              color: Color(0x6665A795),
-                              width: 1,
-                            ),
+                            borderRadius: BorderRadius.circular(7),
                           ),
                         ),
                         onPressed: () =>
@@ -2806,7 +3359,7 @@ class _StreamScreenState extends State<StreamScreen>
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: isError ? const Color(0xFFEDB9B9) : Colors.white,
+                        color: isError ? p.errorFg : p.textPrimary,
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
                         height: 1.3,
@@ -2819,8 +3372,8 @@ class _StreamScreenState extends State<StreamScreen>
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: YqTheme.monoStyle(
-                          color: YqPalette.dark.textSecondary,
-                          fontSize: 10.8,
+                          color: p.textSecondary,
+                          fontSize: 11.5,
                           fontWeight: FontWeight.w500,
                         ),
                       ),
@@ -2838,99 +3391,70 @@ class _StreamScreenState extends State<StreamScreen>
                 final showWrappedSecondary =
                     secondaryActions.isNotEmpty && !showInlineSecondary;
 
-                return DecoratedBox(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
-                    boxShadow: const [
-                      BoxShadow(
-                        color: Color(0x78000000),
-                        blurRadius: 22,
-                        offset: Offset(0, 8),
-                      ),
-                    ],
+                return Material(
+                  key: const Key('clipboard_sync_capsule'),
+                  color: p.cardBg,
+                  surfaceTintColor: Colors.transparent,
+                  shadowColor: p.cardShadow,
+                  elevation: 6,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    side: BorderSide(color: borderColor),
                   ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                      child: Material(
-                        key: const Key('clipboard_sync_capsule'),
-                        color: surfaceColor,
-                        borderRadius: BorderRadius.circular(14),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 13,
-                            vertical: 9,
-                          ),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: borderColor.withValues(alpha: 0.72),
-                              width: 1.0,
-                            ),
-                            gradient: LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                Colors.white.withValues(alpha: 0.08),
-                                Colors.transparent,
-                              ],
-                            ),
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  leading,
-                                  const SizedBox(width: 10),
-                                  Expanded(child: textColumn),
-                                  if (showInlineSecondary) ...[
-                                    const SizedBox(width: 8),
-                                    secondaryActions.first,
-                                  ],
-                                  if (cancelBtn != null) ...[
-                                    const SizedBox(width: 8),
-                                    cancelBtn,
-                                  ],
-                                  if (dismissBtn != null) ...[
-                                    const SizedBox(width: 4),
-                                    dismissBtn,
-                                  ],
-                                ],
-                              ),
-                              if (showWrappedSecondary) ...[
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  alignment: WrapAlignment.end,
-                                  spacing: 8,
-                                  runSpacing: 6,
-                                  children: secondaryActions,
-                                ),
-                              ],
-                              if (isSyncing) ...[
-                                const SizedBox(height: 7),
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(999),
-                                  child: LinearProgressIndicator(
-                                    key: const Key(
-                                      'clipboard_sync_progress_bar',
-                                    ),
-                                    value: sync.progress.clamp(0.0, 1.0),
-                                    minHeight: 3.5,
-                                    backgroundColor: YqPalette.dark.cardHoverBg,
-                                    valueColor: AlwaysStoppedAnimation<Color>(
-                                      accentColor,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 13,
+                      vertical: 9,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            leading,
+                            const SizedBox(width: 10),
+                            Expanded(child: textColumn),
+                            if (showInlineSecondary) ...[
+                              const SizedBox(width: 8),
+                              secondaryActions.first,
                             ],
-                          ),
+                            if (cancelBtn != null) ...[
+                              const SizedBox(width: 8),
+                              cancelBtn,
+                            ],
+                            if (dismissBtn != null) ...[
+                              const SizedBox(width: 4),
+                              dismissBtn,
+                            ],
+                          ],
                         ),
-                      ),
+                        if (showWrappedSecondary) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            alignment: WrapAlignment.end,
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: secondaryActions,
+                          ),
+                        ],
+                        if (isSyncing) ...[
+                          const SizedBox(height: 7),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(999),
+                            child: LinearProgressIndicator(
+                              key: const Key('clipboard_sync_progress_bar'),
+                              value: sync.progress.clamp(0.0, 1.0),
+                              minHeight: 3.5,
+                              backgroundColor: p.cardHoverBg,
+                              valueColor: AlwaysStoppedAnimation<Color>(
+                                accentColor,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 );
@@ -2959,7 +3483,7 @@ class _StreamScreenState extends State<StreamScreen>
             CircularProgressIndicator(
               value: ringValue,
               strokeWidth: 2.2,
-              backgroundColor: const Color(0x33476997),
+              backgroundColor: accentColor.withAlpha(36),
               valueColor: AlwaysStoppedAnimation<Color>(accentColor),
             ),
             Icon(
@@ -3154,6 +3678,8 @@ class _StreamScreenState extends State<StreamScreen>
     // not reconstruct the focus, pointer and texture subtree on each tick.
     final inputs = (
       widget.bridge,
+      _foreground ? _follow : null,
+      _follow?.fit == DisplayFollowMode.text ? session.remoteDpiScale : null,
       widget.bridge.nativeRawMouseActive,
       widget.bridge.canControlDesktop,
       _textureId,
@@ -3177,8 +3703,20 @@ class _StreamScreenState extends State<StreamScreen>
         // Keep responding to window resizes without retaining an old snapshot.
         final session = widget.bridge.state.session;
         final canvasSize = Size(constraints.maxWidth, constraints.maxHeight);
+        if (_follow != null) {
+          _observeCanvas(
+            _follow!,
+            canvasSize,
+            MediaQuery.devicePixelRatioOf(context),
+          );
+        }
         final layout = _layoutFor(context, canvasSize, session);
         final videoRect = layout.rect;
+        if (_isImeComposing) {
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _updateImeGeometry(),
+          );
+        }
         final surface =
             _textureId != null &&
                 session.width > 0 &&
@@ -3207,17 +3745,22 @@ class _StreamScreenState extends State<StreamScreen>
             videoRect: videoRect,
             canvasSize: canvasSize,
             onRequestCanvasFocus: () {
+              // The monitor alone leaves the canvas exposed. Keep keyboard
+              // focus in the panel until the user clicks the remote desktop.
+              if (_desktopLifecycle && _hudExpanded) {
+                setState(() => _hudExpanded = false);
+              }
               if (!_canvasFocusNode.hasFocus) {
                 _canvasFocusNode.requestFocus();
               }
             },
             onMouseMove: widget.bridge.sendMouseMove,
             onMouseRel: widget.bridge.sendMouseRel,
-            onMouseButton: widget.bridge.sendMouseButton,
+            onMouseButton: _sendCanvasButton,
             onWheel: widget.bridge.sendWheel,
             onReleaseAll: widget.bridge.releaseAllInput,
             onLocalPointerUpdate: (pos) => _lastPointerLocalPos = pos,
-            onLocalPointerDown: _updateImeGeometry,
+            localDragActive: () => _minimapKey.currentState?.dragging ?? false,
             child: ClipRect(
               child: Stack(
                 clipBehavior: Clip.hardEdge,
@@ -3235,11 +3778,7 @@ class _StreamScreenState extends State<StreamScreen>
   Widget _buildFallbackSurface(YqSessionState session) {
     return Container(
       decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [YqTheme.uuDeepSurface, YqTheme.uuPanelSurface],
-        ),
+        color: YqTheme.uuDeepSurface,
         border: Border.all(color: YqPalette.dark.border),
       ),
       child: Center(
@@ -3269,7 +3808,10 @@ class _StreamScreenState extends State<StreamScreen>
                   : _textureId == null
                   ? '等待 DXGI 硬件纹理就绪（当前为离线/软件占位画布）'
                   : '已挂载零拷贝 DXGI 纹理 #$_textureId，等待首帧渲染...',
-              style: const TextStyle(color: Color(0xFFB1BDCC), fontSize: 12.5),
+              style: TextStyle(
+                color: YqPalette.dark.textSecondary,
+                fontSize: 12.5,
+              ),
             ),
           ],
         ),
@@ -3278,10 +3820,12 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   Widget _buildImePreeditOverlay(Size size, double barHeight) {
+    final p = YqTheme.paletteOf(context);
     final maxLeft = (size.width - 220.0).clamp(12.0, 99999.0);
     final maxTop = (size.height - 56.0).clamp(12.0, 99999.0);
-    final left = (_lastPointerLocalPos.dx + 8.0).clamp(12.0, maxLeft);
-    final top = (_lastPointerLocalPos.dy - 36.0).clamp(12.0, maxTop);
+    final point = _imeLocalPoint(size);
+    final left = (point.dx + 8.0).clamp(12.0, maxLeft);
+    final top = (point.dy - 36.0).clamp(12.0, maxTop);
 
     return Positioned(
       left: left,
@@ -3292,14 +3836,14 @@ class _StreamScreenState extends State<StreamScreen>
           constraints: const BoxConstraints(maxWidth: 260),
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
           decoration: BoxDecoration(
-            color: const Color(0xEE1B2027),
+            color: p.cardBg,
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: YqTheme.primary, width: 1.2),
-            boxShadow: const [
+            border: Border.all(color: p.infoBorder),
+            boxShadow: [
               BoxShadow(
-                color: Color(0x66000000),
+                color: p.cardShadow,
                 blurRadius: 12,
-                offset: Offset(0, 4),
+                offset: const Offset(0, 4),
               ),
             ],
           ),
@@ -3309,13 +3853,13 @@ class _StreamScreenState extends State<StreamScreen>
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                 decoration: BoxDecoration(
-                  color: const Color(0x33476997),
+                  color: p.infoBg,
                   borderRadius: BorderRadius.circular(4),
                 ),
-                child: const Text(
+                child: Text(
                   '拼',
                   style: TextStyle(
-                    color: YqTheme.primaryHover,
+                    color: p.infoFg,
                     fontSize: 10.5,
                     fontWeight: FontWeight.w800,
                   ),
@@ -3327,12 +3871,12 @@ class _StreamScreenState extends State<StreamScreen>
                   _imeComposingText,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Color(0xFFE9EEF5),
+                  style: TextStyle(
+                    color: p.textPrimary,
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
                     decoration: TextDecoration.underline,
-                    decorationColor: YqTheme.primary,
+                    decorationColor: p.infoFg,
                   ),
                 ),
               ),
@@ -3344,7 +3888,8 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   Widget _buildReconnectingOverlay(YqSessionState session) {
-    final routeColor = session.activeRoute.badgeColor;
+    final p = YqTheme.paletteOf(context);
+    final routeColor = session.activeRoute.badgeColorFor(p);
     return Align(
       alignment: Alignment.bottomCenter,
       child: Padding(
@@ -3353,31 +3898,29 @@ class _StreamScreenState extends State<StreamScreen>
           key: const Key('reconnecting_banner'),
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
           decoration: BoxDecoration(
-            color: const Color(0xEC212730),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFFD1AB73), width: 1.2),
-            boxShadow: const [
-              BoxShadow(color: Color(0x66000000), blurRadius: 16),
-            ],
+            color: p.cardBg,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: p.warnBorder),
+            boxShadow: [BoxShadow(color: p.cardShadow, blurRadius: 16)],
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const SizedBox(
+              SizedBox(
                 width: 16,
                 height: 16,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: Color(0xFFD1AB73),
+                  color: p.warnFg,
                 ),
               ),
               const SizedBox(width: 10),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
-                  color: routeColor.withAlpha(51),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: routeColor),
+                  color: routeColor.withAlpha(14),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: routeColor.withAlpha(80)),
                 ),
                 child: Text(
                   session.resolvedLinkLabel,
@@ -3394,8 +3937,8 @@ class _StreamScreenState extends State<StreamScreen>
                   session.notice.isNotEmpty
                       ? session.notice
                       : '网络波动，正在自动重连远端桌面...',
-                  style: const TextStyle(
-                    color: Colors.white,
+                  style: TextStyle(
+                    color: p.textPrimary,
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
                   ),
@@ -3491,6 +4034,7 @@ class _RouteNoticeState extends State<_RouteNotice> {
     if (_message == null || widget.route != _announced) {
       return const SizedBox.shrink();
     }
+    final p = YqTheme.paletteOf(context);
     final narrow = MediaQuery.sizeOf(context).width < 760;
     return IgnorePointer(
       key: const Key('session_route_notice'),
@@ -3506,10 +4050,13 @@ class _RouteNoticeState extends State<_RouteNotice> {
               (narrow ? 68.0 : 24.0) + (widget.aboveToast ? 64 : 0),
             ),
             child: Material(
-              color: const Color(0xF01B2027),
+              color: p.cardBg,
+              surfaceTintColor: Colors.transparent,
+              shadowColor: p.cardShadow,
               elevation: 6,
-              shape: const StadiumBorder(
-                side: BorderSide(color: Colors.white24),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(color: p.border),
               ),
               child: Padding(
                 padding: const EdgeInsets.symmetric(
@@ -3522,7 +4069,7 @@ class _RouteNoticeState extends State<_RouteNotice> {
                     Icon(
                       Icons.check_circle_rounded,
                       size: 16,
-                      color: widget.route.badgeColor,
+                      color: widget.route.badgeColorFor(p),
                     ),
                     const SizedBox(width: 8),
                     Flexible(
@@ -3533,8 +4080,8 @@ class _RouteNoticeState extends State<_RouteNotice> {
                           children: [
                             Text(
                               _message!,
-                              style: const TextStyle(
-                                color: Colors.white,
+                              style: TextStyle(
+                                color: p.textPrimary,
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
                               ),
@@ -3543,8 +4090,8 @@ class _RouteNoticeState extends State<_RouteNotice> {
                               Text(
                                 widget.firstFrame! ? '首帧已提交' : '等待首帧确认',
                                 key: const Key('session_frame_status'),
-                                style: const TextStyle(
-                                  color: Colors.white70,
+                                style: TextStyle(
+                                  color: p.textSecondary,
                                   fontSize: 12,
                                 ),
                               ),

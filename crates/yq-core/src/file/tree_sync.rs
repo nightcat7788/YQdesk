@@ -839,6 +839,8 @@ async fn run_manifest_recv(
     let mut manifest = Vec::with_capacity((count as usize).min(4096));
     let mut need_items: Vec<(u32, u64)> = Vec::new();
     let mut running_bytes = 0u64;
+    let mut manifest_bytes = 0usize;
+    const MAX_MANIFEST_TOTAL_BYTES: usize = 32 * 1024 * 1024;
     let mut batch: Vec<(u32, TreeManifestEntry)> = Vec::with_capacity(256);
 
     for idx in 0..count {
@@ -853,6 +855,10 @@ async fn run_manifest_recv(
         let path_len = u16::from_le_bytes([ehdr[1], ehdr[2]]) as usize;
         if path_len == 0 || path_len > MAX_REL_PATH_BYTES {
             return TreeStreamOutcome::Failed(FileReject::NameRejected, "NameRejected".into());
+        }
+        manifest_bytes = manifest_bytes.saturating_add(path_len).saturating_add(43);
+        if manifest_bytes > MAX_MANIFEST_TOTAL_BYTES {
+            return TreeStreamOutcome::Failed(FileReject::TooLarge, "TooLarge".into());
         }
         let mut path_buf = vec![0u8; path_len];
         if read_exact_pause_aware(&mut recv, &mut path_buf, &timeout_fn, &mut paused)
@@ -1131,13 +1137,7 @@ impl LargeFileReceiver {
         } else {
             u32::try_from(resume_off / segment_bytes.max(1)).unwrap_or(0)
         };
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&part_path)
-            .map_err(|_| FileReject::IoFailed)?;
+        let file = super::sink::open_artifact(&part_path).map_err(|_| FileReject::IoFailed)?;
         if resume_off == 0 {
             let _ = file.set_len(0);
         } else if file.metadata().is_ok_and(|m| m.len() > entry.size) {
@@ -1153,13 +1153,8 @@ impl LargeFileReceiver {
         } else {
             Vec::new()
         };
-        let sidecar_file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&sidecar_path)
-            .map_err(|_| FileReject::IoFailed)?;
+        let sidecar_file =
+            super::sink::open_artifact(&sidecar_path).map_err(|_| FileReject::IoFailed)?;
         let mut rec = Self {
             target_path,
             part_path,
@@ -1189,19 +1184,21 @@ impl LargeFileReceiver {
         if data.is_empty() {
             return Ok(0);
         }
-        let file = self.file.as_mut().ok_or(FileReject::IoFailed)?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|_| FileReject::IoFailed)?;
-        file.write_all(data).map_err(|_| FileReject::IoFailed)?;
+        let mut next_ranges = self.ranges.clone();
+        merge_u64_range(&mut next_ranges, offset, end);
+        if next_ranges.len() > MAX_LARGE_DISCRETE_RANGES {
+            return Err(FileReject::IoFailed);
+        }
         let overlap: u64 = self
             .ranges
             .iter()
             .map(|&(s, e)| e.min(end).saturating_sub(s.max(offset)))
             .sum();
-        merge_u64_range(&mut self.ranges, offset, end);
-        if self.ranges.len() > MAX_LARGE_DISCRETE_RANGES {
-            return Err(FileReject::IoFailed);
-        }
+        let file = self.file.as_mut().ok_or(FileReject::IoFailed)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| FileReject::IoFailed)?;
+        file.write_all(data).map_err(|_| FileReject::IoFailed)?;
+        self.ranges = next_ranges;
         let added = (end - offset).saturating_sub(overlap);
         self.dirty_chunks += 1;
         self.dirty = true;
@@ -1402,7 +1399,12 @@ async fn run_data_recv(
                         }
                         let target = ensure_safe_target_file(&root, &entry.rel_path)?;
                         let (part_path, _) = part_and_sidecar_paths(&target);
-                        fs::write(&part_path, &payload).map_err(|_| FileReject::IoFailed)?;
+                        {
+                            let mut pf = super::sink::open_artifact(&part_path)
+                                .map_err(|_| FileReject::IoFailed)?;
+                            pf.set_len(0).map_err(|_| FileReject::IoFailed)?;
+                            pf.write_all(&payload).map_err(|_| FileReject::IoFailed)?;
+                        }
                         publish_tree_file_inplace(&part_path, &target)
                             .map_err(|_| FileReject::IoFailed)?;
                         Ok(())

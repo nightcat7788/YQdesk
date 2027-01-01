@@ -316,7 +316,7 @@ impl SwMfH264Encoder {
                             .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
                             .map_err(|e| map_mf_err("sw Lock", e))?;
                         let len = cur_len as usize;
-                        let bytes = if len > 0 && !ptr.is_null() {
+                        let bytes = if len > 0 && !ptr.is_null() && len <= max_len as usize {
                             std::slice::from_raw_parts(ptr, len).to_vec()
                         } else {
                             Vec::new()
@@ -383,8 +383,13 @@ impl Encoder for SwMfH264Encoder {
             let mem = MFCreateMemoryBuffer(len_u32)
                 .map_err(|e| map_mf_err("sw MFCreateMemoryBuffer", e))?;
             let mut ptr = std::ptr::null_mut::<u8>();
-            mem.Lock(&mut ptr, None, None)
+            let mut max_len = 0u32;
+            mem.Lock(&mut ptr, Some(&mut max_len), None)
                 .map_err(|e| map_mf_err("sw in Lock", e))?;
+            if ptr.is_null() || (max_len as usize) < self.nv12_buf.len() {
+                let _ = mem.Unlock();
+                return Err(PlatformError::Other("sw MF buffer too small or null".into()));
+            }
             std::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), ptr, self.nv12_buf.len());
             mem.Unlock().map_err(|e| map_mf_err("sw in Unlock", e))?;
             mem.SetCurrentLength(len_u32)

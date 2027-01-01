@@ -1,6 +1,7 @@
 #include "yq_video_texture.h"
 
 #include <flutter/standard_method_codec.h>
+#include <imm.h>
 #include <objbase.h>
 #include <shobjidl.h>
 
@@ -15,6 +16,46 @@ namespace {
 
 constexpr const char kVideoTextureChannelName[] = "com.yqdesk/video_texture";
 constexpr const wchar_t kYqFfiDllName[] = L"yq_ffi.dll";
+
+bool EnableChineseIme(HWND window, HWND view) {
+  const auto focused = [window, view] {
+    return window && view && ::GetForegroundWindow() == window &&
+           ::GetFocus() == view && ::IsChild(window, view) &&
+           ::GetWindowThreadProcessId(view, nullptr) == ::GetCurrentThreadId();
+  };
+  if (!focused()) return false;
+
+  const auto chinese = [](HKL layout) {
+    return PRIMARYLANGID(LOWORD(layout)) == LANG_CHINESE;
+  };
+  if (!chinese(::GetKeyboardLayout(0))) {
+    const int count = ::GetKeyboardLayoutList(0, nullptr);
+    if (count <= 0) return false;
+    std::vector<HKL> layouts(count);
+    const int loaded = ::GetKeyboardLayoutList(count, layouts.data());
+    for (int i = 0; i < loaded; ++i) {
+      // Keep the user's layout order and limit activation to this UI thread.
+      if (chinese(layouts[i]) && ::ActivateKeyboardLayout(layouts[i], 0)) break;
+    }
+    if (!focused() || !chinese(::GetKeyboardLayout(0))) return false;
+  }
+
+  HIMC context = ::ImmGetContext(view);
+  if (!context) return false;
+  DWORD conversion = 0, sentence = 0;
+  bool enabled =
+      (::ImmGetOpenStatus(context) || ::ImmSetOpenStatus(context, TRUE)) &&
+      ::ImmGetConversionStatus(context, &conversion, &sentence);
+  if (enabled && !(conversion & IME_CMODE_NATIVE)) {
+    enabled = ::ImmSetConversionStatus(context, conversion | IME_CMODE_NATIVE,
+                                       sentence) &&
+              ::ImmGetConversionStatus(context, &conversion, &sentence);
+  }
+  enabled = enabled && ::ImmGetOpenStatus(context) &&
+            (conversion & IME_CMODE_NATIVE);
+  ::ImmReleaseContext(view, context);
+  return enabled && focused() && chinese(::GetKeyboardLayout(0));
+}
 
 std::vector<std::string> RunNativeFileOpenDialog() {
   std::vector<std::string> paths;
@@ -105,12 +146,14 @@ YqVideoTextureBridge::YqVideoTextureBridge(
     HWND window_handle,
     FullscreenHandler fullscreen_handler,
     BorderlessHandler borderless_handler,
-    CursorLockHandler cursor_lock_handler)
+    CursorLockHandler cursor_lock_handler,
+    SessionWindowHandler session_window_handler)
     : engine_(engine),
       window_handle_(window_handle),
       fullscreen_handler_(std::move(fullscreen_handler)),
       borderless_handler_(std::move(borderless_handler)),
-      cursor_lock_handler_(std::move(cursor_lock_handler)) {
+      cursor_lock_handler_(std::move(cursor_lock_handler)),
+      session_window_handler_(std::move(session_window_handler)) {
   if (!engine_) {
     return;
   }
@@ -139,7 +182,7 @@ YqVideoTextureBridge::~YqVideoTextureBridge() {
 
 void YqVideoTextureBridge::NotifyFilesDropped(
     const std::vector<std::string>& paths) {
-  if (disposed_ || !channel_ || paths.empty()) {
+  if (disposed_ || file_drag_ || !channel_ || paths.empty()) {
     return;
   }
   flutter::EncodableList list;
@@ -152,11 +195,54 @@ void YqVideoTextureBridge::NotifyFilesDropped(
       std::make_unique<flutter::EncodableValue>(std::move(list)));
 }
 
+void YqVideoTextureBridge::RunFileDrag() {
+  if (!file_drag_ || drag_running_) return;
+  drag_running_ = true;
+  // OLE pumps messages. A nested close may destroy both windows and this bridge.
+  auto alive = alive_;
+  auto drag = file_drag_;
+  const HWND source = session_window_ ? session_window_ : window_handle_;
+  ::DragAcceptFiles(window_handle_, FALSE);
+  if (session_window_) ::DragAcceptFiles(session_window_, FALSE);
+  const char* status = "error";
+  if (SUCCEEDED(::OleInitialize(nullptr))) {
+    status = drag->Run(source);
+    ::OleUninitialize();
+  }
+  if (!alive->load()) return;
+  ::DragAcceptFiles(window_handle_, TRUE);
+  if (session_window_) ::DragAcceptFiles(session_window_, TRUE);
+  drag_running_ = false;
+  file_drag_.Reset();
+  auto result = std::move(drag_result_);
+  result->Success(flutter::EncodableValue(status));
+}
+
 void YqVideoTextureBridge::NotifyCursorUnlocked() {
   if (disposed_ || !channel_) {
     return;
   }
   channel_->InvokeMethod("onCursorUnlocked", nullptr);
+}
+
+void YqVideoTextureBridge::NotifySessionClose() {
+  if (!disposed_ && channel_) {
+    channel_->InvokeMethod("onSessionClose", nullptr);
+  }
+}
+
+void YqVideoTextureBridge::SetSessionView(HWND window,
+                                          FlutterDesktopViewId view_id) {
+  if (file_drag_) file_drag_->Cancel();
+  session_window_ = window;
+  session_view_id_ = view_id;
+}
+
+void YqVideoTextureBridge::NotifySessionWindow(const std::string& event) {
+  if (!disposed_ && channel_) {
+    channel_->InvokeMethod("onSessionWindow",
+                           std::make_unique<flutter::EncodableValue>(event));
+  }
 }
 
 bool YqVideoTextureBridge::SendMouseRel(int32_t dx, int32_t dy) {
@@ -229,6 +315,12 @@ void YqVideoTextureBridge::Dispose() {
   if (alive_) {
     alive_->store(false);
   }
+  if (file_drag_) {
+    file_drag_->Cancel();
+    file_drag_.Reset();
+    drag_result_->Success(flutter::EncodableValue("cancelled"));
+    drag_result_.reset();
+  }
   if (pick_in_flight_) {
     pick_in_flight_->store(false);
   }
@@ -270,6 +362,18 @@ void YqVideoTextureBridge::HandleMethodCall(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const std::string& method = call.method_name();
 
+  if (method == "enableChineseIme") {
+    auto registrar =
+        engine_ ? engine_->GetRegistrarForPlugin("YqVideoTextureBridge") : nullptr;
+    auto view = registrar ? FlutterDesktopPluginRegistrarGetViewById(
+                                registrar, session_view_id_)
+                          : nullptr;
+    const HWND target = session_window_ ? session_window_ : window_handle_;
+    result->Success(flutter::EncodableValue(
+        view && EnableChineseIme(target, FlutterDesktopViewGetHWND(view))));
+    return;
+  }
+
   if (method == "markHomeFrame") {
     if (window_handle_ &&
         ::GetEnvironmentVariableW(L"YQDESK_STARTUP_TIMINGS", nullptr, 0) &&
@@ -302,6 +406,13 @@ void YqVideoTextureBridge::HandleMethodCall(
     return;
   }
 
+  if (method == "setSessionWindow" || method == "sessionWindowAction") {
+    const auto* arg = std::get_if<std::string>(call.arguments());
+    result->Success(flutter::EncodableValue(
+        arg && session_window_handler_ && session_window_handler_(method, *arg)));
+    return;
+  }
+
   if (method == "setFullscreen") {
     bool enabled = false;
     if (const auto* arg = std::get_if<bool>(call.arguments())) {
@@ -330,6 +441,43 @@ void YqVideoTextureBridge::HandleMethodCall(
 
   if (method == "pickFiles") {
     StartPickFilesAsync(std::move(result));
+    return;
+  }
+
+  if (method == "cancelFileDrag") {
+    if (file_drag_) file_drag_->Cancel();
+    result->Success();
+    return;
+  }
+
+  if (method == "startFileDrag") {
+    if (file_drag_) {
+      result->Success(flutter::EncodableValue("busy"));
+      return;
+    }
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    const auto field = [args](const char* name) -> const flutter::EncodableValue* {
+      if (!args) return nullptr;
+      auto it = args->find(flutter::EncodableValue(name));
+      return it == args->end() ? nullptr : &it->second;
+    };
+    const auto* path = std::get_if<std::string>(field("path"));
+    const auto* directory = std::get_if<std::string>(field("receiveDir"));
+    const auto* bytes = field("expectedSize");
+    const int64_t size = bytes ? bytes->TryGetLongValue().value_or(-1) : -1;
+    if (!path || !directory || size < 0) {
+      result->Success(flutter::EncodableValue("invalid"));
+      return;
+    }
+    // Leave the Flutter platform callback before entering the OLE modal loop.
+    file_drag_ = Microsoft::WRL::Make<YqFileDrag>(*path, *directory, size);
+    if (!file_drag_ || !window_handle_ ||
+        !::PostMessageW(window_handle_, kWmYqRunFileDrag, 0, 0)) {
+      file_drag_.Reset();
+      result->Success(flutter::EncodableValue("error"));
+      return;
+    }
+    drag_result_ = std::move(result);
     return;
   }
 
@@ -445,6 +593,10 @@ int64_t YqVideoTextureBridge::EnsureTextureRegistered() {
   }
 
   SharedTextureState& shared = GetSharedState();
+  {
+    std::lock_guard<std::mutex> lock(shared.mutex);
+    if (shared.active) return -1;
+  }
 
   FlutterDesktopTextureInfo info{};
   info.type = kFlutterDesktopGpuSurfaceTexture;
@@ -452,7 +604,7 @@ int64_t YqVideoTextureBridge::EnsureTextureRegistered() {
       sizeof(FlutterDesktopGpuSurfaceTextureConfig);
   info.gpu_surface_config.type = kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle;
   info.gpu_surface_config.callback = &YqVideoTextureBridge::OnAcquireSurface;
-  info.gpu_surface_config.user_data = &shared;
+  info.gpu_surface_config.user_data = texture_registrar_;
 
   const int64_t id = FlutterDesktopTextureRegistrarRegisterExternalTexture(
       texture_registrar_, &info);
@@ -481,33 +633,27 @@ int64_t YqVideoTextureBridge::EnsureTextureRegistered() {
 }
 
 void YqVideoTextureBridge::DisposeTexture() {
-  FlutterDesktopTextureRegistrarRef registrar_to_unregister = nullptr;
-  int64_t id_to_unregister = -1;
+  if (file_drag_) file_drag_->Cancel();
+  if (texture_id_ < 0) return;
+  const int64_t id = texture_id_;
+  texture_id_ = -1;
 
   {
     SharedTextureState& shared = GetSharedState();
     std::lock_guard<std::mutex> lock(shared.mutex);
-    if (shared.active || shared.texture_id >= 0) {
-      registrar_to_unregister = shared.registrar;
-      id_to_unregister = shared.texture_id;
-      shared.active = false;
-      shared.texture_id = -1;
-      shared.registrar = nullptr;
-      shared.acquire_surface = nullptr;
-      shared.release_surface = nullptr;
-    }
+    if (shared.registrar != texture_registrar_ || shared.texture_id != id) return;
+    shared.active = false;
+    shared.texture_id = -1;
+    shared.registrar = nullptr;
+    shared.acquire_surface = nullptr;
+    shared.release_surface = nullptr;
   }
-
-  texture_id_ = -1;
 
   if (set_frame_callback_ != nullptr) {
     set_frame_callback_(nullptr, nullptr);
   }
-
-  if (registrar_to_unregister != nullptr && id_to_unregister >= 0) {
-    FlutterDesktopTextureRegistrarUnregisterExternalTexture(
-        registrar_to_unregister, id_to_unregister, nullptr, nullptr);
-  }
+  FlutterDesktopTextureRegistrarUnregisterExternalTexture(
+      texture_registrar_, id, nullptr, nullptr);
 }
 
 // static
@@ -530,20 +676,17 @@ const FlutterDesktopGpuSurfaceDescriptor*
 YqVideoTextureBridge::OnAcquireSurface(size_t /*width*/,
                                        size_t /*height*/,
                                        void* user_data) {
-  auto* shared = static_cast<SharedTextureState*>(user_data);
-  if (shared == nullptr) {
-    return nullptr;
-  }
-
+  SharedTextureState& shared = GetSharedState();
   YqAcquireDxgiSurfaceFn acquire_fn = nullptr;
   YqReleaseDxgiSurfaceFn release_fn = nullptr;
   {
-    std::lock_guard<std::mutex> lock(shared->mutex);
-    if (!shared->active) {
+    std::lock_guard<std::mutex> lock(shared.mutex);
+    // A queued raster callback can outlive the view that registered it.
+    if (!shared.active || shared.registrar != user_data) {
       return nullptr;
     }
-    acquire_fn = shared->acquire_surface;
-    release_fn = shared->release_surface;
+    acquire_fn = shared.acquire_surface;
+    release_fn = shared.release_surface;
   }
 
   if (acquire_fn == nullptr || release_fn == nullptr) {

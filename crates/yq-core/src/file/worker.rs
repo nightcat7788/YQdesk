@@ -386,7 +386,13 @@ async fn run_single_file_stream(
             }
         };
         if len == 0 {
-            continue;
+            let _ = recv.stop(0u32.into());
+            engine.send_now(ControlMessage::FileError {
+                transfer_id: id,
+                reason: FileReject::Incomplete,
+            });
+            engine.finish_inc(id, TransferState::Failed, Some("Incomplete".into()));
+            return;
         }
         if read_exact_pause_aware(
             &mut recv,

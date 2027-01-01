@@ -19,7 +19,7 @@ use yq_core::gnb::{
     DEFAULT_GNB_INDEX_ADDR, DEFAULT_GNB_LISTEN_PORT, DEFAULT_GNB_WIRE_PASSCODE_HEX, GnbBinaryProbe,
     GnbCtlStatus, GnbMeshLease, GnbMeshPeer, GnbMode, build_validated_gnb_args, clear_gnb_ctl_map,
     compute_gnb_room_proof, derive_gnb_wire_passcode_hex, ensure_path_not_reparse_point,
-    normalize_and_validate_gnb_index_addr, parse_gnb_conf_dir, probe_gnb_in_dir, sample_gnb_ctl,
+    normalize_and_validate_gnb_index_addr, parse_gnb_conf_dir, sample_gnb_ctl_on_interface,
     validate_gnb_node_id, validate_gnb_node_route, validate_gnb_passcode_hex, validate_gnb_room_id,
     validate_gnb_room_proof,
 };
@@ -195,6 +195,7 @@ pub fn save_gnb_settings(data_dir: &Path, settings: &GnbSettingsFile) -> Result<
 /// Probes the packaged GNB directory, then the executable directory (plus the
 /// versioned release runtime cache, isolated from older Dev binaries,
 /// in debug builds only).
+#[cfg(not(target_os = "macos"))]
 pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
     let mut dirs = Vec::with_capacity(3);
     if let Ok(exe) = std::env::current_exe()
@@ -210,7 +211,7 @@ pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
 
     let mut fallback = GnbBinaryProbe::default();
     for dir in dirs {
-        if let Some(found) = probe_gnb_in_dir(&dir) {
+        if let Some(found) = yq_core::gnb::probe_gnb_in_dir(&dir) {
             if found.binary_found && found.wintun_found {
                 return found;
             }
@@ -220,6 +221,14 @@ pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
         }
     }
     fallback
+}
+
+#[cfg(target_os = "macos")]
+pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(crate::macos_gnb::probe))
+        .unwrap_or_default()
 }
 
 /// Builds validated `gnb.exe` CLI argument vector (never passed through `cmd /c`).
@@ -465,6 +474,8 @@ pub trait GnbProcessBackend: Send + Sync {
 enum RunningLocalGnb {
     Child {
         child: std::process::Child,
+        #[cfg(target_os = "macos")]
+        tunnel: Arc<crate::macos_gnb::Tunnel>,
         #[cfg(windows)]
         _job: Option<yq_platform_windows::job_object::KillOnCloseJob>,
         spec: OwnerGnbSpec,
@@ -480,6 +491,8 @@ enum RunningLocalGnb {
 #[derive(Default)]
 struct OsGnbProcessBackend {
     running: Mutex<Option<RunningLocalGnb>>,
+    #[cfg(target_os = "macos")]
+    stop_epoch: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for OsGnbProcessBackend {
@@ -687,7 +700,10 @@ impl GnbProcessBackend for OsGnbProcessBackend {
     ) -> Result<(), String> {
         #[cfg(not(windows))]
         {
+            #[cfg(not(target_os = "macos"))]
             let _ = user_initiated;
+            #[cfg(target_os = "macos")]
+            let ip = crate::macos_gnb::lease_address(spec)?;
             let gnb_bin = probe
                 .gnb_exe
                 .as_ref()
@@ -700,29 +716,63 @@ impl GnbProcessBackend for OsGnbProcessBackend {
             }
             let args = build_validated_gnb_cli_args(spec, ctl_block_path)?;
             let mut guard = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(target_os = "macos")]
+            let mut cached = None;
             if check_alive_in_slot(&mut guard) {
+                #[cfg(not(target_os = "macos"))]
                 if matches!(guard.as_ref(), Some(RunningLocalGnb::Child { spec: cur, .. }) if cur == spec)
                 {
                     return Ok(());
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(RunningLocalGnb::Child {
+                    spec: cur, tunnel, ..
+                }) = guard.as_ref()
+                {
+                    use crate::macos_gnb::{Reuse, reuse};
+                    match reuse(cur, spec, user_initiated, ctl_block_path, || {
+                        yq_core::gnb::gnb_interface_up(ip, Some(&tunnel.name))
+                    })? {
+                        Reuse::Process => return Ok(()),
+                        Reuse::Tunnel => cached = Some(Arc::clone(tunnel)),
+                        Reuse::Neither => {}
+                    }
+                }
                 stop_slot(&mut guard);
             }
+            #[cfg(target_os = "macos")]
+            let tunnel = if let Some(tunnel) = cached {
+                tunnel
+            } else {
+                if !user_initiated {
+                    return Err(crate::macos_gnb::APPLY.into());
+                }
+                let epoch = self.stop_epoch.load(Ordering::Acquire);
+                let cancelled = || self.stop_epoch.load(Ordering::Acquire) != epoch;
+                drop(guard);
+                let tunnel = Arc::new(crate::macos_gnb::authorize(ip, cancelled)?);
+                guard = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+                if cancelled() || guard.is_some() {
+                    return Err("组网已更改，取消上次启动".into());
+                }
+                tunnel
+            };
             clear_gnb_ctl_map(ctl_block_path)?;
             let mut cmd = std::process::Command::new(gnb_bin);
             cmd.args(&args)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
+            #[cfg(target_os = "macos")]
+            cmd.stdin(tunnel.file.try_clone().map_err(|e| e.to_string())?);
             if let Some(bin_dir) = gnb_bin.parent() {
                 cmd.current_dir(bin_dir);
             }
-            let child = cmd.spawn().map_err(|e| {
-                format!(
-                    "启动 OpenGNB (utun/tun) 失败：{e}（macOS/Linux 创建虚拟网卡通常需要 root/sudo 权限）"
-                )
-            })?;
+            let child = cmd.spawn().map_err(|e| format!("启动 OpenGNB 失败：{e}"))?;
             *guard = Some(RunningLocalGnb::Child {
                 child,
+                #[cfg(target_os = "macos")]
+                tunnel,
                 spec: spec.clone(),
             });
             Ok(())
@@ -818,8 +868,13 @@ impl GnbProcessBackend for OsGnbProcessBackend {
     }
 
     fn stop(&self) {
-        let mut guard = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        stop_slot(&mut guard);
+        let mut taken = {
+            let mut guard = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(target_os = "macos")]
+            self.stop_epoch.fetch_add(1, Ordering::Release);
+            guard.take()
+        };
+        stop_slot(&mut taken);
     }
 
     fn query_status(
@@ -831,7 +886,19 @@ impl GnbProcessBackend for OsGnbProcessBackend {
             .gnb_ctl_exe
             .as_ref()
             .ok_or_else(|| "未找到 gnb_ctl.exe".to_owned())?;
-        sample_gnb_ctl(ctl_exe, ctl_block_path, GNB_CTL_TIMEOUT)
+        #[cfg(target_os = "macos")]
+        let name = match self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            Some(RunningLocalGnb::Child { tunnel, .. }) => Some(tunnel.name.clone()),
+            None => return Err("Mac 虚拟网卡尚未就绪".into()),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let name: Option<String> = None;
+        sample_gnb_ctl_on_interface(ctl_exe, ctl_block_path, GNB_CTL_TIMEOUT, name.as_deref())
     }
 }
 
@@ -887,11 +954,16 @@ impl GnbHost {
         let saved = load_gnb_settings(&data_dir);
         let probe = backend.probe_binaries();
         let delegated = service.is_delegated();
-        let ready = cfg!(windows) && probe.binary_found && probe.wintun_found;
-        let msg = if !cfg!(windows) {
-            "当前平台暂不支持 OpenGNB WinTun 虚拟专网"
+        let supported = cfg!(any(windows, target_os = "macos"));
+        let ready = supported && probe.binary_found && (!cfg!(windows) || probe.wintun_found);
+        let msg = if !supported {
+            "当前平台暂不支持 OpenGNB 虚拟专网"
+        } else if cfg!(target_os = "macos") && !ready {
+            "未检测到兼容的 Mac 版 OpenGNB 组件"
         } else if !ready {
             "未检测到完整的 OpenGNB / WinTun 组件"
+        } else if cfg!(target_os = "macos") {
+            "Mac 版 OpenGNB 已就绪，点击「保存并应用」授权创建虚拟网卡"
         } else if saved.enabled {
             "正在准备 OpenGNB 虚拟专网…"
         } else {
@@ -899,7 +971,7 @@ impl GnbHost {
         };
         state.update(|s| {
             s.gnb = GnbSnapshot {
-                supported: cfg!(windows),
+                supported,
                 binary_found: probe.binary_found,
                 wintun_found: probe.wintun_found,
                 enabled: saved.enabled,
@@ -964,6 +1036,10 @@ impl GnbHost {
         let Some(mode) = GnbMode::parse(mode_raw) else {
             return Err(format!("不支持的 OpenGNB 组网模式：{mode_raw}"));
         };
+        #[cfg(target_os = "macos")]
+        if enabled {
+            crate::macos_gnb::check_config(mode, &self.backend.probe_binaries())?;
+        }
         let index_addr = normalize_and_validate_gnb_index_addr(index_addr_raw)?;
         let prev = load_gnb_settings(&self.data_dir);
         let mut next = GnbSettingsFile {
@@ -1090,9 +1166,10 @@ impl GnbHost {
             s.gnb.index_addr = next.index_addr.clone();
             s.gnb.status_message = "正在协调虚拟网段并拉起 OpenGNB 隧道…".to_owned();
             s.gnb.status_kind = "info".to_owned();
+            // Publish the Apply request with the generation advanced by reset_overlay.
+            self.user_trigger.store(true, Ordering::Release);
+            self.force_lease_refresh.store(true, Ordering::Release);
         });
-        self.user_trigger.store(true, Ordering::Release);
-        self.force_lease_refresh.store(true, Ordering::Release);
         self.wake_notify.notify_one();
         let _ = &self.runtime;
         Ok("已保存 OpenGNB 配置，正在启动虚拟专网…".to_owned())
@@ -1136,12 +1213,16 @@ impl GnbHost {
                 if *shutdown_rx.borrow_and_update() {
                     break;
                 }
-                let (generation, was_delegated) = {
+                // An older poll must not consume the next generation's one-shot Apply.
+                let (generation, was_delegated, user_initiated, force_lease) = {
                     let g = state.lock();
-                    (g.gnb.generation, g.gnb.service_managed)
+                    (
+                        g.gnb.generation,
+                        g.gnb.service_managed,
+                        user_trigger.swap(false, Ordering::AcqRel),
+                        force_lease_refresh.swap(false, Ordering::AcqRel),
+                    )
                 };
-                let user_initiated = user_trigger.swap(false, Ordering::AcqRel);
-                let force_lease = force_lease_refresh.swap(false, Ordering::AcqRel);
                 let saved = read_saved_settings(&data_dir);
                 let explicit_off = saved.as_ref().is_some_and(|s| !s.enabled);
                 let settings = saved.unwrap_or_default();
@@ -1152,7 +1233,8 @@ impl GnbHost {
                     starts = LocalStarts::default();
                 }
                 if !settings.enabled {
-                    backend.stop();
+                    let b = Arc::clone(&backend);
+                    let _ = tokio::task::spawn_blocking(move || b.stop()).await;
                     // A previous client may have saved "off" but failed to
                     // notify the service. A fresh profile is not a stop request.
                     let retry_stop = last_service_spec.as_ref().is_some_and(|s| s.enabled)
@@ -1196,6 +1278,13 @@ impl GnbHost {
                         s.gnb.busy = false;
                         s.gnb.service_managed = delegated;
                     }
+                } else if cfg!(target_os = "macos") && !user_initiated && !backend.is_running() && {
+                    // A timer cannot authorize utun. Preserve the specific error until the next Apply.
+                    let s = state.lock();
+                    s.gnb.status_kind == "error" && !s.gnb.running && !s.gnb.busy
+                        && s.gnb.binary_found == probe.binary_found
+                } {
+                    cached_lease = None;
                 } else if !delegated && !backend.is_running() && starts.blocked(Instant::now()) {
                     state.update(|s| {
                         if s.gnb.generation != generation {
@@ -1307,7 +1396,8 @@ impl GnbHost {
                     _ = ticker.tick() => {}
                 }
             }
-            backend.stop();
+            let b = Arc::clone(&backend);
+            let _ = tokio::task::spawn_blocking(move || b.stop()).await;
             state.update(|s| reset_overlay(s, &lan_cache));
         });
     }
@@ -1417,6 +1507,13 @@ async fn reconcile_enabled_step(
 ) -> Result<ReconcileOutcome, String> {
     let mode = GnbMode::parse(&settings.mode)
         .ok_or_else(|| format!("无效的组网模式：{}", settings.mode))?;
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_gnb::check_config(mode, probe)?;
+        if !user_initiated && !backend.is_running() {
+            return Err(crate::macos_gnb::APPLY.into());
+        }
+    }
 
     let mut refreshed = false;
     let mut expires_unix_ms = 0;
@@ -1536,7 +1633,8 @@ async fn reconcile_enabled_step(
         .collect();
 
     if delegated {
-        backend.stop();
+        let b = Arc::clone(backend);
+        let _ = tokio::task::spawn_blocking(move || b.stop()).await;
         if let Err(reason) =
             require_bounded_service(service.status_root(), crate::state::unix_ms_now())
         {
@@ -1665,7 +1763,8 @@ async fn reconcile_enabled_step(
         .map_err(|e| format!("启动 OpenGNB 任务异常：{e}"))??;
     }
     if load_gnb_settings(data_dir) != *settings {
-        backend.stop();
+        let b = Arc::clone(backend);
+        let _ = tokio::task::spawn_blocking(move || b.stop()).await;
         return Err("组网设置已更改，已停止上次启动".into());
     }
     let query_res = {
@@ -2152,6 +2251,7 @@ mod tests {
     struct FakeGnbBackend {
         running: AtomicBool,
         starts: AtomicUsize,
+        user_requests: AtomicUsize,
         active_spec: Mutex<Option<OwnerGnbSpec>>,
         last_args: Mutex<Vec<String>>,
         ctl_dump: String,
@@ -2162,6 +2262,7 @@ mod tests {
             Self {
                 running: AtomicBool::new(false),
                 starts: AtomicUsize::new(0),
+                user_requests: AtomicUsize::new(0),
                 active_spec: Mutex::new(None),
                 last_args: Mutex::new(Vec::new()),
                 ctl_dump: ctl_dump.to_owned(),
@@ -2189,8 +2290,11 @@ mod tests {
             _probe: &GnbBinaryProbe,
             spec: &OwnerGnbSpec,
             ctl_block_path: &Path,
-            _user_initiated: bool,
+            user_initiated: bool,
         ) -> Result<(), String> {
+            if user_initiated {
+                self.user_requests.fetch_add(1, Ordering::AcqRel);
+            }
             let args = build_validated_gnb_cli_args(spec, ctl_block_path)?;
             let mut cur = self.active_spec.lock().unwrap();
             if self.running.load(Ordering::Acquire) && cur.as_ref() == Some(spec) {
@@ -2272,14 +2376,12 @@ mod tests {
 
         let (allow_tx, _allow_rx) = watch::channel(true);
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::channel(1);
         let (presence_reload_tx, _presence_reload_rx) = watch::channel(0u64);
         let (ctrl_shut_tx, _ctrl_shut_rx) = watch::channel(false);
         let controlled = Arc::new(crate::controlled_host::ControlledBridge {
             allow_tx,
             cmd_tx,
-            prompt_tx,
-            prompt_trust: Arc::new(AtomicBool::new(false)),
+            pending_prompt: Default::default(),
             presence_reload_tx,
             shutdown_tx: ctrl_shut_tx,
             host_task: Mutex::new(None),
@@ -2326,6 +2428,8 @@ mod tests {
         );
         host.save_and_toggle(true, "room", "dev-team", "myRoomSecret", "", "")
             .expect("enable room gnb");
+        // Queue a refresh before yielding to the supervisor. It must not swallow Apply.
+        host.refresh().unwrap();
 
         for _ in 0..30 {
             if state.lock().gnb.running {
@@ -2345,6 +2449,7 @@ mod tests {
         assert_eq!(snap.peers[0].node_id, 1002);
         assert_eq!(snap.peers[0].latency_ms, 6);
         assert_eq!(backend.starts.load(Ordering::Acquire), 1);
+        assert_eq!(backend.user_requests.load(Ordering::Acquire), 1);
 
         let http_dir = yq_core::directory::HttpDirectory::new(&base_url, "reg-123").unwrap();
         use yq_core::directory::Directory;
@@ -2367,6 +2472,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         assert!(backend.starts.load(Ordering::Acquire) >= 2);
+        // A later route refresh must not replay the user's request.
+        assert_eq!(backend.user_requests.load(Ordering::Acquire), 1);
         let args = backend.last_args.lock().unwrap().clone();
         assert!(args.iter().any(|a| a == "--node-detect-worker=off"));
         assert!(args.iter().any(|a| a == "--multi-socket=off"));

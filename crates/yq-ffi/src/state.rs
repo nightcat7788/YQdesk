@@ -55,6 +55,8 @@ pub struct AppStateSnapshot {
     pub default_target_fps: u16,
     #[serde(default)]
     pub default_gamepad_auto_enable: bool,
+    pub prioritize_motion: bool,
+    pub adaptive_text: bool,
     pub security: SecuritySnapshot,
     pub account: AccountSnapshot,
     pub devices: Vec<DeviceSnapshot>,
@@ -121,7 +123,7 @@ pub struct GnbSnapshot {
 impl Default for GnbSnapshot {
     fn default() -> Self {
         Self {
-            supported: cfg!(windows),
+            supported: cfg!(any(windows, target_os = "macos")),
             binary_found: false,
             wintun_found: false,
             enabled: false,
@@ -380,6 +382,8 @@ pub struct VddSnapshot {
     pub supported: bool,
     pub installed: bool,
     #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
     pub busy: bool,
     pub backend: String,
     pub status_message: String,
@@ -392,6 +396,7 @@ impl Default for VddSnapshot {
             Self {
                 supported: true,
                 installed: false,
+                ready: false,
                 busy: false,
                 backend: String::new(),
                 status_message: "尚未检测虚拟显示器驱动".to_owned(),
@@ -402,6 +407,7 @@ impl Default for VddSnapshot {
             Self {
                 supported: false,
                 installed: false,
+                ready: false,
                 busy: false,
                 backend: String::new(),
                 status_message: "当前平台暂不支持 Windows 虚拟显示器驱动".to_owned(),
@@ -452,6 +458,7 @@ pub struct SecuritySnapshot {
     pub allow_terminal: bool,
     pub account_auto_trust: bool,
     pub account_require_password: bool,
+    pub account_prompt_only: bool,
     pub password_status: String,
     pub trusted_devices: Vec<TrustedDeviceSnapshot>,
 }
@@ -530,9 +537,10 @@ pub struct WolTargetSnapshot {
     pub online: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptSnapshot {
+    pub request_id: String,
     pub text: String,
     pub trust_offered: bool,
 }
@@ -542,6 +550,10 @@ pub struct PromptSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct DisplayReport {
     pub seq: u64,
+    /// Only a numbered follow request can set these. Legacy/manual reports
+    /// never acknowledge an automatic resize, even at the same resolution.
+    pub request_id: u64,
+    pub accepted: bool,
     pub display_id: Option<u8>,
     pub width: u16,
     pub height: u16,
@@ -554,6 +566,15 @@ pub struct DisplayReport {
 pub struct FrameStats {
     pub network_seq: u64,
     pub video_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_ack_rtt_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_echo_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_submit_age_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submit_interval_p95_ns: Option<u64>,
+    pub submit_interval_samples: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_to_recv_p50_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -639,6 +660,7 @@ pub struct SessionSnapshot {
     /// `"off" | "match" | "extend"`.
     pub virtual_display_mode: String,
     pub virtual_display_supported: bool,
+    pub virtual_display_follow_supported: bool,
     pub remote_vdd_ready: bool,
 }
 
@@ -865,6 +887,7 @@ pub struct DisplaySnapshot {
     pub name: String,
     pub width: u16,
     pub height: u16,
+    pub scale_permille: u16,
     pub primary: bool,
     pub active: bool,
 }
@@ -932,6 +955,7 @@ impl Default for SessionSnapshot {
             remote_cursor_locked: false,
             virtual_display_mode: "off".to_owned(),
             virtual_display_supported: false,
+            virtual_display_follow_supported: false,
             remote_vdd_ready: false,
         }
     }
@@ -947,6 +971,7 @@ impl Default for SecuritySnapshot {
             allow_terminal: true,
             account_auto_trust: true,
             account_require_password: false,
+            account_prompt_only: false,
             password_status: String::new(),
             trusted_devices: Vec::new(),
         }
@@ -994,6 +1019,8 @@ impl Default for AppStateSnapshot {
             default_color_mode: "yuv420".to_owned(),
             default_target_fps: 60,
             default_gamepad_auto_enable: false,
+            prioritize_motion: false,
+            adaptive_text: false,
             security,
             account: AccountSnapshot::default(),
             devices: Vec::new(),
@@ -1648,6 +1675,7 @@ pub fn map_displays(entries: &[DisplayEntry], active_id: u8) -> Vec<DisplaySnaps
                 name,
                 width: d.info.width,
                 height: d.info.height,
+                scale_permille: d.scale_permille,
                 primary: (d.x == 0 && d.y == 0) || idx == 0,
                 active: id == active_id,
             }
@@ -1659,6 +1687,29 @@ pub fn map_displays(entries: &[DisplayEntry], active_id: u8) -> Vec<DisplaySnaps
 mod revision_tests {
     use super::*;
     use crate::terminal_host::{ControllerTerminalState, TERMINAL_BUFFER_MAX_BYTES};
+
+    #[test]
+    fn display_snapshot_keeps_each_monitors_dpi_and_physical_pixels() {
+        let entries = [1000, 1500].map(|scale| {
+            DisplayEntry::new(
+                yq_core::protocol::DisplayInfo {
+                    display_id: if scale == 1000 { 4 } else { 7 },
+                    width: 3840,
+                    height: 2160,
+                },
+                String::new(),
+                if scale == 1000 { 0 } else { 3840 },
+                0,
+                60_000,
+                scale,
+            )
+        });
+        let displays = serde_json::to_value(map_displays(&entries, 7)).unwrap();
+        assert_eq!(displays[0]["scalePermille"], 1000);
+        assert_eq!(displays[1]["scalePermille"], 1500);
+        assert_eq!(displays[1]["active"], true);
+        assert_eq!(displays[1]["width"], 3840);
+    }
 
     fn sample_entries(n: usize) -> Vec<FileEntry> {
         (0..n)
@@ -1997,6 +2048,8 @@ mod revision_tests {
         state.update(|s| {
             s.session.display_report = DisplayReport {
                 seq: 1,
+                request_id: 17,
+                accepted: true,
                 display_id: Some(0),
                 width: 2560,
                 height: 1440,
@@ -2008,12 +2061,18 @@ mod revision_tests {
         let (rev, full) = state.ui_json_since(0);
         let value: serde_json::Value = serde_json::from_str(&full.unwrap()).unwrap();
         assert_eq!(value["session"]["displayReport"]["displayId"], 0);
+        assert_eq!(value["session"]["displayReport"]["requestId"], 17);
+        assert_eq!(value["session"]["displayReport"]["accepted"], true);
         assert_eq!(value["session"]["displayReport"]["width"], 2560);
         assert_eq!(value["session"]["width"], 1280);
         state.update_hud(|s| {
             s.session.frame_stats = FrameStats {
                 network_seq: 12,
                 video_seq: 23,
+                input_ack_rtt_ns: Some(24_500_000),
+                last_submit_age_ns: Some(0),
+                submit_interval_p95_ns: Some(18_000_000),
+                submit_interval_samples: 32,
                 decode_p50_ns: Some(40_000_000),
                 decode_samples: 120,
                 render_p50_ns: Some(0),
@@ -2024,6 +2083,11 @@ mod revision_tests {
         let (rev, patch) = state.ui_json_since(rev);
         let value: serde_json::Value = serde_json::from_str(&patch.unwrap()).unwrap();
         let stats = &value["hud"]["frameStats"];
+        assert_eq!(stats["inputAckRttNs"], 24_500_000);
+        assert!(stats["inputEchoNs"].is_null());
+        assert_eq!(stats["lastSubmitAgeNs"], 0);
+        assert_eq!(stats["submitIntervalP95Ns"], 18_000_000);
+        assert_eq!(stats["submitIntervalSamples"], 32);
         assert_eq!(stats["decodeP50Ns"], 40_000_000);
         assert_eq!(stats["decodeSamples"], 120);
         assert_eq!(stats["renderP50Ns"], 0);
@@ -2039,6 +2103,10 @@ mod revision_tests {
         let value: serde_json::Value =
             serde_json::from_str(&state.ui_json_since(rev).1.unwrap()).unwrap();
         assert!(value["hud"]["frameStats"]["decodeP50Ns"].is_null());
+        assert!(value["hud"]["frameStats"]["inputAckRttNs"].is_null());
+        assert!(value["hud"]["frameStats"]["lastSubmitAgeNs"].is_null());
+        assert!(value["hud"]["frameStats"]["submitIntervalP95Ns"].is_null());
+        assert_eq!(value["hud"]["frameStats"]["submitIntervalSamples"], 0);
         assert_eq!(value["hud"]["frameStats"]["videoSeq"], 0);
     }
 
