@@ -153,10 +153,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
 
       case 'new_ticket':
         if (_state.service.running) {
-          return const YqCommandResult(
-            ok: false,
-            message: '系统服务接管期间无法刷新直连票据',
-          );
+          return const YqCommandResult(ok: false, message: '系统服务接管期间无法刷新直连票据');
         }
         final code = _randomCode(6);
         _state = _state.copyWith(
@@ -166,6 +163,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         );
         return const YqCommandResult(ok: true);
 
+      case 'disconnect_controlled':
       case 'disconnect_all':
         _state = _state.copyWith(
           beingControlled: false,
@@ -183,6 +181,10 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         _state = _state.copyWith(
           clearPrompt: true,
           beingControlled: action == 'control' || action == 'view',
+          controlledSession: YqControlledSession(
+            startedAtMs: DateTime.now().millisecondsSinceEpoch,
+            readOnly: action == 'view',
+          ),
           assistHint: action == 'reject' ? '已拒绝远程协助请求' : '已授权远端会话',
         );
         return const YqCommandResult(ok: true);
@@ -257,9 +259,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         _state = _state.copyWith(directPhysicalNic: enabled);
         return YqCommandResult(
           ok: true,
-          message: enabled
-              ? '局域网连接将优先使用物理网卡'
-              : '已恢复系统默认路由',
+          message: enabled ? '局域网连接将优先使用物理网卡' : '已恢复系统默认路由',
         );
 
       case 'set_network_route_mode':
@@ -341,8 +341,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         final mockLan = <YqLanDeviceItem>[
           const YqLanDeviceItem(
             id: 'lan:bGFuLW1lZXRpbmctNGs',
-            endpointId:
-                'aa11bb22cc33dd44ee55ff6600112233aa11bb22cc33dd44ee55ff6600112233',
+            endpointId: 'aa11bb22cc33dd44ee55ff6600112233aa11bb22cc33dd44ee55ff6600112233',
             shortId: '',
             name: '会议室 4K 大屏',
             platform: 'Windows',
@@ -353,8 +352,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           ),
           YqLanDeviceItem(
             id: 'lan:ZGVzaWduLXJlbmRlci1ob3N0',
-            endpointId:
-                '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff',
+            endpointId: '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff',
             shortId: '619204831',
             name: '设计部渲染主机',
             platform: 'Windows',
@@ -658,7 +656,8 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             ? '已进入免画面后台文件管理模式'
             : '离线演示会话';
         int rttMs = 14;
-        if (target.startsWith('lan:')) {
+        final lan = target.startsWith('lan:');
+        if (lan) {
           YqLanDeviceItem? matchedLan;
           for (final item in _state.lanDevices) {
             if (item.id == target) {
@@ -703,6 +702,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         mockLastConnectCode = code;
         mockLastConnectHeadless = headlessTerminal;
         mockLastConnectHeadlessFiles = headlessFiles;
+        final original = lan && !headlessTerminal && !headlessFiles;
         final isReadOnly = permission == 'view';
         final terminalState = headlessTerminal
             ? (isReadOnly
@@ -741,11 +741,15 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             frameSeq: 1,
             rttMs: rttMs,
             fps: 60,
-            bitrateKbps: 8000,
-            qualityTier: YqQualityTier.hd,
+            hudPathKind: lan ? 'lan' : 'unknown',
+            bitrateKbps: original ? 24000 : 8000,
+            qualityTier: original ? YqQualityTier.original : YqQualityTier.hd,
             qualitySupported: true,
             privacyMode: false,
             privacySupported: !isReadOnly,
+            powerSessionId: isReadOnly || headlessTerminal || headlessFiles
+                ? ''
+                : 'mock-power-${_sessionEpoch + 1}',
             fileSupported: !isReadOnly,
             headlessTerminal: headlessTerminal,
             headlessFiles: headlessFiles,
@@ -883,6 +887,9 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         );
         return const YqCommandResult(ok: true);
 
+      case 'remote_power':
+        return const YqCommandResult(ok: true);
+
       case 'set_privacy_mode':
         final enabled = cmd['enabled'] == true;
         if (_state.session.readOnly || !_state.session.privacySupported) {
@@ -936,7 +943,9 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           // A window suspension keeps the current workbench. The simulated
           // receiver must explicitly publish the next frame after resume.
           if (paused) {
-            _state = _state.copyWith(session: _state.session.copyWith(frameSeq: 0));
+            _state = _state.copyWith(
+              session: _state.session.copyWith(frameSeq: 0),
+            );
           }
           return const YqCommandResult(ok: true);
         }
@@ -947,9 +956,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             headlessTerminal: nextHeadlessTerminal,
             headlessFiles: keepHeadlessFiles,
             notice: paused
-                ? (keepHeadlessFiles
-                      ? '已暂停视频流（免画面后台文件）'
-                      : '已暂停视频流（免桌面终端）')
+                ? (keepHeadlessFiles ? '已暂停视频流（免画面后台文件）' : '已暂停视频流（免桌面终端）')
                 : '已开启远程桌面视频流',
           ),
         );
@@ -1310,6 +1317,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
                 direction: 'local_to_remote',
                 kind: 'files',
                 batchId: prevClip.batchId + 1,
+                transferIds: [for (final item in added) item.id],
                 fileCount: paths.length,
                 doneCount: 0,
                 totalBytes: totalBytes,
@@ -1513,10 +1521,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       case 'clipboard_confirm_sync':
         final clip = _state.session.clipboardSync;
         if (clip.phase != 'confirm') {
-          return const YqCommandResult(
-            ok: false,
-            message: '当前没有待确认的剪贴板同步批次',
-          );
+          return const YqCommandResult(ok: false, message: '当前没有待确认的剪贴板同步批次');
         }
         final batchId = clip.batchId > 0 ? clip.batchId : 1;
         final direction = clip.direction == 'none'
@@ -1556,6 +1561,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
               direction: direction,
               kind: kind,
               batchId: batchId,
+              transferIds: [if (kind == 'files') mockItem.id],
               fileCount: count,
               doneCount: 0,
               totalBytes: total,
@@ -1573,14 +1579,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         final ft = _state.session.fileTransfer;
         final updatedTransfers = ft.transfers
             .map((t) {
-              final isClipBatch =
-                  t.id == 'mock-clip-${clip.batchId}' ||
-                  t.id.startsWith('mock-clip-') ||
-                  (clip.phase == 'syncing' &&
-                      clip.direction == 'local_to_remote' &&
-                      t.isActive &&
-                      t.direction == YqTransferDirection.send);
-              if (!isClipBatch || !t.isActive) return t;
+              if (!t.isActive || !clip.transferIds.contains(t.id)) return t;
               return t.copyWith(
                 state: YqTransferState.failed,
                 stateLabel: '已取消',
@@ -1608,10 +1607,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       case 'clipboard_pull_resumable':
         final clip = _state.session.clipboardSync;
         if (!clip.canPullResumable && clip.isIdle) {
-          return const YqCommandResult(
-            ok: false,
-            message: '当前没有可断点续传的剪贴板批次',
-          );
+          return const YqCommandResult(ok: false, message: '当前没有可断点续传的剪贴板批次');
         }
         final batchId = clip.batchId > 0 ? clip.batchId : 1;
         final direction = clip.direction == 'none'
@@ -1666,6 +1662,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
               direction: direction,
               kind: kind,
               batchId: batchId,
+              transferIds: [transferId],
               fileCount: count,
               doneCount: clip.doneCount,
               totalBytes: total,
@@ -1708,8 +1705,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         }
         if (vdd.ready) {
           final backend = vdd.backend.isNotEmpty ? vdd.backend : 'MttVDD';
-          final msg =
-              '已检测到虚拟显示器驱动（$backend），支持自适应零黑边分辨率、无屏兜底与无线扩展副屏';
+          final msg = '已检测到虚拟显示器驱动（$backend），支持自适应零黑边分辨率、无屏兜底与无线扩展副屏';
           _state = _state.copyWith(
             vdd: vdd.copyWith(backend: backend, statusMessage: msg),
           );
@@ -1717,9 +1713,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         }
         const notFoundMsg =
             '未检测到本机虚拟显示器驱动，可点击「安装驱动」或前往开源 MttVDD 安装以启用无屏保底与扩展副屏';
-        _state = _state.copyWith(
-          vdd: vdd.copyWith(statusMessage: notFoundMsg),
-        );
+        _state = _state.copyWith(vdd: vdd.copyWith(statusMessage: notFoundMsg));
         return const YqCommandResult(ok: true, message: notFoundMsg);
 
       case 'vdd_install':
@@ -1737,8 +1731,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           );
           return const YqCommandResult(ok: false, message: msg);
         }
-        const installedMsg =
-            '已安装并就绪虚拟显示器驱动（MttVDD），支持主控自适应分辨率、无屏远控与无线扩展副屏';
+        const installedMsg = '已安装并就绪虚拟显示器驱动（MttVDD），支持主控自适应分辨率、无屏远控与无线扩展副屏';
         _state = _state.copyWith(
           vdd: vdd.copyWith(
             installed: true,
@@ -1764,16 +1757,10 @@ extension _YqFfiBridgeMock on YqFfiBridge {
 
       case 'set_virtual_display':
         if (_state.session.readOnly) {
-          return const YqCommandResult(
-            ok: false,
-            message: '仅观看模式下不可切换虚拟显示模式',
-          );
+          return const YqCommandResult(ok: false, message: '仅观看模式下不可切换虚拟显示模式');
         }
         if (!_state.session.virtualDisplaySupported) {
-          return const YqCommandResult(
-            ok: false,
-            message: '远端设备暂不支持虚拟显示器协议',
-          );
+          return const YqCommandResult(ok: false, message: '远端设备暂不支持虚拟显示器协议');
         }
         final mode = YqVirtualDisplayMode.fromWire(cmd['mode']);
         final rawW = (cmd['width'] is num)
@@ -2156,8 +2143,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
 
       case 'network_doctor_run':
         final parsedServer = Uri.tryParse(_state.serverUrl.trim());
-        final hostLabel =
-            (parsedServer != null && parsedServer.host.isNotEmpty)
+        final hostLabel = (parsedServer != null && parsedServer.host.isNotEmpty)
             ? parsedServer.host
             : Uri.parse(kYqBuiltinServerUrl).host;
         final lanOk = _state.lanDiscovery;
@@ -2305,7 +2291,8 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       case 'export_diagnostic_bundle':
         return const YqCommandResult(
           ok: true,
-          message: r'已导出脱敏诊断包：C:\Users\Demo\Downloads\YQdesk\yqdesk-diag-mock.zip',
+          message:
+              r'已导出脱敏诊断包：C:\Users\Demo\Downloads\YQdesk\yqdesk-diag-mock.zip',
         );
 
       default:
@@ -2859,9 +2846,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           if (isSelf) {
             return d.copyWith(gnbIp: '10.199.0.1', gnbDirect: true);
           }
-          return d.gnbIp.isEmpty
-              ? d
-              : d.copyWith(gnbIp: '', gnbDirect: false);
+          return d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: '', gnbDirect: false);
         })
         .toList(growable: false);
 
@@ -2914,10 +2899,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
   YqCommandResult _handleMockGnbRefresh() {
     final gnb = _state.gnb;
     if (gnb.busy) {
-      return const YqCommandResult(
-        ok: false,
-        message: 'OpenGNB 组网操作正在执行中，请稍候',
-      );
+      return const YqCommandResult(ok: false, message: 'OpenGNB 组网操作正在执行中，请稍候');
     }
     if (gnb.running) {
       final directCount = gnb.peers.where((p) => p.direct).length;
@@ -2947,7 +2929,6 @@ extension _YqFfiBridgeMock on YqFfiBridge {
     );
     return YqCommandResult(ok: ready, message: msg);
   }
-
 
   String _randomCode(int length) {
     const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';

@@ -94,9 +94,13 @@ class _YqDeskAppState extends State<YqDeskApp> {
       final FutureOr<YqFfiBridge> pending =
           widget.bridge ??
           widget.createBridge?.call() ??
-          (Platform.isWindows
-              ? YqFfiBridge.createWindows(isActive: () => mounted)
-              : YqFfiBridge.create());
+          switch (Platform.operatingSystem) {
+            'windows' => YqFfiBridge.createWindows(isActive: () => mounted),
+            'android' => YqVideoTextureChannel.androidDataDirectory().then(
+              (path) => YqFfiBridge.create(dataDir: path),
+            ),
+            _ => YqFfiBridge.create(),
+          };
       if (pending is Future<YqFfiBridge>) {
         deferred = true;
         final bridge = await pending;
@@ -479,7 +483,8 @@ class _YqDeskAppState extends State<YqDeskApp> {
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                '$status  ${label.isEmpty ? '远程桌面' : label}  ${failed ? '' : session.sessionTime}',
+                session.powerNotice ??
+                    '$status  ${label.isEmpty ? '远程桌面' : label}  ${failed ? '' : session.sessionTime}',
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(color: colors.onPrimaryContainer),
               ),

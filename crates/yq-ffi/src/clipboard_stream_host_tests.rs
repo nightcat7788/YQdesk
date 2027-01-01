@@ -61,6 +61,44 @@ impl VirtualClipboardMounter for InMemoryTestMounter {
     }
 }
 
+#[tokio::test]
+async fn controlled_virtual_progress_follows_reads_and_clears_on_cancel_or_disconnect() {
+    let (_enabled, enabled) = watch::channel(true);
+    let (tx, _rx) = mpsc::channel(16);
+    let (host, pump) = VirtualClipboardHost::new_controlled(
+        None,
+        tx,
+        None,
+        enabled,
+        Arc::new(InMemoryTestMounter::default()),
+    );
+    host.handle_wire_message(ClipboardMessage::VirtualEntriesOffer {
+        batch_id: 12,
+        entries: vec![ClipboardVirtualEntry {
+            rel_path: "private.txt".into(),
+            size: 100,
+            is_dir: false,
+        }],
+    })
+    .await;
+    assert!(host.controlled_transfers().is_empty());
+    let (id, _) = host.open_stream(12, 0, 100).unwrap();
+    host.on_bytes_read(12, 0, 25, false);
+    let rows = host.controlled_transfers();
+    assert_eq!(rows[0].direction, "recv");
+    assert_eq!(rows[0].progress, 0.25);
+    assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+    host.on_stream_dropped(12, 0, id, true);
+    assert!(host.controlled_transfers().is_empty());
+    let (id, _) = host.open_stream(12, 0, 100).unwrap();
+    host.on_bytes_read(12, 0, 100, true);
+    host.on_stream_dropped(12, 0, id, false);
+    assert_eq!(host.controlled_transfers()[0].state, "done");
+    host.abort_all_and_revoke();
+    assert!(host.controlled_transfers().is_empty());
+    pump.abort();
+}
+
 async fn wait_for_phase(state: &AppState, want: &str) -> ClipboardSyncSnapshot {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -250,6 +288,10 @@ async fn bidirectional_virtual_clipboard_streams_multichunk_tree_via_com_and_blo
     assert_eq!(done_snap.primary_path, "");
     assert_eq!((done_snap.done_count, done_snap.file_count), (3, 3));
     assert_eq!(done_snap.transferred_bytes, done_snap.total_bytes);
+    let sent = rem_host.controlled_transfers();
+    assert_eq!(sent[0].direction, "send");
+    assert_eq!(sent[0].state, "done");
+    assert_eq!(sent[0].done_bytes, done_snap.total_bytes);
 
     // Also verify opening & immediately dropping `0 B` `.gitkeep` (`lindex = 2`) without calling `Read`
     // does NOT falsely flash `"已取消本次粘贴"`.
@@ -559,11 +601,8 @@ async fn smart_dual_mode_virtual_resumable_hint_and_clipboard_pull_resumable_mou
         Arc::new(Arc::clone(&controlled_sess)) as Arc<dyn FileTransport>,
         rem_lw_tx,
         None,
+        Some(Arc::clone(&rem_vhost)),
     );
-    let rem_vhost_lookup = Arc::clone(&rem_vhost);
-    stage_coord.set_resumable_roots_lookup(Arc::new(move |bid| {
-        rem_vhost_lookup.source_roots_for_batch(bid)
-    }));
 
     // Control + file stream pumps.
     let mut ctrl_sub = controller_sess.subscribe_control();

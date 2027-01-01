@@ -9,8 +9,10 @@ import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/device_overview.dart';
 import '../widgets/dialogs.dart';
+import '../widgets/transfer_progress_window.dart';
 import 'access_setup_screen.dart';
 import 'assist_screen.dart';
+import 'controlled_session_screen.dart';
 import 'devices_screen.dart';
 import 'gnb_screen.dart';
 import 'settings_screen.dart';
@@ -62,6 +64,7 @@ class _HomeShellState extends State<HomeShell> {
   bool _quickConnectOpen = false;
   DeviceListIndex? _directory;
   bool _initialPageChosen = false;
+  int? _collapsedSession;
   _DeviceIdentity? get _selection => widget.deviceSelection._value;
   set _selection(_DeviceIdentity? value) =>
       widget.deviceSelection._value = value;
@@ -267,8 +270,56 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: widget.bridge,
-      builder: (context, _) => _buildContent(context),
+      builder: (context, _) {
+        final state = widget.bridge.state;
+        final session = state.controlledSession;
+        if (!state.beingControlled) _collapsedSession = null;
+        final expanded =
+            state.beingControlled &&
+            session != null &&
+            _collapsedSession != session.startedAtMs;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Offstage(
+              offstage: expanded,
+              child: ExcludeFocus(
+                excluding: expanded,
+                child: TickerMode(
+                  enabled: !expanded,
+                  child: _buildContent(context),
+                ),
+              ),
+            ),
+            if (expanded)
+              ControlledSessionScreen(
+                session: session,
+                onCollapse: () =>
+                    setState(() => _collapsedSession = session.startedAtMs),
+                onDisconnect: () => _disconnectIncoming(session.startedAtMs),
+              ),
+            if (state.beingControlled)
+              TransferProgressWindow(bridge: widget.bridge, controlled: true),
+          ],
+        );
+      },
     );
+  }
+
+  void _disconnectIncoming(int? startedAtMs) {
+    final current = widget.bridge.state;
+    if (!current.beingControlled ||
+        current.controlledSession?.startedAtMs != startedAtMs) {
+      return;
+    }
+    final result = widget.bridge.disconnectControlled();
+    if (!result.ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(result.message.isEmpty ? '断开远程协助失败' : result.message),
+        ),
+      );
+    }
   }
 
   Widget _buildContent(BuildContext context) {
@@ -341,13 +392,24 @@ class _HomeShellState extends State<HomeShell> {
       ),
     };
 
-    final controlledBanner = state.beingControlled
-        ? _BeingControlledStrip(onDisconnectAll: widget.bridge.disconnectAll)
-        : const SizedBox.shrink();
+    final incoming = state.controlledSession;
+    final controlledCard = state.beingControlled && incoming != null
+        ? ControlledSessionCard(
+            session: incoming,
+            onExpand: () => setState(() => _collapsedSession = null),
+          )
+        : null;
 
     final workspace = Column(
       children: [
-        controlledBanner,
+        if (state.beingControlled && incoming == null)
+          _BeingControlledStrip(
+            onDisconnectAll: () => _disconnectIncoming(null),
+          )
+        else if (!isDesktop && controlledCard != null)
+          controlledCard
+        else
+          const SizedBox.shrink(),
         if (isDesktop)
           _DesktopPrecisionTopBar(
             key: const Key('desktop_precision_top_bar'),
@@ -378,6 +440,7 @@ class _HomeShellState extends State<HomeShell> {
             children: [
               _DesktopSidebar(
                 key: const Key('desktop_sidebar'),
+                controlledCard: controlledCard,
                 currentTab: _currentTab,
                 directory: directory,
                 selected: selected,
@@ -492,6 +555,7 @@ class _HomeShellState extends State<HomeShell> {
 class _DesktopSidebar extends StatelessWidget {
   const _DesktopSidebar({
     super.key,
+    this.controlledCard,
     required this.currentTab,
     required this.directory,
     required this.selected,
@@ -503,6 +567,7 @@ class _DesktopSidebar extends StatelessWidget {
     required this.onAccountTap,
   });
 
+  final Widget? controlledCard;
   final YqNavTab currentTab;
   final DeviceListIndex? directory;
   final YqDeviceItem? selected;
@@ -571,7 +636,10 @@ class _DesktopSidebar extends StatelessWidget {
         builder: (context, constraints) => SingleChildScrollView(
           primary: false,
           child: SizedBox(
-            height: math.max(472, constraints.maxHeight),
+            height: math.max(
+              controlledCard == null ? 472 : 578,
+              constraints.maxHeight,
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -588,6 +656,7 @@ class _DesktopSidebar extends StatelessWidget {
                     ),
                   ),
                 ),
+                ?controlledCard,
                 const SizedBox(height: 10),
                 item(YqNavTab.devices),
                 item(YqNavTab.assist),

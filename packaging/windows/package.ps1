@@ -31,20 +31,18 @@ $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPat
 if (Test-Path -LiteralPath $output) { throw "Output already exists, choose a new directory: $output" }
 
 $pubspec = Get-Content -Raw -LiteralPath (Join-Path $root 'app_flutter/pubspec.yaml')
-if ($pubspec -notmatch '(?m)^version:\s*(([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+))\s*$') { throw 'Invalid Flutter build version' }
+if ($pubspec -notmatch '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$') { throw 'Expected version major.minor.patch' }
 $build = $Matches[1]
-$expected = $Matches[2]
-$buildNumber = $Matches[3]
-$windowsVersion = "$expected.$buildNumber"
+$windowsVersion = "$build.0"
 foreach ($component in $windowsVersion.Split('.')) {
     if ($component -notmatch '^(0|[1-9][0-9]{0,4})$' -or [int]$component -gt 65535) {
         throw "Invalid Windows version component in Flutter $build"
     }
 }
-if ($PSBoundParameters.ContainsKey('Version') -and $Version -cnotin @($expected, "v$expected")) {
+if ($PSBoundParameters.ContainsKey('Version') -and $Version -cnotin @($build, "v$build")) {
     throw "Requested version '$Version' does not match Flutter $build"
 }
-$Version = $expected
+$Version = $build
 foreach ($crate in 'yq-ffi', 'yq-service', 'yq-cli') {
     $manifest = Get-Content -Raw -LiteralPath (Join-Path $root "crates/$crate/Cargo.toml")
     if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"' -or $Matches[1] -ne $Version) {
@@ -295,7 +293,7 @@ try {
         }
         $name
     }
-    & $IsccPath '/Q' "/DAppVersion=$Version" "/DAppBuild=$buildNumber" "/DPackageDir=$payload" "/DPayloadManifest=$manifest" "/DPayloadNames=$($names -join '|')" "/O$artifacts" (Join-Path $PSScriptRoot 'yqdesk.iss')
+    & $IsccPath '/Q' "/DAppVersion=$Version" "/DPackageDir=$payload" "/DPayloadManifest=$manifest" "/DPayloadNames=$($names -join '|')" "/O$artifacts" (Join-Path $PSScriptRoot 'yqdesk.iss')
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $setup -PathType Leaf) -or !(Get-Item -LiteralPath $setup).Length) {
         throw "Installer compilation failed (ISCC exit $LASTEXITCODE)"
     }

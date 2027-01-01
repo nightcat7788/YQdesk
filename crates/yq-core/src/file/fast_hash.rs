@@ -20,8 +20,8 @@ use super::engine::FileTransport;
 use super::sink::OfferMeta;
 use super::source::wait_while_paused;
 use crate::protocol::{
-    ControlMessage, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN, FILE_MAX_SIZE, FILE_STREAMS, TransferId,
-    encode_chunk_header,
+    ControlMessage, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN, FILE_MAX_SIZE,
+    FILE_STREAMS, TransferId, encode_chunk_header,
 };
 use crate::transport::priority;
 
@@ -382,7 +382,7 @@ pub(crate) async fn run_ultra_outbound(
         send.write_all(&id)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let (tx, mut rx) = mpsc::channel::<(u64, Vec<u8>)>(4);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4);
         txs.push(tx);
         let counter = Arc::clone(&done);
         let mut cancel_rx = cancelled.clone();
@@ -396,17 +396,14 @@ pub(crate) async fn run_ultra_outbound(
                         }
                     }
                     item = rx.recv() => {
-                        let Some((offset, chunk)) = item else {
+                        let Some(frame) = item else {
                             break;
                         };
-                        let header = encode_chunk_header(offset, chunk.len() as u32);
-                        send.write_all(&header)
+                        let payload_len = frame.len() - FILE_CHUNK_HEADER_LEN;
+                        send.write_chunk(frame.into())
                             .await
                             .map_err(|e| io::Error::other(e.to_string()))?;
-                        send.write_all(&chunk)
-                            .await
-                            .map_err(|e| io::Error::other(e.to_string()))?;
-                        counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        counter.fetch_add(payload_len as u64, Ordering::Relaxed);
                     }
                 }
             }
@@ -428,6 +425,10 @@ pub(crate) async fn run_ultra_outbound(
     }
 
     let mut file = file_io.open_read(path).await?;
+    // Segments are contiguous. Only a resumed transfer needs a seek.
+    if aligned_start > 0 {
+        file.seek(SeekFrom::Start(aligned_start)).await?;
+    }
     let chunk_len = u64::from(meta.chunk_len);
     let mut stream_cursor = 0usize;
     let mut read_err: Option<io::Error> = None;
@@ -436,10 +437,6 @@ pub(crate) async fn run_ultra_outbound(
         let Some((seg_start, seg_end)) = segment_range(seg_idx, meta.size, seg_bytes) else {
             break;
         };
-        if let Err(e) = file.seek(SeekFrom::Start(seg_start)).await {
-            read_err = Some(e);
-            break;
-        }
         let mut hasher = Sha256::new();
         let mut offset = seg_start;
         while offset < seg_end {
@@ -448,15 +445,19 @@ pub(crate) async fn run_ultra_outbound(
                 break 'segments;
             }
             let want = (seg_end - offset).min(chunk_len) as usize;
-            let mut buf = vec![0u8; want];
-            if let Err(e) = file.read_exact(&mut buf).await {
+            // Hand QUIC the owned frame without copying the payload into a
+            // second send buffer. Only file bytes enter the segment digest.
+            let mut frame = vec![0u8; FILE_CHUNK_HEADER_LEN + want];
+            let (header, payload) = frame.split_at_mut(FILE_CHUNK_HEADER_LEN);
+            header.copy_from_slice(&encode_chunk_header(offset, want as u32));
+            if let Err(e) = file.read_exact(payload).await {
                 read_err = Some(e);
                 break 'segments;
             }
-            hasher.update(&buf);
+            hasher.update(payload);
             let tx = &txs[stream_cursor % stream_count];
             stream_cursor = stream_cursor.wrapping_add(1);
-            if tx.send((offset, buf)).await.is_err() {
+            if tx.send(frame).await.is_err() {
                 read_err = Some(io::Error::other("ultra writer stream closed"));
                 break 'segments;
             }

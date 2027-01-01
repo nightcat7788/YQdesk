@@ -109,7 +109,16 @@ fn hidden_file_child_roles_parse_but_are_not_listed() {
     };
     assert_eq!(args.seconds, 5);
     assert_eq!(args.size_mb, 16);
-    assert_eq!(args.report, PathBuf::from("controlled.json"));
+    assert_eq!(args.report, Some(PathBuf::from("controlled.json")));
+
+    let controlled = Cli::try_parse_from([
+        "yq-bench",
+        "_file_controlled",
+        "--ticket-file",
+        "ticket.txt",
+    ])
+    .expect("the parent starts the controlled child without a report path");
+    assert!(matches!(controlled.command, Command::FileControlled(args) if args.report.is_none()));
 
     let cli = Cli::parse_from([
         "yq-bench",
@@ -126,7 +135,7 @@ fn hidden_file_child_roles_parse_but_are_not_listed() {
     let Command::FileController(args) = cli.command else {
         panic!("the _file_controller subcommand should parse into Command::FileController");
     };
-    assert_eq!(args.report, PathBuf::from("controller.json"));
+    assert_eq!(args.report, Some(PathBuf::from("controller.json")));
 
     let help = Cli::command().render_help().to_string();
     assert!(

@@ -30,120 +30,205 @@ YqState _connectedStreamState({
 }
 
 void main() {
-  test(
-    'YqClipboardSyncState parses JSON strictly, falls back safely to idle, and implements copyWith/==/hashCode',
-    () {
-      // Missing clipboardSync in legacy session payload falls back to idle.
-      final legacy = YqState.fromJson(const {
-        'deviceId': '482910635',
-        'session': {'phase': 'connected', 'clipboardOn': true},
-      });
-      expect(legacy.session.clipboardSync, const YqClipboardSyncState());
-      expect(legacy.session.clipboardSync.phase, 'idle');
-      expect(legacy.session.clipboardSync.direction, 'none');
-      expect(legacy.session.clipboardSync.kind, 'none');
-      expect(legacy.session.clipboardSync.isVisible, isFalse);
-      expect(legacy.session.clipboardSync.progress, 0.0);
+  test('YqClipboardSyncState parses JSON strictly, falls back safely to idle, and implements copyWith/==/hashCode', () {
+    // Missing clipboardSync in legacy session payload falls back to idle.
+    final legacy = YqState.fromJson(const {
+      'deviceId': '482910635',
+      'session': {'phase': 'connected', 'clipboardOn': true},
+    });
+    expect(legacy.session.clipboardSync, const YqClipboardSyncState());
+    expect(legacy.session.clipboardSync.phase, 'idle');
+    expect(legacy.session.clipboardSync.direction, 'none');
+    expect(legacy.session.clipboardSync.kind, 'none');
+    expect(legacy.session.clipboardSync.transferIds, isEmpty);
+    expect(legacy.session.clipboardSync.isVisible, isFalse);
+    expect(legacy.session.clipboardSync.progress, 0.0);
 
-      // Unknown enum strings and negative numbers normalize safely.
-      final malformed = YqClipboardSyncState.fromJson(const {
-        'phase': 'UNKNOWN_PHASE',
-        'direction': 'sideways',
-        'kind': 'folder',
-        'batchId': -3,
-        'fileCount': -1,
-        'doneCount': -2,
-        'totalBytes': -100,
-        'transferredBytes': -50,
-      });
-      expect(malformed.phase, 'idle');
-      expect(malformed.direction, 'none');
-      expect(malformed.kind, 'none');
-      expect(malformed.batchId, 0);
-      expect(malformed.fileCount, 0);
-      expect(malformed.totalBytes, 0);
-      expect(malformed.isVisible, isFalse);
+    // Unknown enum strings and negative numbers normalize safely.
+    final malformed = YqClipboardSyncState.fromJson(const {
+      'phase': 'UNKNOWN_PHASE',
+      'direction': 'sideways',
+      'kind': 'folder',
+      'batchId': -3,
+      'transferIds': [null, 123, ''],
+      'fileCount': -1,
+      'doneCount': -2,
+      'totalBytes': -100,
+      'transferredBytes': -50,
+    });
+    expect(malformed.phase, 'idle');
+    expect(malformed.direction, 'none');
+    expect(malformed.kind, 'none');
+    expect(malformed.batchId, 0);
+    expect(malformed.transferIds, isEmpty);
+    expect(malformed.fileCount, 0);
+    expect(malformed.totalBytes, 0);
+    expect(malformed.isVisible, isFalse);
 
-      // Full contract payload matching Rust ClipboardSyncSnapshot camelCase fields.
-      final parsed = YqState.fromJson(const {
-        'session': {
-          'phase': 'connected',
-          'clipboardSync': {
-            'phase': 'syncing',
-            'direction': 'remote_to_local',
-            'kind': 'files',
-            'batchId': 42,
-            'fileCount': 4,
-            'doneCount': 2,
-            'totalBytes': 104857600,
-            'transferredBytes': 52428800,
-            'message': '正在拉取远端剪贴板文件',
-            'primaryPath': r'C:\Users\Demo\Downloads\YQdesk\assets.zip',
-          },
+    // Full contract payload matching Rust ClipboardSyncSnapshot camelCase fields.
+    final parsed = YqState.fromJson(const {
+      'session': {
+        'phase': 'connected',
+        'clipboardSync': {
+          'phase': 'syncing',
+          'direction': 'remote_to_local',
+          'kind': 'files',
+          'batchId': 42,
+          'transferIds': ['transfer-1', 'transfer-2'],
+          'fileCount': 4,
+          'doneCount': 2,
+          'totalBytes': 104857600,
+          'transferredBytes': 52428800,
+          'message': '正在拉取远端剪贴板文件',
+          'primaryPath': r'C:\Users\Demo\Downloads\YQdesk\assets.zip',
         },
-      }).session.clipboardSync;
+      },
+    }).session.clipboardSync;
 
-      expect(parsed.isVisible, isTrue);
-      expect(parsed.isSyncing, isTrue);
-      expect(parsed.isRemoteToLocal, isTrue);
-      expect(parsed.kind, 'files');
-      expect(parsed.batchId, 42);
-      expect(parsed.fileCount, 4);
-      expect(parsed.doneCount, 2);
-      expect(parsed.totalBytes, 104857600);
-      expect(parsed.transferredBytes, 52428800);
-      expect(parsed.progress, closeTo(0.5, 1e-6));
-      expect(parsed.message, '正在拉取远端剪贴板文件');
-      expect(parsed.primaryPath, r'C:\Users\Demo\Downloads\YQdesk\assets.zip');
+    expect(parsed.isVisible, isTrue);
+    expect(parsed.isSyncing, isTrue);
+    expect(parsed.isRemoteToLocal, isTrue);
+    expect(parsed.kind, 'files');
+    expect(parsed.batchId, 42);
+    expect(parsed.transferIds, ['transfer-1', 'transfer-2']);
+    expect(parsed.fileCount, 4);
+    expect(parsed.doneCount, 2);
+    expect(parsed.totalBytes, 104857600);
+    expect(parsed.transferredBytes, 52428800);
+    expect(parsed.progress, closeTo(0.5, 1e-6));
+    expect(parsed.message, '正在拉取远端剪贴板文件');
+    expect(parsed.primaryPath, r'C:\Users\Demo\Downloads\YQdesk\assets.zip');
 
-      final cloned = YqClipboardSyncState.fromJson(parsed.toJson());
-      expect(cloned, equals(parsed));
-      expect(cloned.hashCode, equals(parsed.hashCode));
+    final cloned = YqClipboardSyncState.fromJson(parsed.toJson());
+    expect(cloned, equals(parsed));
+    expect(cloned.hashCode, equals(parsed.hashCode));
+    expect(parsed.copyWith(transferIds: const []), isNot(equals(parsed)));
 
-      final ready = parsed.copyWith(phase: 'ready');
-      expect(ready, isNot(equals(parsed)));
-      expect(ready.progress, 1.0);
-    },
-  );
+    final ready = parsed.copyWith(phase: 'ready');
+    expect(ready, isNot(equals(parsed)));
+    expect(ready.progress, 1.0);
+  });
 
-  test(
-    'YqFfiBridge.mock keeps default initialState idle and supports backward-compatible fileSend mountClipboard flag',
-    () {
+  test('YqFfiBridge.mock keeps default initialState idle and supports backward-compatible fileSend mountClipboard flag', () {
+    final bridge = YqFfiBridge.mock();
+    addTearDown(bridge.dispose);
+
+    expect(bridge.state.session.clipboardSync.phase, 'idle');
+    expect(bridge.state.session.clipboardSync.isVisible, isFalse);
+
+    bridge.setMockState(_connectedStreamState());
+    bridge.clearMockInputLogs();
+
+    // Default fileSend (e.g. from FileTransferDrawer) omits mountClipboard.
+    final normalRes = bridge.fileSend([r'C:\Demo\doc.pdf']);
+    expect(normalRes.ok, isTrue);
+    expect(bridge.mockDispatchedCommands.last, {
+      'op': 'file_send',
+      'paths': [r'C:\Demo\doc.pdf'],
+    });
+    expect(
+      bridge.mockDispatchedCommands.last.containsKey('mountClipboard'),
+      isFalse,
+    );
+    expect(bridge.state.session.clipboardSync.phase, 'idle');
+
+    // Drag-drop fileSend with mountClipboard: true attaches flag and enters syncing.
+    final mountedRes = bridge.fileSend([
+      r'C:\Demo\archive.7z',
+    ], mountClipboard: true);
+    expect(mountedRes.ok, isTrue);
+    expect(bridge.mockDispatchedCommands.last, {
+      'op': 'file_send',
+      'paths': [r'C:\Demo\archive.7z'],
+      'mountClipboard': true,
+    });
+    expect(bridge.state.session.clipboardSync.phase, 'syncing');
+    expect(bridge.state.session.clipboardSync.direction, 'local_to_remote');
+    final tasks = bridge.state.session.fileTransfer.transfers;
+    final archive = tasks.singleWhere((item) => item.name == 'archive.7z');
+    expect(bridge.state.session.clipboardSync.transferIds, [archive.id]);
+    expect(bridge.clipboardCancelSync().ok, isTrue);
+    final after = bridge.state.session.fileTransfer.transfers;
+    expect(
+      after.singleWhere((item) => item.id == archive.id).isActive,
+      isFalse,
+    );
+    expect(
+      after.singleWhere((item) => item.name == 'doc.pdf').isActive,
+      isTrue,
+    );
+  });
+
+  testWidgets(
+    'desktop preview retains clipboard actions and yields to approval dialogs',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 760);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
       final bridge = YqFfiBridge.mock();
       addTearDown(bridge.dispose);
-
-      expect(bridge.state.session.clipboardSync.phase, 'idle');
-      expect(bridge.state.session.clipboardSync.isVisible, isFalse);
-
-      bridge.setMockState(_connectedStreamState());
-      bridge.clearMockInputLogs();
-
-      // Default fileSend (e.g. from FileTransferDrawer) omits mountClipboard.
-      final normalRes = bridge.fileSend([r'C:\Demo\doc.pdf']);
-      expect(normalRes.ok, isTrue);
-      expect(bridge.mockDispatchedCommands.last, {
-        'op': 'file_send',
-        'paths': [r'C:\Demo\doc.pdf'],
-      });
-      expect(
-        bridge.mockDispatchedCommands.last.containsKey('mountClipboard'),
-        isFalse,
+      bridge.connect(
+        target: '619204831',
+        code: '',
+        permission: 'view',
+        preview: true,
       );
-      expect(bridge.state.session.clipboardSync.phase, 'idle');
-
-      // Drag-drop fileSend with mountClipboard: true attaches flag and enters syncing.
-      final mountedRes = bridge.fileSend(
-        [r'C:\Demo\archive.7z'],
-        mountClipboard: true,
+      const confirm = YqClipboardSyncState(
+        phase: 'confirm',
+        direction: 'remote_to_local',
+        kind: 'files',
+        batchId: 91,
+        fileCount: 1,
+        totalBytes: 1024,
       );
-      expect(mountedRes.ok, isTrue);
-      expect(bridge.mockDispatchedCommands.last, {
-        'op': 'file_send',
-        'paths': [r'C:\Demo\archive.7z'],
-        'mountClipboard': true,
-      });
-      expect(bridge.state.session.clipboardSync.phase, 'syncing');
-      expect(bridge.state.session.clipboardSync.direction, 'local_to_remote');
+      bridge.setMockState(_connectedStreamState(clipboardSync: confirm));
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      Finder key(String name) => find.byKey(Key(name));
+      expect(key('live_device_overview'), findsOneWidget);
+      expect(key('clipboard_sync_confirm_btn').hitTestable(), findsOneWidget);
+      final virtual = confirm.copyWith(
+        phase: 'virtual_ready',
+        canPullResumable: true,
+      );
+      bridge.setMockState(_connectedStreamState(clipboardSync: virtual));
+      await tester.pumpAndSettle();
+      expect(key('clipboard_sync_dismiss_btn').hitTestable(), findsOneWidget);
+      await tester.tap(key('clipboard_sync_resumable_pull_btn'));
+      await tester.pumpAndSettle();
+      expect(key('live_device_overview'), findsOneWidget);
+      expect(key('transfer_progress_window'), findsOneWidget);
+      expect(key('clipboard_sync_cancel_btn'), findsOneWidget);
+      final active = bridge.state;
+      expect(active.session.clipboardSync.transferIds, [
+        active.session.fileTransfer.transfers.single.id,
+      ]);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      bridge.setMockState(
+        active.copyWith(
+          session: active.session.copyWith(
+            pinAlert: const YqPinAlert(
+              peerId: '619204831',
+              expectedKey: 'a',
+              actualKey: 'b',
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(key('transfer_progress_window'), findsNothing);
+      expect(find.text('远端设备公钥已变更'), findsOneWidget);
+      bridge.setMockState(
+        active.copyWith(
+          prompt: const YqPromptRequest(text: '等待授权', trustOffered: false),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(key('transfer_progress_window'), findsNothing);
+      bridge.setMockState(active);
+      await tester.pumpAndSettle();
+      expect(key('live_device_overview'), findsOneWidget);
+      expect(key('clipboard_sync_cancel_btn').hitTestable(), findsOneWidget);
     },
   );
 
@@ -412,10 +497,8 @@ void main() {
               batchId: 99,
               fileCount: 18,
               totalBytes: 640 * 1024 * 1024,
-              message:
-                  '检测到远端剪贴板包含 18 个超大工程文件（640.0 MB），点击确认后拉取到本地系统剪贴板',
-              primaryPath:
-                  r'C:\Users\Demo\Downloads\YQdesk\very_long_project_archive_2026_final_v2.7z',
+              message: '检测到远端剪贴板包含 18 个超大工程文件（640.0 MB），点击确认后拉取到本地系统剪贴板',
+              primaryPath: r'C:\Users\Demo\Downloads\YQdesk\very_long_project_archive_2026_final_v2.7z',
             ),
           ),
         ),
@@ -442,8 +525,7 @@ void main() {
               totalBytes: 640 * 1024 * 1024,
               transferredBytes: 640 * 1024 * 1024,
               message: '18 个大文件已写入本地剪贴板，可在任意资源管理器直接 Ctrl+V 粘贴',
-              primaryPath:
-                  r'C:\Users\Demo\Downloads\YQdesk\very_long_project_archive_2026_final_v2.7z',
+              primaryPath: r'C:\Users\Demo\Downloads\YQdesk\very_long_project_archive_2026_final_v2.7z',
             ),
           ),
         ),

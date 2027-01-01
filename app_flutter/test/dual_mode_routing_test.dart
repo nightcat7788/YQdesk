@@ -6,6 +6,30 @@ import 'package:yqdesk_flutter/src/models/yq_state.dart';
 import 'package:yqdesk_flutter/src/theme/yq_theme.dart';
 
 void main() {
+  test(
+    'LAN desktops use original quality without changing file-only sessions',
+    () {
+      for (final filesOnly in [false, true]) {
+        final bridge = YqFfiBridge.mock(initialState: const YqState());
+        addTearDown(bridge.dispose);
+        final result = bridge.connect(
+          target: 'lan:peer',
+          code: '123456',
+          permission: 'control',
+          headlessFiles: filesOnly,
+        );
+        expect(result.ok, isTrue);
+        final session = bridge.state.session;
+        expect(session.hudPathKind, 'lan');
+        expect(
+          session.qualityTier,
+          filesOnly ? YqQualityTier.hd : YqQualityTier.original,
+        );
+        expect(session.bitrateKbps, filesOnly ? 8000 : 24000);
+      }
+    },
+  );
+
   test('YqState & YqSessionState parse route mode and 5-kind link labels', () {
     final parsed = YqState.fromJson(const {
       'networkRouteMode': 'gnb_first',

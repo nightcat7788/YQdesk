@@ -1,5 +1,96 @@
 use super::*;
 
+fn controlled_state() -> Arc<AppState> {
+    let state = Arc::new(AppState::default());
+    state.update(|s| {
+        s.being_controlled = true;
+        s.controlled_session = Some(crate::state::ControlledSessionSnapshot {
+            peer_label: "test".to_owned(),
+            started_at_ms: 1,
+            read_only: false,
+            same_account: false,
+        });
+    });
+    state
+}
+
+#[tokio::test]
+async fn controlled_progress_is_private_bounded_and_tied_to_the_current_grant() {
+    let state = controlled_state();
+    let observer = ControlledTransfers::new(Arc::clone(&state));
+    let mut views = vec![TransferView {
+        id: [1; 16],
+        dir: Direction::Recv,
+        name: r"C:\private\work\报告.pdf".into(),
+        size: 20,
+        done: 5,
+        state: TransferState::Transferring,
+        local_path: Some("/private/work/report".into()),
+        error: Some("access denied: /private/work".into()),
+        queue_seq: 0,
+        is_folder: false,
+    }];
+    for seq in 1..40 {
+        views.push(TransferView {
+            id: [seq + 1; 16],
+            dir: Direction::Send,
+            state: TransferState::Done,
+            queue_seq: u64::from(seq),
+            ..views[0].clone()
+        });
+    }
+    observer.publish(&views, Vec::new());
+    let rows = state.snapshot().controlled_transfers;
+    assert_eq!(rows.len(), 32);
+    assert_eq!(rows[0].direction, "recv");
+    assert_eq!(rows[0].name, "报告.pdf");
+    assert_eq!(rows[0].progress, 0.25);
+    assert!(!rows[0].can_cancel && !rows[0].can_open_folder);
+    assert_eq!(rows.last().unwrap().progress, 1.0);
+    assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+    assert!(state.snapshot().session.file_transfer.transfers.is_empty());
+    let revision = state.revision();
+    observer.publish(&views, Vec::new());
+    assert_eq!(revision, state.revision());
+    for item in &mut views {
+        item.state = TransferState::Waiting;
+    }
+    let incoming = views.last_mut().unwrap();
+    incoming.state = TransferState::Transferring;
+    incoming.dir = Direction::Recv;
+    let clipboard = TransferItemSnapshot {
+        id: "clipboard-send-1".into(),
+        state: "transferring".into(),
+        ..Default::default()
+    };
+    observer.publish(&views, vec![clipboard]);
+    let rows = state.snapshot().controlled_transfers;
+    assert_eq!(rows.len(), 32);
+    assert_eq!(rows[0].id, "clipboard-send-1");
+    assert_eq!(rows.last().unwrap().state, "transferring");
+    state.update(|s| {
+        s.controlled_transfers.clear();
+        s.controlled_session.as_mut().unwrap().read_only = true;
+    });
+    observer.publish(&views, Vec::new());
+    assert!(state.snapshot().controlled_transfers.is_empty());
+    state.update(|s| {
+        let current = s.controlled_session.as_mut().unwrap();
+        current.read_only = false;
+        current.started_at_ms = 2;
+    });
+    observer.publish(&views, Vec::new());
+    assert!(state.snapshot().controlled_transfers.is_empty());
+    let current = ControlledTransfers::new(Arc::clone(&state));
+    current.publish(&views, Vec::new());
+    drop(observer);
+    assert_eq!(state.snapshot().controlled_transfers.len(), 32);
+    drop(current);
+    assert!(state.snapshot().controlled_transfers.is_empty());
+    state.update(|s| s.clear_controlled());
+    assert!(state.snapshot().controlled_transfers.is_empty());
+}
+
 #[test]
 fn receive_dir_from_prefers_override_and_falls_back_to_downloads() {
     let home = Some(PathBuf::from(r"C:\Users\Alice"));
@@ -477,11 +568,13 @@ async fn service_gated_file_host_blocks_lock_screen_and_private_dir_and_recovers
     }
 
     let (stream_tx, stream_rx) = mpsc::channel(16);
+    let host_state = controlled_state();
     let file_task = spawn_controlled_file_task_with_service(
         Arc::clone(&controlled),
         stream_rx,
         None,
         Some(svc_ctx),
+        Arc::clone(&host_state),
     );
     let incoming_pump = tokio::spawn({
         let controlled = Arc::clone(&controlled);
@@ -566,6 +659,38 @@ async fn service_gated_file_host_blocks_lock_screen_and_private_dir_and_recovers
     assert_eq!(PathBuf::from(&reply2.path), user_home);
     assert!(reply2.entries.iter().any(|e| e.name == "readme.txt"));
     assert!(user_home.join("Downloads").join("YQdesk").is_dir());
+
+    // An authorized pull must surface on the host while the offer is pending.
+    controller
+        .send_control(ControlMessage::FilePull {
+            request_id: 7,
+            path: user_home.join("readme.txt").to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !host_state
+            .lock()
+            .controlled_transfers
+            .iter()
+            .any(|row| row.name == "readme.txt" && row.direction == "send" && row.size == 11)
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("service did not publish the file offer");
+
+    // A lock with no more file messages must still retire this user's rows.
+    unlocked.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !host_state.lock().controlled_transfers.is_empty() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("stale transfer after lock");
+    unlocked.store(true, Ordering::Release);
 
     // 3. Even while logged in, browsing or pulling `private` (or pulling parent `svc_root`) is blocked!
     controller

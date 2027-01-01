@@ -26,6 +26,7 @@ use yq_core::transport::controller::ControllerSession;
 #[cfg(windows)]
 use yq_platform_windows::clipboard::WinClipboard;
 
+use crate::file_host::encode_transfer_id;
 pub use crate::folder_stage::ControlledClipboardStageCoordinator;
 #[cfg(test)]
 use crate::folder_stage::{ControlledStageTracker, StageOutcome};
@@ -81,6 +82,7 @@ fn files_snap(
         direction: dir.to_owned(),
         kind: "files".to_owned(),
         batch_id,
+        transfer_ids: Vec::new(),
         file_count,
         done_count,
         total_bytes,
@@ -803,6 +805,7 @@ impl ControllerClipboardCoordinator {
                         self.set_snapshot(snap);
                         return;
                     }
+                    self.track_transfers(batch_id, "remote_to_local", &transfer_ids);
                     *expected_ids = Some(transfer_ids);
                     guard.engine.clone()
                 }
@@ -1004,6 +1007,7 @@ impl ControllerClipboardCoordinator {
                                     || s.alt_name.as_deref() == Some(v.name.as_str()))
                         }) {
                             slot.transfer_id = Some(v.id);
+                            self.track_transfers(bid, "remote_to_local", &[v.id]);
                             *pull_in_flight = false;
                         }
                     }
@@ -1202,10 +1206,10 @@ impl ControllerClipboardCoordinator {
                 for tid in cids {
                     engine.cancel(tid);
                 }
-                self.set_snapshot(snap);
+                self.publish_file_progress(snap);
             }
             PostAction::PullNext(rpath, bid, snap) => {
-                self.set_snapshot(snap);
+                self.publish_file_progress(snap);
                 self.spawn_remote_pull(Arc::clone(engine), bid, rpath);
             }
             PostAction::MountLocal(bid, count, total, landed, write_tx) => {
@@ -1243,7 +1247,7 @@ impl ControllerClipboardCoordinator {
                             format!("挂载本地文件剪贴板失败：{err}"),
                         ),
                     };
-                    state.update(|s| s.session.clipboard_sync = snap);
+                    Self::update_file_progress(&state, snap);
                 });
             }
         }
@@ -1463,6 +1467,7 @@ impl ControllerClipboardCoordinator {
             && *batch_id == bid
         {
             offered_ids.push(tid);
+            self.track_transfers(bid, "local_to_remote", &[tid]);
             true
         } else {
             false
@@ -1548,22 +1553,52 @@ impl ControllerClipboardCoordinator {
         }
     }
 
+    fn track_transfers(&self, bid: u64, direction: &str, ids: &[TransferId]) {
+        let mut state = self.state.lock();
+        let current = &mut state.session.clipboard_sync;
+        if current.phase == "syncing"
+            && current.kind == "files"
+            && current.batch_id == bid
+            && current.direction == direction
+        {
+            current
+                .transfer_ids
+                .extend(ids.iter().map(encode_transfer_id));
+        }
+    }
+
     fn publish_file_progress(&self, snap: ClipboardSyncSnapshot) {
+        Self::update_file_progress(&self.state, snap);
+    }
+
+    fn update_file_progress(state: &AppState, mut snap: ClipboardSyncSnapshot) {
         // A mount ACK may have landed since reconciliation released the
         // coordinator lock. Compare and publish under only the state lock.
-        let mut state = self.state.lock();
-        let current = &state.session.clipboard_sync;
+        let mut state = state.lock();
+        let current = &mut state.session.clipboard_sync;
         if current.phase == "syncing"
             && current.kind == "files"
             && current.direction == snap.direction
             && current.batch_id == snap.batch_id
         {
-            state.session.clipboard_sync = snap;
+            snap.transfer_ids = std::mem::take(&mut current.transfer_ids);
+            *current = snap;
         }
     }
 
-    fn set_snapshot(&self, snap: ClipboardSyncSnapshot) {
-        self.state.update(|s| s.session.clipboard_sync = snap);
+    fn set_snapshot(&self, mut snap: ClipboardSyncSnapshot) {
+        self.state.update(|s| {
+            let current = &mut s.session.clipboard_sync;
+            if matches!(snap.phase.as_str(), "ready" | "error")
+                && snap.kind == "files"
+                && current.kind == "files"
+                && current.batch_id == snap.batch_id
+                && current.direction == snap.direction
+            {
+                snap.transfer_ids = std::mem::take(&mut current.transfer_ids);
+            }
+            *current = snap;
+        });
     }
 }
 

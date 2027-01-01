@@ -3362,43 +3362,14 @@ class SettingsScreenState extends State<SettingsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Text(
-                            'YQdesk',
-                            style: TextStyle(
-                              color: p.textPrimary,
-                              fontSize: 17,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.25,
-                            ),
-                          ),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.navActiveBg,
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                color: p.navActiveBorder.withAlpha(140),
-                                width: 1.0,
-                              ),
-                            ),
-                            child: Text(
-                              'Build $clientBuild',
-                              style: YqTheme.monoStyle(
-                                color: p.navActiveFg,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
+                      Text(
+                        'YQdesk',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.25,
+                        ),
                       ),
                       const SizedBox(height: 3),
                       Text(
@@ -3417,7 +3388,7 @@ class SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 16),
           const _AboutRow(
             label: '客户端版本',
-            value: 'v$clientVersion-flutter',
+            value: clientVersion,
             mono: true,
           ),
           const Divider(height: 20),
@@ -3435,7 +3406,7 @@ class SettingsScreenState extends State<SettingsScreen> {
             onPressed: () => showLicensePage(
               context: context,
               applicationName: 'YQdesk',
-              applicationVersion: '$clientVersion+$clientBuild',
+              applicationVersion: clientVersion,
               applicationIcon: const YqBrandMark(size: 42),
             ),
             icon: const Icon(Icons.description_outlined, size: 17),

@@ -319,8 +319,18 @@ class _YqNativeBindings {
 /// Platform MethodChannel wrapper for the Windows C++ DXGI texture registrar,
 /// native drag-and-drop file notifications, file picker, and cursor lock.
 class YqVideoTextureChannel {
+  static const _platform = MethodChannel('com.yqdesk/video_texture');
+
+  static Future<String> androidDataDirectory() async {
+    final path = await _platform.invokeMethod<String>('getDataDirectory');
+    if (path == null || !path.startsWith('/') || path.length == 1) {
+      throw YqStartupFailure.initializationFailed;
+    }
+    return path;
+  }
+
   YqVideoTextureChannel({MethodChannel? channel})
-    : _channel = channel ?? const MethodChannel('com.yqdesk/video_texture') {
+    : _channel = channel ?? _platform {
     _channel.setMethodCallHandler(_handleNativeCall);
   }
 
@@ -735,6 +745,16 @@ Future<void> _mapWindowsImage((String, SendPort) request) async {
   }
 }
 
+enum RemotePowerAction {
+  restart('重启'),
+  shutdown('关机');
+
+  const RemotePowerAction(this.label);
+  final String label;
+}
+
+typedef PowerPrompt = ({RemotePowerAction action, String name});
+
 /// Unified state & input bridge between Flutter UI and `yq_ffi`.
 class YqFfiBridge extends ChangeNotifier {
   YqFfiBridge._(
@@ -863,7 +883,7 @@ class YqFfiBridge extends ChangeNotifier {
     YqFfiBridge? bridge;
     var failure = YqStartupFailure.initializationFailed;
     try {
-      // Pass NULL to keep Rust's default_data_dir() authoritative.
+      // Without an explicit directory, Rust chooses the desktop default.
       final dirPtr = dataDir?.toNativeUtf8(allocator: calloc) ?? ffi.nullptr;
       try {
         if (native.init(dirPtr) != 0) throw failure;
@@ -1044,6 +1064,10 @@ class YqFfiBridge extends ChangeNotifier {
   int _lastNativeRevision = 0;
   String _lastConnectTarget = '';
   String _lastConnectPermission = 'control';
+  // Only a prompt survives the initial dial. Never retry a power command.
+  PowerPrompt? _powerPrompt;
+  PowerPrompt? get powerPrompt => _powerPrompt;
+  void clearPowerPrompt() => _powerPrompt = null;
   bool _lastConnectHeadlessTerminal = false;
   bool _lastConnectHeadlessFiles = false;
   bool _startInDesktopPreview = false;
@@ -1100,6 +1124,10 @@ class YqFfiBridge extends ChangeNotifier {
 
   void _updateSessionEpoch(YqSessionState prev, YqSessionState next) {
     desktopVisibility._observe(prev, next);
+    if (next.phase != YqSessionPhase.connecting &&
+        next.phase != YqSessionPhase.connected) {
+      _powerPrompt = null;
+    }
     if (prev.phase != next.phase ||
         prev.peerLabel != next.peerLabel ||
         (_pendingDisplay != null &&
@@ -1582,6 +1610,9 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult disconnectAll() => dispatch({'op': 'disconnect_all'});
 
+  YqCommandResult disconnectControlled() =>
+      dispatch({'op': 'disconnect_controlled'});
+
   YqCommandResult answerPrompt(
     String decision, {
     required String requestId,
@@ -1886,6 +1917,7 @@ class YqFfiBridge extends ChangeNotifier {
     bool headlessTerminal = false,
     bool headlessFiles = false,
     bool preview = false,
+    PowerPrompt? powerPrompt,
   }) {
     if (managingSessionWindow &&
         _state.session.isActive &&
@@ -1906,7 +1938,10 @@ class YqFfiBridge extends ChangeNotifier {
       _lastConnectHeadlessTerminal = headlessTerminal;
       _lastConnectHeadlessFiles = headlessFiles;
     }
-    return dispatch({
+    _powerPrompt = !headless && effectivePermission == 'control' && !preview
+        ? powerPrompt
+        : null;
+    final result = dispatch({
       'op': 'connect',
       'target': target,
       'code': code,
@@ -1914,6 +1949,8 @@ class YqFfiBridge extends ChangeNotifier {
       'headlessTerminal': headlessTerminal,
       'headlessFiles': headlessFiles,
     });
+    if (!result.ok) _powerPrompt = null;
+    return result;
   }
 
   YqCommandResult retryLastConnectWithCode(String code) {
@@ -2073,6 +2110,31 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult setPrivacyMode(bool enabled) =>
       dispatch({'op': 'set_privacy_mode', 'enabled': enabled});
+
+  String get powerSessionId {
+    final s = _state.session;
+    if (_disposed ||
+        _lastConnectPermission != 'control' ||
+        s.phase != YqSessionPhase.connected ||
+        s.isHeadless ||
+        s.desktopReadOnly ||
+        s.pinAlert != null ||
+        _state.prompt != null) {
+      return '';
+    }
+    return s.powerSessionId;
+  }
+
+  YqCommandResult remotePower(RemotePowerAction action, String sessionId) {
+    if (sessionId.isEmpty || sessionId != powerSessionId) {
+      return const YqCommandResult(ok: false, message: '控制会话已变化，已取消操作');
+    }
+    return dispatch({
+      'op': 'remote_power',
+      'action': action.name,
+      'powerSessionId': sessionId,
+    });
+  }
 
   YqCommandResult setRelativeMouse(bool enabled) {
     final res = dispatch({'op': 'set_relative_mouse', 'enabled': enabled});

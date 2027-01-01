@@ -1127,6 +1127,76 @@ class _YqDeviceRenameDialogState extends State<YqDeviceRenameDialog> {
   }
 }
 
+/// A directory entry can start a dial, but only the authenticated desktop
+/// session can supply the ID used for the final confirmation.
+Future<void> confirmRemotePower(
+  BuildContext context,
+  YqFfiBridge bridge,
+  PowerPrompt prompt,
+) async {
+  final label = prompt.action.label;
+  final attempt = bridge.state.connectionTrace?.attemptId;
+  final peer = bridge.state.session.peerLabel;
+  var sessionId = bridge.powerSessionId;
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => ListenableBuilder(
+      listenable: bridge,
+      builder: (_, _) {
+        final session = bridge.state.session;
+        final samePeer =
+            session.phase == YqSessionPhase.connected &&
+            bridge.state.connectionTrace?.attemptId == attempt &&
+            peer == session.peerLabel;
+        // Features can arrive just after the authenticated connection.
+        if (samePeer && sessionId.isEmpty) sessionId = bridge.powerSessionId;
+        final allowed =
+            samePeer &&
+            sessionId.isNotEmpty &&
+            bridge.powerSessionId == sessionId;
+        return AlertDialog(
+          key: const Key('remote_power_dialog'),
+          scrollable: true,
+          title: Text('确认对「${prompt.name}」执行$label？'),
+          content: Text(
+            allowed
+                ? '远程电脑将在 30 秒后$label，当前连接将中断。请先保存工作。'
+                      '${prompt.action == RemotePowerAction.shutdown ? '关机后需要重新开机才能连接。' : ''}'
+                : !samePeer || sessionId.isNotEmpty
+                ? '控制会话已变化，请重新选择设备。'
+                : session.desktopReadOnly
+                ? '当前仅允许观看，无法操作电源。'
+                : '尚未获得电源控制权限，请确认被控端已更新并允许控制。',
+          ),
+          actions: [
+            OutlinedButton(
+              key: const Key('remote_power_cancel'),
+              autofocus: true,
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('remote_power_confirm'),
+              style: FilledButton.styleFrom(
+                backgroundColor: YqTheme.dangerFill,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: allowed ? () => Navigator.pop(ctx, true) : null,
+              child: Text('确认$label'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+  if (confirmed != true || !context.mounted) return;
+  final result = bridge.remotePower(prompt.action, sessionId);
+  if (!context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(content: Text(result.ok ? '已请求$label，等待远端响应' : result.message)),
+  );
+}
+
 /// Keep the selected identity and permissions through every authorization
 /// prompt. The native dialer still verifies the key and actual route.
 Future<YqCommandResult?> requestDeviceConnection(
@@ -1139,6 +1209,7 @@ Future<YqCommandResult?> requestDeviceConnection(
   bool headlessTerminal = false,
   bool headlessFiles = false,
   String permission = 'control',
+  RemotePowerAction? powerAction,
 }) async {
   const stale = YqCommandResult(ok: false, message: '设备或内网状态已改变，请返回列表重新选择设备');
   bool valid() => access.stillValid(
@@ -1155,6 +1226,9 @@ Future<YqCommandResult?> requestDeviceConnection(
       preview: preview,
       headlessTerminal: headlessTerminal,
       headlessFiles: headlessFiles,
+      powerPrompt: powerAction == null
+          ? null
+          : (action: powerAction, name: access.displayName),
     );
   }
 

@@ -43,6 +43,8 @@ class YqAndroidMediaEngine(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            // The native runtime stores this installation's device identity here.
+            "getDataDirectory" -> result.success(activity.noBackupFilesDir.resolve("YQdesk").absolutePath)
             "ensureTexture" -> result.success(ensureTexture())
             "disposeTexture" -> {
                 disposeMedia()

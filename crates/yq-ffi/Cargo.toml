@@ -1,6 +1,6 @@
 [package]
 name = "yq-ffi"
-version = "0.8.0"
+version = "0.8.1"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -26,7 +26,7 @@ tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 yq-platform-windows.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_System_Shutdown"] }
 windows-core.workspace = true
 
 [dev-dependencies]

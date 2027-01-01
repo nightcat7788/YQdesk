@@ -24,6 +24,28 @@ void main() {
   final retry = find.byKey(const Key('startup_retry_button'));
   final copy = find.byKey(const Key('startup_copy_button'));
 
+  testWidgets('Android requires an app directory before native startup', (
+    tester,
+  ) async {
+    const channel = MethodChannel('com.yqdesk/video_texture');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? directory;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'getDataDirectory');
+      return directory;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    for (final invalid in [null, '', '/', 'relative']) {
+      directory = invalid;
+      await expectLater(
+        YqVideoTextureChannel.androidDataDirectory(),
+        throwsA(YqStartupFailure.initializationFailed),
+      );
+    }
+    directory = '/data/user/0/test.app/no_backup/YQdesk';
+    expect(await YqVideoTextureChannel.androidDataDirectory(), directory);
+  });
+
   testWidgets('startup waits for the real bridge and releases a late result', (
     tester,
   ) async {

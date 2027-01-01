@@ -714,6 +714,7 @@ async fn tree_and_ultra_workers_reenter_the_file_guard_after_planning() {
     let dest = tmp.path().join("dest");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("small.txt"), b"small").unwrap();
+    std::fs::write(root.join("empty.txt"), []).unwrap();
     let bytes = synthetic_bytes(1024 * 1024 + 1, 7);
     std::fs::write(root.join("large.bin"), &bytes).unwrap();
     let (sender, _, _, _send_pumps) = attach_controller(&controller, tmp.path().to_owned());
@@ -734,6 +735,11 @@ async fn tree_and_ultra_workers_reenter_the_file_guard_after_planning() {
         std::fs::read(dest.join("dataset/small.txt")).unwrap(),
         b"small"
     );
+    assert!(
+        std::fs::read(dest.join("dataset/empty.txt"))
+            .unwrap()
+            .is_empty()
+    );
     assert!(!dest.join("dataset").join(TREE_STATE_FILE).exists());
     // Sender scans and opens both sizes. Receiver accepts, reconciles,
     // writes the small file, opens and publishes the large file, then cleans up.
@@ -741,6 +747,10 @@ async fn tree_and_ultra_workers_reenter_the_file_guard_after_planning() {
     assert!(receives.swap(0, Ordering::SeqCst) >= 6);
 
     sender.set_ultra_fast_threshold_for_test(1);
+    // Exercise contiguous reads across non-chunk-aligned segment boundaries.
+    for engine in [&sender, &receiver] {
+        engine.set_ultra_segment_bytes_for_test(2 * u64::from(FILE_CHUNK_LEN) + 13);
+    }
     let single = sender.offer(root.join("large.bin")).await.unwrap();
     wait_snapshot(&sender, 5, "guarded ultra transfer", |v| {
         v.id == single && v.state == TransferState::Done

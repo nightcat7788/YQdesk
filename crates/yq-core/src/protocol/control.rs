@@ -262,6 +262,14 @@ impl VirtualDisplayMode {
     }
 }
 
+/// Local machine only. The wire never accepts a command line or a host name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerAction {
+    Restart,
+    Shutdown,
+}
+
 /// Append-only: never renumber, only add at the end. Peers that only know a
 /// prefix of these variants stay compatible: unknown bodies decode to
 /// [`ControlReadError::Unknown`] and are skipped.
@@ -686,6 +694,15 @@ pub enum ControlMessage {
     InputApplied {
         sent_ns: u64,
         applied_ns: u64,
+    },
+    /// Controller → host. Requires FEATURE_REMOTE_POWER and a CONTROL grant.
+    PowerRequest {
+        action: PowerAction,
+    },
+    /// Host → controller. None means the OS accepted the scheduled action.
+    PowerResult {
+        action: PowerAction,
+        error: Option<String>,
     },
 }
 
@@ -1137,6 +1154,15 @@ impl std::fmt::Debug for ControlMessage {
                 .finish(),
             Self::FirstInputApplied => f.write_str("FirstInputApplied"),
             Self::InputApplied { .. } => f.write_str("InputApplied"),
+            Self::PowerRequest { action } => f
+                .debug_struct("PowerRequest")
+                .field("action", action)
+                .finish(),
+            Self::PowerResult { action, error } => f
+                .debug_struct("PowerResult")
+                .field("action", action)
+                .field("accepted", &error.is_none())
+                .finish(),
             Self::WebRtcSignal {
                 session_tag,
                 kind,

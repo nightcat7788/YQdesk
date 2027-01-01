@@ -5,9 +5,6 @@
 #ifndef AppVersion
   #error Use packaging/windows/package.ps1 to validate and supply AppVersion.
 #endif
-#ifndef AppBuild
-  #error Use packaging/windows/package.ps1 to validate and supply AppBuild.
-#endif
 #ifndef PackageDir
   #error Use packaging/windows/package.ps1 to supply a clean PackageDir.
 #endif
@@ -19,12 +16,12 @@
 [Setup]
 AppId={{8F6E1C2A-3D49-4B8F-9A71-7E2D4C1B9F03}
 AppName=YQdesk
-AppVersion={#AppVersion}+{#AppBuild}
-VersionInfoVersion={#AppVersion}.{#AppBuild}
-VersionInfoProductVersion={#AppVersion}.{#AppBuild}
-VersionInfoTextVersion={#AppVersion}+{#AppBuild}
-VersionInfoProductTextVersion={#AppVersion}+{#AppBuild}
-AppVerName=YQdesk {#AppVersion}+{#AppBuild}
+AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
+AppVerName=YQdesk {#AppVersion}
 AppPublisher=YQdesk
 AppPublisherURL=https://github.com/nightcat7788/YQdesk
 AppSupportURL=https://github.com/nightcat7788/YQdesk/issues
@@ -74,8 +71,8 @@ Filename: "{app}\yqdesk_flutter.exe"; Description: "Launch YQdesk now"; Flags: n
 const
   ClientMutex = 'Local\YQdeskFlutterSingleInstance';
   InstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F6E1C2A-3D49-4B8F-9A71-7E2D4C1B9F03}_is1';
-  IncomingVersion = '{#AppVersion}.{#AppBuild}';
-  IncomingDisplay = '{#AppVersion}+{#AppBuild}';
+  IncomingVersion = '{#AppVersion}.0';
+  IncomingDisplay = '{#AppVersion}';
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\YQdeskService';
   ServiceStopped = 1;
   ServiceStopPending = 3;

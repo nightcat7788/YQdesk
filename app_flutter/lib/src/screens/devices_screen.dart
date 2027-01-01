@@ -198,6 +198,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Future<void> _openDevice(
     DeviceAccess access,
     String permission, {
+    RemotePowerAction? powerAction,
     bool headlessTerminal = false,
     bool headlessFiles = false,
     bool alwaysPrompt = false,
@@ -208,6 +209,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
       widget.bridge,
       access,
       permission: permission,
+      powerAction: powerAction,
       alwaysPrompt: alwaysPrompt,
       preview: preview,
       headlessTerminal: headlessTerminal,
@@ -367,11 +369,36 @@ class _DevicesScreenState extends State<DevicesScreen> {
     final selected = widget.selected;
     if (selected != null && widget.onSelectDevice != null) {
       final access = resolve(selected);
+      final showWindow = showWindowFor(access);
+      final powerId = bridge.powerSessionId;
+      VoidCallback? power(RemotePowerAction action) {
+        if (!selected.online ||
+            access.isSelf ||
+            !access.canDesktop ||
+            DeviceAccess.macViewOnly ||
+            isMacPlatform(selected.platform)) {
+          return null;
+        }
+        if (!state.session.isActive) {
+          return () => _openDevice(access, 'control', powerAction: action);
+        }
+        if (showWindow == null || powerId.isEmpty) return null;
+        return () {
+          if (bridge.powerSessionId != powerId) return;
+          confirmRemotePower(context, bridge, (
+            action: action,
+            name: access.displayName,
+          ));
+        };
+      }
+
       return DeviceOverview(
         key: const Key('device_overview'),
         access: access,
         hasWindow: hasWindow,
-        onShowWindow: showWindowFor(access),
+        onShowWindow: showWindow,
+        onRestart: power(RemotePowerAction.restart),
+        onShutdown: power(RemotePowerAction.shutdown),
         onBack: () => widget.onSelectDevice!(null),
         onEnter: () => _openDevice(access, 'control'),
         onPreview: () => _openDevice(access, 'view', preview: true),

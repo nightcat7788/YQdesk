@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use yq_core::auth::{RateLimitConfig, RateLimiterState};
 use yq_core::gamepad::{GamepadSnapshot, MAX_GAMEPADS};
-use yq_core::protocol::{ColorMode, QualityTier};
+use yq_core::protocol::{ColorMode, PowerAction, QualityTier};
 use yq_core::settings::{AuthStateFile, parse_share_text};
 
 use crate::account_host::AccountHost;
@@ -152,7 +152,7 @@ fn load_startup_inputs(data_dir: &Path) -> Result<StartupInputs, String> {
         s.device_id = device_id;
         s.allow_remote = settings.allow_remote.unwrap_or(false);
         s.needs_access_setup = settings.allow_remote.is_none();
-        s.being_controlled = false;
+        s.clear_controlled();
         s.auth_summary = format_auth_summary(
             security.code,
             security.prompt,
@@ -590,6 +590,11 @@ enum Command {
     SetPrivacyMode {
         enabled: bool,
     },
+    RemotePower {
+        action: PowerAction,
+        #[serde(rename = "powerSessionId")]
+        power_session_id: String,
+    },
     PortForwardAdd {
         #[serde(default)]
         name: String,
@@ -977,16 +982,15 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             rt.controlled.request_new_ticket();
             DispatchResponse::ok().to_json()
         }
-        Command::DisconnectAll => {
-            rt.controller.disconnect();
+        Command::DisconnectAll | Command::DisconnectControlled => {
+            if matches!(cmd, Command::DisconnectAll) {
+                rt.controller.disconnect();
+            }
             rt.controlled.request_disconnect();
-            rt.service.notify_disconnect_controlled();
-            DispatchResponse::ok().to_json()
-        }
-        Command::DisconnectControlled => {
-            rt.controlled.request_disconnect();
-            rt.service.notify_disconnect_controlled();
-            DispatchResponse::ok().to_json()
+            match rt.service.notify_disconnect_controlled() {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(message) => DispatchResponse::err(message).to_json(),
+            }
         }
         Command::PromptAnswer {
             request_id,
@@ -1395,6 +1399,13 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             }
         }
         Command::SetPrivacyMode { enabled } => match rt.controller.set_privacy_mode(enabled) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::RemotePower {
+            action,
+            power_session_id,
+        } => match rt.controller.remote_power(action, power_session_id) {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
@@ -1952,6 +1963,25 @@ mod tests {
         for cpus in [4, 14, 32, 128] {
             assert_eq!(io_workers(cpus, false), 3);
             assert_eq!(io_workers(cpus, true), 4);
+        }
+    }
+
+    #[test]
+    fn remote_power_requires_bound_session_and_known_action() {
+        for (wire, expected) in [
+            ("restart", PowerAction::Restart),
+            ("shutdown", PowerAction::Shutdown),
+        ] {
+            let cmd =
+                format!(r#"{{"op":"remote_power","action":"{wire}","powerSessionId":"grant"}}"#);
+            assert!(matches!(parse_command_json(&cmd),
+                Ok(Command::RemotePower { action, power_session_id }) if action == expected && power_session_id == "grant"));
+        }
+        for bad in [
+            r#"{"op":"remote_power","action":"restart"}"#,
+            r#"{"op":"remote_power","action":"other","powerSessionId":"grant"}"#,
+        ] {
+            assert!(parse_command_json(bad).is_err());
         }
     }
 

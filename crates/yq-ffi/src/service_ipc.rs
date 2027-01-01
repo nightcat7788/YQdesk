@@ -671,13 +671,13 @@ pub fn apply_owner_control_actions(
         state.update(|s| {
             s.allow_remote = allow;
             if !allow {
-                s.being_controlled = false;
+                s.clear_controlled();
             }
         });
     }
     if actions.disconnect {
         controlled.request_disconnect();
-        state.update(|s| s.being_controlled = false);
+        state.update(|s| s.clear_controlled());
     }
     if let Some(show) = actions.set_overlay_show {
         let _ = controlled.set_overlay_show(show);

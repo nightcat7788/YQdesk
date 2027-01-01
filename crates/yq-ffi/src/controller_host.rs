@@ -18,11 +18,13 @@ use yq_core::pin::PinStore;
 use yq_core::protocol::{
     Capabilities, Codec, ColorMode, ControlMessage, DisplayEntry, FEATURE_FILE_TRANSFER,
     FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_MAC_HOST, FEATURE_PORT_FORWARD,
-    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444,
-    FEATURE_VIRTUAL_DISPLAY, FEATURE_WOL_RELAY, QualityTier, VirtualDisplayMode, permission,
+    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_REMOTE_POWER, FEATURE_TERMINAL,
+    FEATURE_TRUE_COLOR_444, FEATURE_VIRTUAL_DISPLAY, FEATURE_WOL_RELAY, PowerAction, QualityTier,
+    VirtualDisplayMode, permission,
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
+use yq_core::transport::RouteKind;
 use yq_core::transport::controller::{
     ConnectError, ControllerSession, PasswordInput, SessionEvent, supervise_sessions,
 };
@@ -92,6 +94,11 @@ enum SessionControlCmd {
     SetTargetFps(u16),
     SetGamepadEnabled(bool),
     SetPrivacyMode(bool),
+    RemotePower {
+        action: PowerAction,
+        session_id: String,
+        queued_at_ns: u64,
+    },
     SetVirtualDisplay {
         mode: VirtualDisplayMode,
         width: u16,
@@ -416,6 +423,17 @@ impl ControllerHost {
         self.send_cmd(SessionControlCmd::SetPrivacyMode(enabled))
     }
 
+    pub fn remote_power(&self, action: PowerAction, session_id: String) -> Result<(), String> {
+        if !power_target_matches(&self.state.lock().session, &session_id) {
+            return Err("远控会话已变化或无电源操作权限，请重新确认".into());
+        }
+        self.send_cmd(SessionControlCmd::RemotePower {
+            action,
+            session_id,
+            queued_at_ns: monotonic_ns(),
+        })
+    }
+
     pub fn set_virtual_display(
         &self,
         mode: VirtualDisplayMode,
@@ -583,9 +601,12 @@ impl ControllerHost {
 
 // Feature announcements replace the full bitset. Toggling the monitor
 // must preserve clipboard, file, input and display negotiation.
-fn controller_features(monitor_open: bool) -> u64 {
+fn controller_features(monitor_open: bool, desktop_control: bool) -> u64 {
     use yq_core::protocol::*;
     let mut flags = our_features() | FEATURE_INPUT_RECEIPT;
+    if desktop_control {
+        flags |= FEATURE_REMOTE_POWER;
+    }
     if cfg!(any(windows, target_os = "macos")) {
         flags |= FEATURE_VIRTUAL_DISPLAY_FOLLOW;
         if monitor_open {
@@ -593,6 +614,50 @@ fn controller_features(monitor_open: bool) -> u64 {
         }
     }
     flags
+}
+
+fn power_desktop(s: &SessionSnapshot) -> bool {
+    s.phase == "connected"
+        && !s.read_only
+        && !s.headless_files
+        && !s.headless_terminal
+        && s.pin_alert.is_none()
+}
+
+fn power_target_matches(s: &SessionSnapshot, id: &str) -> bool {
+    !id.is_empty() && id == s.power_session_id && power_desktop(s)
+}
+
+fn power_negotiated(session: &ControllerSession, desktop_control: bool) -> bool {
+    desktop_control
+        && session.permission() == permission::CONTROL
+        && session.peer_features().has(FEATURE_REMOTE_POWER)
+}
+
+fn new_power_session_id() -> String {
+    let mut id = [0u8; 16];
+    if getrandom::getrandom(&mut id).is_err() {
+        return String::new();
+    }
+    format!("{:032x}", u128::from_le_bytes(id))
+}
+
+fn power_result_notice(action: PowerAction, error: Option<String>) -> String {
+    let verb = match action {
+        PowerAction::Restart => "重启",
+        PowerAction::Shutdown => "关机",
+    };
+    match error {
+        Some(reason) => {
+            let reason: String = reason
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect();
+            format!("远端{verb}失败：{reason}")
+        }
+        None => format!("远端系统已接受{verb}请求，预计 30 秒后执行"),
+    }
 }
 
 /// Capture the latest explicit virtual-screen report. The command queue
@@ -622,7 +687,16 @@ fn follow_target(session: &SessionSnapshot, display_id: u8, request_id: u64) -> 
     .then_some(report.seq)
 }
 
+fn route_quality(route: RouteKind, manual: Option<QualityTier>) -> Option<QualityTier> {
+    manual.or(match route {
+        RouteKind::Lan => Some(QualityTier::Original),
+        RouteKind::Unknown => None,
+        _ => Some(QualityTier::Hd),
+    })
+}
+
 fn clear_session_route(session: &mut SessionSnapshot) {
+    session.power_session_id.clear();
     session.hud_path_kind = yq_core::transport::RouteKind::Unknown.as_str().to_owned();
     session.hud_relay = false;
     session.hud_gnb_upgrade_ready = false;
@@ -694,7 +768,6 @@ impl RecoveryState {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn needs_desktop_receiver(headless_terminal: bool, headless_files: bool) -> bool {
     !headless_terminal && !headless_files
 }
@@ -1075,6 +1148,8 @@ async fn run_controller_task(
         lan_fallback_sid.as_deref(),
         redial_tx,
     );
+    let desktop_control = ctx.requested_perm == permission::CONTROL
+        && needs_desktop_receiver(ctx.headless_terminal, ctx.headless_files);
     supervise_sessions(
         {
             let node = node.clone();
@@ -1105,6 +1180,7 @@ async fn run_controller_task(
                 let pin_rx = Arc::clone(&pin_rx);
                 let caps = caps.clone();
                 let attempt = DialAttempt {
+                    desktop_control,
                     first_directory_addr: first_directory_addr.take(),
                     rebrowse_on_miss: rebrowse_on_miss && browsed_epoch.is_none(),
                     browsed_epoch: browsed_epoch.take(),
@@ -1156,6 +1232,8 @@ async fn run_controller_task(
     let mut active_display_id: u8 = 0;
     let mut frame_dims: (u16, u16) = (0, 0);
     let mut applied_tier = QualityTier::Hd;
+    let mut requested_tier = QualityTier::Hd;
+    let mut manual_tier = None;
     let mut active_color_mode = ColorMode::Yuv420;
     let mut negotiated_base_codec = Codec::H264;
     let mut active_codec = Codec::H264;
@@ -1183,6 +1261,7 @@ async fn run_controller_task(
     let mut clip_host = ControllerClipboardHost::new(Arc::clone(&ctx.state));
     // More than one change can be queued before the peer acknowledges the first.
     let mut pending_privacy_changes = 0u32;
+    let mut pending_power = None;
     let mut pending_resume_transfers = crate::file_resume::ReconnectTransfers::default();
     let health_target_keys: Vec<String> = match &resolved {
         ResolvedTarget::Directory { short_id, .. } => vec![short_id.clone()],
@@ -1246,6 +1325,7 @@ async fn run_controller_task(
                 None => break,
                 Some(SessionEvent::Connected(session)) => {
                     if ctx.is_cancelled() { break; }
+                    pending_power = None;
                     #[cfg(any(windows, target_os = "macos"))]
                     { display_wait = DisplayWait::default(); }
                     pending_privacy_changes = 0;
@@ -1303,6 +1383,7 @@ async fn run_controller_task(
                     frame_dims = (welcome.width, welcome.height);
                     active_display_id = welcome.display.display_id;
                     applied_tier = QualityTier::Hd;
+                    requested_tier = QualityTier::Hd;
                     active_color_mode = ColorMode::Yuv420;
                     negotiated_base_codec = welcome.codec;
                     active_codec = welcome.codec;
@@ -1420,6 +1501,9 @@ async fn run_controller_task(
                         s.session.width = if cfg!(target_os = "macos") { 0 } else { u32::from(welcome.width) };
                         s.session.height = if cfg!(target_os = "macos") { 0 } else { u32::from(welcome.height) };
                         s.session.pin_alert = None;
+                        if power_negotiated(&session, desktop_control) && power_desktop(&s.session) {
+                            s.session.power_session_id = new_power_session_id();
+                        }
                         s.session.color_mode = active_color_mode.as_str().to_owned();
                         s.session.color_supported = color_supported;
                         s.session.target_fps = active_target_fps;
@@ -1505,6 +1589,7 @@ async fn run_controller_task(
                 }
                 Some(SessionEvent::Down { .. }) => {
                     if ctx.is_cancelled() { break; }
+                    pending_power = None;
                     p2p_upgrader.reset_path();
                     // Do not keep displaying a vanished path while media tears down.
                     ctx.state.update(|s| {
@@ -1575,7 +1660,7 @@ async fn run_controller_task(
                 }
                 Some(ControlMessage::Features { .. }) => {
                     if let Some(session) = current_session.as_ref() {
-                        sync_peer_capabilities(session, &ctx.state, &mut file_host);
+                        sync_peer_capabilities(session, &ctx.state, &mut file_host, desktop_control);
                         ctx.port_forward.attach_session(session);
                         if pending_headless_open {
                             pending_headless_open = false;
@@ -1721,6 +1806,14 @@ async fn run_controller_task(
                 }
                 Some(ControlMessage::TerminalExited { term_id, exit_code }) => {
                     term_state.on_exited(term_id, exit_code);
+                }
+                Some(ControlMessage::PowerResult { action, error }) => {
+                    if pending_power == Some(action) {
+                        pending_power = None;
+                        ctx.state.update(|s| {
+                            s.session.notice = power_result_notice(action, error);
+                        });
+                    }
                 }
                 Some(ControlMessage::WolRelayResult { ok, message }) => {
                     if let Some(tx) = pending_wol_reply.take() {
@@ -1882,10 +1975,12 @@ async fn run_controller_task(
                             ctx.state.update(|s| {
                                 s.session.notice = "对端版本暂不支持实时切换画质".to_owned();
                             });
-                        } else if should_send_quality_tier(applied_tier, tier) {
-                            let _ = session
-                                .send_control(ControlMessage::SetQualityTier { tier })
-                                .await;
+                        } else {
+                            manual_tier = Some(tier);
+                            if should_send_quality_tier(applied_tier, tier) || requested_tier != tier {
+                                requested_tier = tier;
+                                let _ = session.send_control(ControlMessage::SetQualityTier { tier }).await;
+                            }
                         }
                     }
                 }
@@ -1942,6 +2037,28 @@ async fn run_controller_task(
                                 .await;
                         }
                     }
+                }
+                Some(SessionControlCmd::RemotePower { action, session_id, queued_at_ns }) => {
+                    // The command queue survives redials. Never forward an old confirmation.
+                    let Some(session) = current_session.as_ref() else { continue; };
+                    if ctx.is_cancelled() || !power_target_matches(&ctx.state.lock().session, &session_id) {
+                        continue;
+                    }
+                    let notice = if !power_negotiated(session, desktop_control) {
+                        "远端未授权电源操作"
+                    } else if queued_at_ns < connected_at_ns || monotonic_ns().saturating_sub(queued_at_ns) >= 5_000_000_000 {
+                        "电源请求已过期，请重新确认"
+                    } else if pending_power.is_some() {
+                        "正在等待远端确认电源请求，请勿重复操作"
+                    } else if !matches!(tokio::time::timeout(
+                        Duration::from_secs(2), session.send_control(ControlMessage::PowerRequest { action })
+                    ).await, Ok(Ok(()))) {
+                        "电源请求发送失败，请检查连接"
+                    } else {
+                        pending_power = Some(action);
+                        "已发送电源请求，正在等待远端回复"
+                    };
+                    ctx.state.update(|s| s.session.notice = notice.to_owned());
                 }
                 Some(SessionControlCmd::SetPrivacyMode(enabled)) => {
                     if let Some(session) = current_session.as_ref() {
@@ -2036,7 +2153,7 @@ async fn run_controller_task(
                         && session.permission() == permission::CONTROL
                     {
                         let _ = session.send_control(ControlMessage::Features {
-                            flags: controller_features(enabled),
+                            flags: controller_features(enabled, desktop_control),
                         }).await;
                     }
                 }
@@ -2356,6 +2473,14 @@ async fn run_controller_task(
                         pending_privacy_changes != 0,
                         monotonic_ns(),
                     );
+                    // Features may arrive after Welcome. Only the peer's ACK changes the UI.
+                    if !video_paused && peer.has(FEATURE_QUALITY_TIER)
+                        && let Some(tier) = route_quality(route_tick.kind, manual_tier)
+                        && requested_tier != tier
+                    {
+                        requested_tier = tier;
+                        let _ = session.send_control(ControlMessage::SetQualityTier { tier }).await;
+                    }
                     let rtt_ms = info
                         .rtt_ms
                         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -2365,7 +2490,7 @@ async fn run_controller_task(
                     let fps = if panel.fps.is_finite() && panel.fps >= 0.0 { panel.fps.round() as u32 } else { 0 };
                     let bitrate_kbps = ((panel.decoded_bytes_per_sec.saturating_mul(8)) / 1000)
                         .min(u64::from(u32::MAX)) as u32;
-                    sync_peer_capabilities(session, &ctx.state, &mut file_host);
+                    sync_peer_capabilities(session, &ctx.state, &mut file_host, desktop_control);
                     if pending_headless_open && peer.has(FEATURE_MAC_HOST | FEATURE_TERMINAL)
                         && session.permission() == permission::CONTROL
                         && let Some(term_id) = term_state.active_term_id()
@@ -2532,6 +2657,7 @@ async fn run_controller_task(
 }
 
 struct DialAttempt {
+    desktop_control: bool,
     first_directory_addr: Option<EndpointAddr>,
     browsed_epoch: Option<u64>,
     rebrowse_on_miss: bool,
@@ -2798,7 +2924,7 @@ async fn dial_once(
                     requested_perm,
                     pin_pair,
                     pw_ref.as_ref(),
-                    controller_features(false),
+                    controller_features(false, attempt.desktop_control),
                     on_auth,
                 )
                 .await;
@@ -2836,6 +2962,7 @@ fn sync_peer_capabilities(
     session: &Arc<ControllerSession>,
     state: &Arc<AppState>,
     file_host: &mut Option<ControllerFileHost>,
+    desktop_control: bool,
 ) {
     let can_control = session.permission() == permission::CONTROL;
     let peer = session.peer_features();
@@ -2857,6 +2984,12 @@ fn sync_peer_capabilities(
         }
         if s.session.privacy_supported != privacy_supported {
             s.session.privacy_supported = privacy_supported;
+        }
+        let power = power_negotiated(session, desktop_control) && power_desktop(&s.session);
+        if power && s.session.power_session_id.is_empty() {
+            s.session.power_session_id = new_power_session_id();
+        } else if !power && !s.session.power_session_id.is_empty() {
+            s.session.power_session_id.clear();
         }
         if s.session.file_supported != file_supported {
             s.session.file_supported = file_supported;
@@ -2932,6 +3065,58 @@ mod route_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_quality_waits_for_a_verified_lan_and_respects_manual_choices() {
+        assert_eq!(route_quality(RouteKind::Unknown, None), None);
+        assert_eq!(
+            route_quality(RouteKind::Lan, None),
+            Some(QualityTier::Original)
+        );
+        for route in [
+            RouteKind::Gnb,
+            RouteKind::P2p,
+            RouteKind::PublicRelay,
+            RouteKind::SelfRelay,
+        ] {
+            assert_eq!(route_quality(route, None), Some(QualityTier::Hd));
+        }
+        for tier in [QualityTier::Hd, QualityTier::Smooth, QualityTier::Original] {
+            assert_eq!(route_quality(RouteKind::Lan, Some(tier)), Some(tier));
+            assert_eq!(route_quality(RouteKind::Gnb, Some(tier)), Some(tier));
+        }
+    }
+
+    #[test]
+    fn remote_power_requires_current_desktop_grant() {
+        assert_eq!(controller_features(false, false) & FEATURE_REMOTE_POWER, 0);
+        assert_eq!(controller_features(true, false) & FEATURE_REMOTE_POWER, 0);
+        assert_ne!(controller_features(false, true) & FEATURE_REMOTE_POWER, 0);
+        let id = new_power_session_id();
+        let mut live = SessionSnapshot {
+            phase: "connected".into(),
+            read_only: false,
+            power_session_id: id.clone(),
+            ..SessionSnapshot::default()
+        };
+        assert!(power_target_matches(&live, &id));
+        assert_eq!(serde_json::to_value(&live).unwrap()["powerSessionId"], id);
+        let refused = |patch: fn(&mut SessionSnapshot)| {
+            let mut s = live.clone();
+            patch(&mut s);
+            assert!(!power_target_matches(&s, &id));
+        };
+        refused(|s| s.read_only = true);
+        refused(|s| s.headless_files = true);
+        refused(|s| s.headless_terminal = true);
+        refused(|s| s.phase = "reconnecting".into());
+        refused(|s| s.power_session_id.clear());
+        clear_session_route(&mut live);
+        assert!(live.power_session_id.is_empty());
+        assert!(!power_target_matches(&live, ""));
+        live.power_session_id = new_power_session_id();
+        assert!(!power_target_matches(&live, &id));
+    }
 
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
@@ -3172,13 +3357,16 @@ mod tests {
     #[test]
     fn opening_the_monitor_only_enables_input_feedback() {
         use yq_core::protocol::*;
-        let closed = controller_features(false);
+        let closed = controller_features(false, true);
         assert_eq!(
             closed,
-            our_features() | FEATURE_INPUT_RECEIPT | FEATURE_VIRTUAL_DISPLAY_FOLLOW
+            our_features()
+                | FEATURE_INPUT_RECEIPT
+                | FEATURE_VIRTUAL_DISPLAY_FOLLOW
+                | FEATURE_REMOTE_POWER
         );
         assert_eq!(closed & FEATURE_INPUT_ECHO, 0);
-        assert_eq!(controller_features(true), closed | FEATURE_INPUT_ECHO);
+        assert_eq!(controller_features(true, true), closed | FEATURE_INPUT_ECHO);
     }
 
     #[cfg(any(windows, target_os = "macos"))]

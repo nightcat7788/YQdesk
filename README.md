@@ -78,6 +78,8 @@ YQdesk 自研代码采用 [Apache License 2.0](LICENSE)。OpenGNB、Wintun 和�
 
 ## 快速构建与验证
 
+客户端统一使用三段版本号。每次大功能更新将末位加一，例如 `0.8.1` → `0.8.2` → `0.8.3`。应用、安装器和发布包使用相同版本，不加构建后缀。Android 的内部升级编号由 Gradle 从版本号计算。
+
 ### 1. 编译 Windows 客户端与配套 Rust 组件
 ```powershell
 # 1) 编译 Rust FFI、无人值守服务与 CLI

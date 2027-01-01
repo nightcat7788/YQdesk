@@ -72,6 +72,110 @@ void main() {
   final mac = TargetPlatformVariant.only(TargetPlatform.macOS);
   const controlEnabled = bool.fromEnvironment('YQ_MAC_CONTROL');
 
+  for (final action in RemotePowerAction.values) {
+    testWidgets(
+      '${action.name} needs a fresh confirmation for the selected desktop',
+      (tester) async {
+        final bridge = await _openDevices(
+          tester,
+          showAll: false,
+          devices: [_pc],
+        );
+        final commands = bridge.mockDispatchedCommands.where(
+          (c) => c['op'] == 'remote_power',
+        );
+        await tester.tap(_key('device_${action.name}'));
+        await tester.pumpAndSettle();
+        expect(bridge.mockLastConnectTarget, _pc.id);
+        expect(_key('remote_power_dialog'), findsOneWidget);
+        expect(find.textContaining('办公室'), findsWidgets);
+        expect(find.text('确认${action.label}'), findsOneWidget);
+        expect(commands, isEmpty);
+        await tester.tap(_key('remote_power_cancel'));
+        await tester.pumpAndSettle();
+        expect(commands, isEmpty);
+        bridge.disconnectSession();
+        await tester.pumpAndSettle();
+        await tester.tap(_key('device_${action.name}'));
+        await tester.pumpAndSettle();
+        final id = bridge.powerSessionId;
+        expect(id, isNotEmpty);
+        await tester.tap(_key('remote_power_confirm'));
+        await tester.pumpAndSettle();
+        expect(commands.single, {
+          'op': 'remote_power',
+          'action': action.name,
+          'powerSessionId': id,
+        });
+      },
+      variant: windows,
+    );
+  }
+
+  testWidgets(
+    'power waits for desktop feature negotiation without sending a command',
+    (tester) async {
+      final bridge = await _openDevices(tester, showAll: false, devices: [_pc]);
+      await tester.tap(_key('device_restart'));
+      final connected = bridge.state;
+      bridge.setMockState(
+        connected.copyWith(
+          session: connected.session.copyWith(powerSessionId: ''),
+        ),
+      );
+      await tester.pumpAndSettle();
+      FilledButton confirm() =>
+          tester.widget<FilledButton>(_key('remote_power_confirm'));
+      expect(confirm().onPressed, isNull);
+      bridge.setMockState(connected);
+      await tester.pumpAndSettle();
+      expect(confirm().onPressed, isNotNull);
+      await tester.tap(_key('remote_power_cancel'));
+      await tester.pumpAndSettle();
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'remote_power'),
+        isEmpty,
+      );
+    },
+    variant: windows,
+  );
+
+  testWidgets(
+    'power cannot follow a reconnect or run on a view-only or old peer',
+    (tester) async {
+      final bridge = await _openDevices(tester, showAll: false, devices: [_pc]);
+      await tester.tap(_key('device_shutdown'));
+      await tester.pumpAndSettle();
+      final state = bridge.state;
+      final id = bridge.powerSessionId;
+      expect(id, isNotEmpty);
+      for (final changed in [
+        state.session.copyWith(powerSessionId: 'another-connection'),
+        state.session.copyWith(readOnly: true),
+        state.session.copyWith(powerSessionId: ''),
+        state.session.copyWith(headlessTerminal: true),
+        state.session.copyWith(headlessFiles: true),
+        state.session.copyWith(phase: YqSessionPhase.reconnecting),
+      ]) {
+        bridge.setMockState(state.copyWith(session: changed));
+        await tester.pump();
+        expect(
+          tester.widget<FilledButton>(_key('remote_power_confirm')).onPressed,
+          isNull,
+        );
+        expect(bridge.remotePower(RemotePowerAction.shutdown, id).ok, isFalse);
+      }
+      expect(
+        bridge.mockDispatchedCommands.where((c) => c['op'] == 'remote_power'),
+        isEmpty,
+      );
+      await tester.tap(_key('remote_power_cancel'));
+      bridge.disconnectSession();
+      await tester.pumpAndSettle();
+    },
+    variant: windows,
+  );
+
   testWidgets(
     'the active device raises its window without starting another session',
     (tester) async {
@@ -117,6 +221,11 @@ void main() {
       );
       await show(_pc);
       expect(find.text('显示远控窗口'), findsOneWidget);
+      await tester.tap(_key('device_restart'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('办公室'), findsWidgets);
+      await tester.tap(_key('remote_power_cancel'));
+      await tester.pumpAndSettle();
       await tester.tap(_key('device_enter'));
       for (final key in [
         'device_preview',
@@ -131,6 +240,8 @@ void main() {
       }
       await show(_mac);
       expect(find.text('显示远控窗口'), findsNothing);
+      expect(_key('device_restart'), findsNothing);
+      expect(_key('device_shutdown'), findsNothing);
       expect(
         tester.widget<FilledButton>(_key('device_enter')).onPressed,
         isNull,

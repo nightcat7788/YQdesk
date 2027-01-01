@@ -69,6 +69,9 @@ pub const FEATURE_MAC_UNAVAILABLE: u64 = 1 << 25;
 pub const FEATURE_VIRTUAL_DISPLAY_FOLLOW: u64 = 1 << 26;
 /// Controller opt-in: sampled injection times for input-to-frame telemetry.
 pub const FEATURE_INPUT_ECHO: u64 = 1 << 27;
+/// Opt-in by a desktop controller and a host supporting scheduled power actions.
+/// This never grants access on its own.
+pub const FEATURE_REMOTE_POWER: u64 = 1 << 28;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to

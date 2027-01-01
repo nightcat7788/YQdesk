@@ -305,6 +305,8 @@ async fn small_remote_files_auto_pull_and_mount_local_clipboard_without_echo() {
     assert_eq!(ready.direction, "remote_to_local");
     assert_eq!(ready.kind, "files");
     assert_eq!((ready.file_count, ready.done_count), (2, 2));
+    assert_eq!(ready.transfer_ids.len(), 2);
+    assert_ne!(ready.transfer_ids[0], ready.transfer_ids[1]);
     assert_eq!(ready.total_bytes, 20 + 4096);
     assert!(PathBuf::from(&ready.primary_path).is_file());
 
@@ -423,6 +425,7 @@ async fn drag_drop_mount_clipboard_pushes_and_mounts_on_controlled_without_echo(
         .into_iter()
         .find(|v| v.dir == Direction::Send)
         .unwrap();
+    assert_eq!(ready.transfer_ids, [encode_transfer_id(&view.id)]);
     let batch_id = ready.batch_id + 1;
     h.coord.set_snapshot(ClipboardSyncSnapshot {
         phase: "syncing".to_owned(),

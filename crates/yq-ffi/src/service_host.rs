@@ -34,7 +34,8 @@ use crate::controlled_host::{
     ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_with_options,
 };
 use crate::state::{
-    AppState, PromptSnapshot, SecuritySnapshot, format_auth_summary, refresh_to_mode, unix_ms_now,
+    AppState, ControlledSessionSnapshot, PromptSnapshot, SecuritySnapshot, TransferItemSnapshot,
+    format_auth_summary, refresh_to_mode, unix_ms_now,
 };
 
 pub const SERVICE_NAME: &str = "YQdeskService";
@@ -129,7 +130,7 @@ impl Default for ServiceStatusFile {
 /// Owner-only temporary verification code file written by `yq-service --agent`
 /// to `%ProgramData%\YQdesk\owner_code.json` (protected by an explicit DACL
 /// granting read access only to `SYSTEM`, `Administrators`, and `<OwnerSID>`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerCodeFile {
     pub temp_code: String,
@@ -138,9 +139,38 @@ pub struct OwnerCodeFile {
     pub prompt: Option<PromptSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_agent_pid: Option<u32>,
+    // Device labels and file names must never go into the public status file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controlled: Option<OwnerControlled>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerControlled {
+    pub agent_pid: u32,
+    pub session: ControlledSessionSnapshot,
+    pub transfers: Vec<TransferItemSnapshot>,
+}
+
+// Status and owner metadata are read separately. Do not display a previous
+// sample through a lock-screen transition or a read-only grant.
+fn show_service_transfers(session: &ControlledSessionSnapshot, desktop: &str) -> bool {
+    !session.read_only && !desktop.trim().is_empty() && !desktop.eq_ignore_ascii_case("Winlogon")
 }
 
 impl OwnerCodeFile {
+    fn live_controlled(&self, status: &ServiceStatusFile, now: u64) -> Option<&OwnerControlled> {
+        let live = self.controlled.as_ref()?;
+        (status.being_controlled
+            && status.allow_remote
+            && status.pid != 0
+            && status.pid == live.agent_pid
+            && is_status_fresh(status, now)
+            && self.updated_unix_ms != 0
+            && now.checked_sub(self.updated_unix_ms)? <= STATUS_FRESHNESS_MS)
+            .then_some(live)
+    }
+
     fn live_prompt(&self, status: &ServiceStatusFile, now: u64) -> Option<&PromptSnapshot> {
         let prompt = self.prompt.as_ref()?;
         (status.allow_remote
@@ -324,7 +354,7 @@ pub fn write_owner_code(root: &Path, code: &OwnerCodeFile) -> Result<(), String>
     write_in_place(
         &owner_code_path(root),
         &json,
-        code.temp_code.is_empty() && code.prompt.is_none(),
+        code == &OwnerCodeFile::default(),
     )
 }
 
@@ -333,17 +363,18 @@ fn publish_agent_owner_code(
     last: &mut Option<OwnerCodeFile>,
     temp_code: String,
     mut prompt: Option<PromptSnapshot>,
+    controlled: Option<OwnerControlled>,
     now: u64,
 ) -> Result<(), String> {
     if let Some(p) = &mut prompt {
         p.trust_offered = false;
     }
-    // Keep a pending request fresh. Idle hosts only write on a code change
-    // or to remove a prompt, including after an agent restart.
+    // Keep requests and active sessions fresh without rewriting an idle file.
     if last.as_ref().is_some_and(|old| {
         old.temp_code == temp_code
             && old.prompt == prompt
-            && (prompt.is_none()
+            && old.controlled == controlled
+            && ((prompt.is_none() && controlled.is_none())
                 || now
                     .checked_sub(old.updated_unix_ms)
                     .is_some_and(|age| age < 1_000))
@@ -355,6 +386,7 @@ fn publish_agent_owner_code(
         updated_unix_ms: now,
         prompt_agent_pid: prompt.as_ref().map(|_| std::process::id()),
         prompt,
+        controlled,
     };
     write_owner_code(root, &next)?;
     *last = Some(next);
@@ -935,7 +967,7 @@ impl ServiceCoordinator {
             s.needs_access_setup = !delegated && access.choice.is_none();
             if !enabled {
                 s.prompt = None;
-                s.being_controlled = false;
+                s.clear_controlled();
             }
         });
         if !delegated {
@@ -955,11 +987,13 @@ impl ServiceCoordinator {
 
     /// Signals `YQdeskService` via `owner_control.json` to terminate any active
     /// incoming remote-control session immediately.
-    pub fn notify_disconnect_controlled(&self) {
+    pub fn notify_disconnect_controlled(&self) -> Result<(), &'static str> {
         if self.is_delegated() {
-            let _ = crate::service_ipc::record_owner_disconnect(&self.status_root);
-            self.state.update(|s| s.being_controlled = false);
+            // Keep the warning visible until the agent reports the end of the session.
+            crate::service_ipc::record_owner_disconnect(&self.status_root)
+                .map_err(|_| "无法通知系统服务断开远程连接，请使用服务所有者账号重试")?;
         }
+        Ok(())
     }
 
     /// Signals `YQdeskService` via `owner_control.json` to update `overlay_show`.
@@ -1081,6 +1115,18 @@ impl ServiceCoordinator {
             assign!(s.service.binary_found, binary_found);
 
             if delegated && let Some(st) = fresh_status {
+                let live = owner_code
+                    .as_ref()
+                    .and_then(|owner| owner.live_controlled(&st, now_unix_ms))
+                    .filter(|_| delegated_allow == Some(true));
+                assign!(s.controlled_session, live.map(|c| c.session.clone()));
+                let rows = live
+                    .filter(|c| show_service_transfers(&c.session, &st.active_desktop))
+                    .map(|c| c.transfers.as_slice())
+                    .unwrap_or_default();
+                if s.controlled_transfers != rows {
+                    s.controlled_transfers = rows.to_vec();
+                }
                 let prompt = owner_code
                     .as_ref()
                     .and_then(|owner| owner.live_prompt(&st, now_unix_ms))
@@ -1136,7 +1182,7 @@ impl ServiceCoordinator {
                 if let Some(code) = local_code {
                     s.prompt = None;
                     s.device_code = code;
-                    s.being_controlled = false;
+                    s.clear_controlled();
                     s.footer_online = false;
                     s.footer_status = if s.server_url.trim().is_empty() {
                         "未配置目录服务器".to_owned()
@@ -1434,7 +1480,7 @@ pub async fn run_headless_service_agent_async(
         s.device_id = device_id;
         s.device_code = auth_state.current_code();
         s.allow_remote = initial_allow;
-        s.being_controlled = false;
+        s.clear_controlled();
         s.auth_summary = format_auth_summary(
             security.code,
             security.prompt,
@@ -1557,6 +1603,19 @@ pub async fn run_headless_service_agent_async(
         } else {
             None
         };
+        let live = snap
+            .controlled_session
+            .as_ref()
+            .filter(|_| snap.being_controlled && snap.allow_remote)
+            .map(|session| OwnerControlled {
+                agent_pid: pid,
+                session: session.clone(),
+                transfers: if show_service_transfers(session, &active_desktop) {
+                    snap.controlled_transfers.clone()
+                } else {
+                    Vec::new()
+                },
+            });
         let status = ServiceStatusFile {
             bounded_gnb_probes: true,
             running: true,
@@ -1580,6 +1639,7 @@ pub async fn run_headless_service_agent_async(
             &mut last_owner,
             auth_state.current_code(),
             prompt,
+            live,
             now_ms,
         ) {
             tracing::warn!(error = %err, "写入 owner_code.json 失败");
@@ -1608,6 +1668,7 @@ pub async fn run_headless_service_agent_async(
         &root_dir,
         &mut last_owner,
         auth_state.current_code(),
+        None,
         None,
         unix_ms_now(),
     );
@@ -1955,6 +2016,123 @@ mod tests {
     }
 
     #[test]
+    fn delegated_session_and_transfers_are_private_and_expire_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fixture = test_coordinator(root);
+        let coord = &fixture.coord;
+        let now = unix_ms_now();
+        let status = ServiceStatusFile {
+            running: true,
+            pid: std::process::id(),
+            updated_unix_ms: now,
+            being_controlled: true,
+            active_desktop: "Default".into(),
+            ..Default::default()
+        };
+        let scm = ScmQueryResult {
+            supported: true,
+            installed: true,
+            running: true,
+            state: "running",
+            pid: 1,
+        };
+        let live = OwnerControlled {
+            agent_pid: status.pid,
+            session: ControlledSessionSnapshot {
+                peer_label: "OnlyOwner-PC".into(),
+                started_at_ms: now,
+                read_only: false,
+                same_account: true,
+            },
+            transfers: vec![TransferItemSnapshot {
+                id: "42".into(),
+                name: "only-owner.pdf".into(),
+                size: 10,
+                done_bytes: 4,
+                progress: 0.4,
+                ..Default::default()
+            }],
+        };
+        let mut last = None;
+        let publish = |last: &mut Option<OwnerCodeFile>, controlled| {
+            publish_agent_owner_code(root, last, String::new(), None, controlled, now)
+        };
+        assert!(publish(&mut last, Some(live.clone())).is_err());
+        write_owner_code(root, &OwnerCodeFile::default()).unwrap();
+        publish(&mut last, Some(live.clone())).unwrap();
+        write_service_status(root, &status).unwrap();
+        let public = std::fs::read_to_string(service_status_path(root)).unwrap();
+        assert!(!public.contains(&live.session.peer_label));
+        assert!(!public.contains(&live.transfers[0].name));
+        let owner = read_owner_code(root).unwrap();
+        let apply = |st, oc| coord.apply_snapshot(scm.clone(), true, Some(st), oc, now);
+        apply(status.clone(), Some(owner.clone()));
+        let snap = coord.state.snapshot();
+        assert_eq!(snap.controlled_session.as_ref(), Some(&live.session));
+        assert_eq!(snap.controlled_transfers, live.transfers);
+        let wire = serde_json::to_value(&snap).unwrap();
+        assert_eq!(wire["controlledSession"]["startedAtMs"], now);
+        assert_eq!(wire["controlledTransfers"][0]["doneBytes"], 4);
+        let rev = coord.state.revision();
+        apply(status.clone(), Some(owner.clone()));
+        assert_eq!(coord.state.revision(), rev);
+        let mut locked = status.clone();
+        locked.active_desktop = "Winlogon".into();
+        let mut view_only = owner.clone();
+        view_only.controlled.as_mut().unwrap().session.read_only = true;
+        for (st, oc) in [(locked, owner.clone()), (status.clone(), view_only)] {
+            apply(st, Some(oc));
+            let snap = coord.state.snapshot();
+            assert!(snap.controlled_session.is_some());
+            assert!(snap.controlled_transfers.is_empty());
+            apply(status.clone(), Some(owner.clone()));
+            assert_eq!(coord.state.snapshot().controlled_transfers, live.transfers);
+        }
+        let control_path = crate::service_ipc::owner_control_path(root);
+        std::fs::write(&control_path, b"{invalid").unwrap();
+        assert!(coord.notify_disconnect_controlled().is_err());
+        assert!(coord.state.snapshot().being_controlled);
+        std::fs::write(&control_path, b"{}").unwrap();
+        coord.notify_disconnect_controlled().unwrap();
+        assert_eq!(
+            coord.state.snapshot().controlled_session,
+            Some(live.session.clone())
+        );
+
+        let mut replacement = status.clone();
+        replacement.pid += 1;
+        let mut stale_owner = owner.clone();
+        stale_owner.updated_unix_ms -= STATUS_FRESHNESS_MS + 1;
+        for (st, oc) in [
+            (status.clone(), None),
+            (replacement, Some(owner.clone())),
+            (status.clone(), Some(stale_owner)),
+        ] {
+            apply(st, oc);
+            let snap = coord.state.snapshot();
+            assert!(snap.being_controlled);
+            assert!(snap.controlled_session.is_none());
+            assert!(snap.controlled_transfers.is_empty());
+            apply(status.clone(), Some(owner.clone()));
+        }
+        let mut ended = status.clone();
+        ended.being_controlled = false;
+        let mut stale = status.clone();
+        stale.updated_unix_ms -= STATUS_FRESHNESS_MS + 1;
+        for st in [ended, stale] {
+            apply(status.clone(), Some(owner.clone()));
+            apply(st, Some(owner.clone()));
+            let snap = coord.state.snapshot();
+            assert!(!snap.being_controlled);
+            assert!(snap.controlled_session.is_none());
+            assert!(snap.controlled_transfers.is_empty());
+        }
+        publish(&mut last, None).unwrap();
+        assert!(read_owner_code(root).unwrap().controlled.is_none());
+    }
+
+    #[test]
     fn delegated_prompt_is_owner_only_fresh_and_withdrawn_on_answer_or_handoff() {
         use crate::service_ipc::{OwnerControlFile, read_owner_control, write_owner_control};
 
@@ -1983,7 +2161,7 @@ mod tests {
         };
         let mut last = None;
         let publish = |last: &mut Option<OwnerCodeFile>, prompt, time| {
-            publish_agent_owner_code(root, last, "CODE".into(), prompt, time)
+            publish_agent_owner_code(root, last, "CODE".into(), prompt, None, time)
         };
         // Never create a secret-bearing file without the installer-applied DACL.
         assert!(publish(&mut last, Some(request.clone()), now).is_err());
@@ -2252,7 +2430,7 @@ mod tests {
         assert!(!*allow_rx.borrow());
         // Delegated GUI actions also write owner_control.json for YQdeskService!
         coord.notify_overlay_show(false);
-        coord.notify_disconnect_controlled();
+        coord.notify_disconnect_controlled().unwrap();
         coord.notify_account_logout();
         let owner_ctrl = crate::service_ipc::read_owner_control(dir.path()).unwrap();
         assert_eq!(owner_ctrl.allow_remote, Some(false));

@@ -90,7 +90,7 @@ pub const fn next_p2p_probe_delay(attempt: u32) -> Duration {
 
 /// Per-tick route and GNB address telemetry projected onto [`crate::state::SessionSnapshot`].
 pub(crate) struct RouteTickInfo {
-    kind: RouteKind,
+    pub(super) kind: RouteKind,
     gnb_upgrade_ready: bool,
     local_gnb_ip: String,
     peer_gnb_ip: String,

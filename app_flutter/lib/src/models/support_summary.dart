@@ -2,8 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import 'yq_state.dart';
 
-const clientVersion = '0.8.0';
-const clientBuild = 46;
+const clientVersion = '0.8.1';
 
 String directoryType(YqState state) {
   final server = state.serverUrl.trim();
@@ -15,7 +14,7 @@ String directoryType(YqState state) {
 /// Generate a small allow-listed report. Free-form status text can contain
 /// hostnames, account details, IPs or paths, even after redacting passwords.
 String buildSupportSummary(YqState state, {required bool native}) => [
-  'YQdesk $clientVersion+$clientBuild',
+  'YQdesk $clientVersion',
   '系统  ${defaultTargetPlatform.name}',
   '引擎  ${native ? '原生' : '演示'}',
   '目录  ${directoryType(state)}',

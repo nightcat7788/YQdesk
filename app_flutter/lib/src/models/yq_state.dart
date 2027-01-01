@@ -2645,6 +2645,7 @@ class YqClipboardSyncState {
     this.direction = 'none',
     this.kind = 'none',
     this.batchId = 0,
+    this.transferIds = const [],
     this.fileCount = 0,
     this.doneCount = 0,
     this.totalBytes = 0,
@@ -2664,6 +2665,7 @@ class YqClipboardSyncState {
   /// `'none' | 'files' | 'image'`
   final String kind;
   final int batchId;
+  final List<String> transferIds;
   final int fileCount;
   final int doneCount;
   final int totalBytes;
@@ -2705,6 +2707,10 @@ class YqClipboardSyncState {
       direction: _parseClipboardSyncDirection(json['direction']),
       kind: _parseClipboardSyncKind(json['kind']),
       batchId: batchId < 0 ? 0 : batchId,
+      transferIds: _asList(json['transferIds'])
+          .whereType<String>()
+          .where((id) => id.isNotEmpty)
+          .toList(growable: false),
       fileCount: fileCount < 0 ? 0 : fileCount,
       doneCount: doneCount < 0 ? 0 : doneCount,
       totalBytes: totalBytes < 0 ? 0 : totalBytes,
@@ -2721,6 +2727,7 @@ class YqClipboardSyncState {
     'direction': direction,
     'kind': kind,
     'batchId': batchId,
+    'transferIds': transferIds,
     'fileCount': fileCount,
     'doneCount': doneCount,
     'totalBytes': totalBytes,
@@ -2736,6 +2743,7 @@ class YqClipboardSyncState {
     String? direction,
     String? kind,
     int? batchId,
+    List<String>? transferIds,
     int? fileCount,
     int? doneCount,
     int? totalBytes,
@@ -2750,6 +2758,7 @@ class YqClipboardSyncState {
       direction: direction ?? this.direction,
       kind: kind ?? this.kind,
       batchId: batchId ?? this.batchId,
+      transferIds: transferIds ?? this.transferIds,
       fileCount: fileCount ?? this.fileCount,
       doneCount: doneCount ?? this.doneCount,
       totalBytes: totalBytes ?? this.totalBytes,
@@ -2769,6 +2778,7 @@ class YqClipboardSyncState {
         other.direction == direction &&
         other.kind == kind &&
         other.batchId == batchId &&
+        _listEquals(other.transferIds, transferIds) &&
         other.fileCount == fileCount &&
         other.doneCount == doneCount &&
         other.totalBytes == totalBytes &&
@@ -2785,6 +2795,7 @@ class YqClipboardSyncState {
     direction,
     kind,
     batchId,
+    Object.hashAll(transferIds),
     fileCount,
     doneCount,
     totalBytes,
@@ -2823,6 +2834,7 @@ class YqSessionState {
     this.qualitySupported = true,
     this.privacyMode = false,
     this.privacySupported = false,
+    this.powerSessionId = '',
     this.fileSupported = false,
     this.fileTransfer = const YqFileTransferState(),
     this.clipboardOn = true,
@@ -2887,6 +2899,7 @@ class YqSessionState {
   final bool qualitySupported;
   final bool privacyMode;
   final bool privacySupported;
+  final String powerSessionId;
   final bool fileSupported;
   final YqFileTransferState fileTransfer;
   final bool clipboardOn;
@@ -2921,6 +2934,13 @@ class YqSessionState {
   bool get isConnectedOrReconnecting =>
       phase == YqSessionPhase.connected || phase == YqSessionPhase.reconnecting;
   bool get isHeadless => headlessTerminal || headlessFiles;
+  String? get powerNotice =>
+      phase == YqSessionPhase.connected &&
+          (notice.contains('电源') ||
+              notice.contains('重启') ||
+              notice.contains('关机'))
+      ? notice
+      : null;
 
   YqDisplayInfo? get activeDisplay {
     for (final display in displays) {
@@ -2975,6 +2995,7 @@ class YqSessionState {
       qualitySupported: _asBool(json['qualitySupported'], fallback: true),
       privacyMode: _asBool(json['privacyMode']),
       privacySupported: _asBool(json['privacySupported']),
+      powerSessionId: _asString(json['powerSessionId']),
       fileSupported: _asBool(json['fileSupported']),
       fileTransfer: json['fileTransfer'] is Map
           ? YqFileTransferState.fromJson(_asMap(json['fileTransfer']))
@@ -3068,6 +3089,7 @@ class YqSessionState {
     bool? qualitySupported,
     bool? privacyMode,
     bool? privacySupported,
+    String? powerSessionId,
     bool? fileSupported,
     YqFileTransferState? fileTransfer,
     bool? clipboardOn,
@@ -3125,6 +3147,7 @@ class YqSessionState {
       qualitySupported: qualitySupported ?? this.qualitySupported,
       privacyMode: privacyMode ?? this.privacyMode,
       privacySupported: privacySupported ?? this.privacySupported,
+      powerSessionId: powerSessionId ?? this.powerSessionId,
       fileSupported: fileSupported ?? this.fileSupported,
       fileTransfer: fileTransfer ?? this.fileTransfer,
       clipboardOn: clipboardOn ?? this.clipboardOn,
@@ -3188,6 +3211,7 @@ class YqSessionState {
         other.qualitySupported == qualitySupported &&
         other.privacyMode == privacyMode &&
         other.privacySupported == privacySupported &&
+        other.powerSessionId == powerSessionId &&
         other.fileSupported == fileSupported &&
         other.fileTransfer == fileTransfer &&
         other.clipboardOn == clipboardOn &&
@@ -3246,6 +3270,7 @@ class YqSessionState {
     qualitySupported,
     privacyMode,
     privacySupported,
+    powerSessionId,
     fileSupported,
     fileTransfer,
     clipboardOn,
@@ -3278,6 +3303,31 @@ class YqSessionState {
   ]);
 }
 
+/// The authenticated incoming connection, independent of our outgoing desktop.
+class YqControlledSession {
+  const YqControlledSession({
+    required this.startedAtMs,
+    this.peerLabel = '',
+    this.readOnly = true,
+    this.sameAccount = false,
+  });
+
+  final int startedAtMs;
+  final String peerLabel;
+  final bool readOnly;
+  final bool sameAccount;
+
+  factory YqControlledSession.fromJson(Map<String, dynamic> json) =>
+      YqControlledSession(
+        startedAtMs: _asInt(json['startedAtMs']),
+        peerLabel: YqShareParseResult.safePeerLabel(
+          _asString(json['peerLabel']),
+        ),
+        readOnly: json['readOnly'] != false,
+        sameAccount: json['sameAccount'] == true,
+      );
+}
+
 class YqState {
   const YqState({
     this.deviceName = 'YQdesk 设备',
@@ -3287,6 +3337,8 @@ class YqState {
     this.allowRemote = true,
     this.needsAccessSetup = false,
     this.beingControlled = false,
+    this.controlledSession,
+    this.controlledTransfers = const [],
     this.ticket = '',
     this.authSummary = '验证码或弹窗确认',
     this.footerStatus = '等待连接服务',
@@ -3339,6 +3391,8 @@ class YqState {
   final bool allowRemote;
   final bool needsAccessSetup;
   final bool beingControlled;
+  final YqControlledSession? controlledSession;
+  final List<YqTransferItem> controlledTransfers;
   final String ticket;
   final String authSummary;
   final String footerStatus;
@@ -3418,6 +3472,10 @@ class YqState {
   factory YqState.fromJson(Map<String, dynamic> json) {
     final statusText = _asString(json['networkStatus']);
     final parsedKind = _parseNetworkKind(json['networkStatusKind'], statusText);
+    final incoming = _asBool(json['beingControlled']);
+    final controller = incoming && json['controlledSession'] is Map
+        ? YqControlledSession.fromJson(_asMap(json['controlledSession']))
+        : null;
     return YqState(
       deviceName: _asString(json['deviceName'], fallback: 'YQdesk 设备'),
       deviceId: _asString(json['deviceId']),
@@ -3425,7 +3483,14 @@ class YqState {
       deviceHealth: _asString(json['deviceHealth']),
       allowRemote: _asBool(json['allowRemote'], fallback: true),
       needsAccessSetup: _asBool(json['needsAccessSetup']),
-      beingControlled: _asBool(json['beingControlled']),
+      beingControlled: incoming,
+      controlledSession: controller,
+      controlledTransfers: controller?.readOnly == false
+          ? _asList(json['controlledTransfers'])
+                .map((e) => YqTransferItem.fromJson(_asMap(e)))
+                .where((item) => item.id.isNotEmpty)
+                .toList(growable: false)
+          : const [],
       ticket: _asString(json['ticket']),
       authSummary: _asString(json['authSummary']),
       footerStatus: _asString(json['footerStatus']),
@@ -3498,6 +3563,8 @@ class YqState {
     bool? allowRemote,
     bool? needsAccessSetup,
     bool? beingControlled,
+    YqControlledSession? controlledSession,
+    List<YqTransferItem>? controlledTransfers,
     String? ticket,
     String? authSummary,
     String? footerStatus,
@@ -3544,6 +3611,9 @@ class YqState {
     String? activeKeymapId,
     List<YqShortcutMacro>? shortcutMacros,
   }) {
+    final controller = (beingControlled ?? this.beingControlled)
+        ? controlledSession ?? this.controlledSession
+        : null;
     return YqState(
       deviceName: deviceName ?? this.deviceName,
       deviceId: deviceId ?? this.deviceId,
@@ -3552,6 +3622,13 @@ class YqState {
       allowRemote: allowRemote ?? this.allowRemote,
       needsAccessSetup: needsAccessSetup ?? this.needsAccessSetup,
       beingControlled: beingControlled ?? this.beingControlled,
+      controlledSession: controller,
+      controlledTransfers: controller == null || controller.readOnly
+          ? const []
+          : controlledTransfers ??
+                (controller.startedAtMs == this.controlledSession?.startedAtMs
+                    ? this.controlledTransfers
+                    : const []),
       ticket: ticket ?? this.ticket,
       authSummary: authSummary ?? this.authSummary,
       footerStatus: footerStatus ?? this.footerStatus,

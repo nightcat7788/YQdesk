@@ -657,6 +657,8 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::ResizeVirtualDisplay { .. }
             | ControlMessage::VirtualDisplayResized { .. }
             | ControlMessage::InputApplied { .. }
+            | ControlMessage::PowerRequest { .. }
+            | ControlMessage::PowerResult { .. }
             | ControlMessage::FirstInputApplied => encode_control(msg),
         }
     }
@@ -1383,11 +1385,13 @@ fn virtual_display_feature_and_control_variants_append_and_round_trip() {
 }
 
 #[test]
-fn follow_window_requires_opt_in_and_appends_after_first_input_receipt() {
+fn desktop_extensions_require_opt_in_and_append_after_first_input_receipt() {
     assert_eq!(FEATURE_VIRTUAL_DISPLAY_FOLLOW, 1 << 26);
     assert_eq!(our_features() & FEATURE_VIRTUAL_DISPLAY_FOLLOW, 0);
     assert_eq!(FEATURE_INPUT_ECHO, 1 << 27);
     assert_eq!(our_features() & FEATURE_INPUT_ECHO, 0);
+    assert_eq!(FEATURE_REMOTE_POWER, 1 << 28);
+    assert_eq!(our_features() & FEATURE_REMOTE_POWER, 0);
     let request_id = u64::MAX - 1;
     let cases = [
         ControlMessage::FirstInputApplied,
@@ -1411,6 +1415,13 @@ fn follow_window_requires_opt_in_and_appends_after_first_input_receipt() {
         ControlMessage::InputApplied {
             sent_ns: 123,
             applied_ns: 456,
+        },
+        ControlMessage::PowerRequest {
+            action: PowerAction::Restart,
+        },
+        ControlMessage::PowerResult {
+            action: PowerAction::Shutdown,
+            error: Some("系统拒绝了请求".to_owned()),
         },
     ];
     for (index, msg) in (67u32..).zip(cases) {

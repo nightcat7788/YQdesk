@@ -214,6 +214,8 @@ class DeviceOverview extends StatelessWidget {
     required this.onPreview,
     required this.onFiles,
     required this.onTerminal,
+    this.onRestart,
+    this.onShutdown,
     required this.onCopyId,
     required this.onWake,
     required this.onEditTags,
@@ -224,6 +226,7 @@ class DeviceOverview extends StatelessWidget {
   final bool hasWindow;
   final VoidCallback? onShowWindow;
   final VoidCallback onBack, onEnter, onPreview, onFiles, onTerminal;
+  final VoidCallback? onRestart, onShutdown;
   final VoidCallback onCopyId, onWake, onEditTags, onRename;
 
   @override
@@ -269,6 +272,8 @@ class DeviceOverview extends StatelessWidget {
       media: DeviceCover(platform: d.platform, deviceId: d.id),
       mediaLabel: '$platform · 默认封面',
       mediaIcon: devicePlatformIcon(d.platform),
+      onRestart: onRestart,
+      onShutdown: onShutdown,
       primary: access.canDesktop || wake || onShowWindow != null
           ? FilledButton.icon(
               key: const Key('device_enter'),
@@ -348,6 +353,8 @@ class LiveDeviceOverview extends StatelessWidget {
     this.onFiles,
     this.onTerminal,
     this.onPortForward,
+    this.onRestart,
+    this.onShutdown,
   });
 
   final YqSessionState session;
@@ -356,6 +363,7 @@ class LiveDeviceOverview extends StatelessWidget {
   final VoidCallback? onRetry;
   final VoidCallback onEnter, onDisconnect;
   final VoidCallback? onFiles, onTerminal, onPortForward;
+  final VoidCallback? onRestart, onShutdown;
 
   @override
   Widget build(BuildContext context) {
@@ -378,8 +386,12 @@ class LiveDeviceOverview extends StatelessWidget {
       body: SafeArea(
         child: _Overview(
           name: session.peerLabel.isEmpty ? '远程桌面' : session.peerLabel,
-          status: session.desktopReadOnly ? '仅观看 · 桌面预览' : '远控中 · 桌面预览',
+          status:
+              session.powerNotice ??
+              (session.desktopReadOnly ? '仅观看 · 桌面预览' : '远控中 · 桌面预览'),
           online: true,
+          onRestart: onRestart,
+          onShutdown: onShutdown,
           mediaRatio: mountTexture ? session.width / session.height : 16 / 9,
           mediaLabel: ready ? '实时画面' : null,
           media: Stack(
@@ -487,6 +499,8 @@ class _Overview extends StatelessWidget {
     required this.primary,
     this.disconnect,
     required this.actions,
+    this.onRestart,
+    this.onShutdown,
     required this.info,
   });
 
@@ -498,6 +512,7 @@ class _Overview extends StatelessWidget {
   final String? mediaLabel;
   final IconData mediaIcon;
   final List<_Action> actions;
+  final VoidCallback? onRestart, onShutdown;
   final List<_Info> info;
 
   @override
@@ -582,6 +597,23 @@ class _Overview extends StatelessWidget {
                     if (actions.isNotEmpty)
                       Divider(height: 26, color: p.border),
                     ...actions,
+                    if (onRestart != null || onShutdown != null)
+                      Divider(height: 22, color: p.border),
+                    if (onRestart != null)
+                      _Action(
+                        'device_restart',
+                        '重启',
+                        Icons.restart_alt_rounded,
+                        onRestart,
+                      ),
+                    if (onShutdown != null)
+                      _Action(
+                        'device_shutdown',
+                        '关机',
+                        Icons.power_settings_new_rounded,
+                        onShutdown,
+                        color: p.errorFg,
+                      ),
                   ],
                 ),
               );
@@ -756,11 +788,12 @@ class _Info extends StatelessWidget {
 }
 
 class _Action extends StatelessWidget {
-  _Action(String id, this.label, this.icon, this.onTap)
+  _Action(String id, this.label, this.icon, this.onTap, {this.color})
     : super(key: ValueKey(id));
   final String label;
   final IconData icon;
   final VoidCallback? onTap;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) => TextButton(
@@ -769,7 +802,7 @@ class _Action extends StatelessWidget {
       minimumSize: const Size(0, 44),
       visualDensity: VisualDensity.standard,
       padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 8),
-      foregroundColor: YqTheme.paletteOf(context).textPrimary,
+      foregroundColor: color ?? YqTheme.paletteOf(context).textPrimary,
     ),
     child: Row(
       children: [

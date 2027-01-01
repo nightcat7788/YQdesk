@@ -103,11 +103,12 @@ void main() {
     expect(bridge.state.needsAccessSetup, isTrue);
   });
 
-  test('build label stays aligned with the package manifest', () {
+  test('release version matches the manifest without a build suffix', () {
     final version = File('pubspec.yaml')
         .readAsLinesSync()
         .singleWhere((s) => s.startsWith('version:'));
-    expect(version.trim(), 'version: $clientVersion+$clientBuild');
+    expect(clientVersion, matches(RegExp(r'^\d+\.\d+\.\d+$')));
+    expect(version.trim(), 'version: $clientVersion');
   });
 
   test('pending native setup survives unrelated state updates', () {
@@ -276,7 +277,7 @@ void main() {
       await tap(tester, key('settings_tab_about'));
       expect(copied, isNull);
       await tap(tester, key('settings_copy_support_btn'));
-      expect(copied, contains('YQdesk $clientVersion+$clientBuild'));
+      expect(copied?.split('\n').first, 'YQdesk $clientVersion');
       expect(copied, contains('团队自建'));
       for (final secret in [
         '123456789',

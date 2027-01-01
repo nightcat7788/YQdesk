@@ -26,6 +26,7 @@ import '../widgets/stream_hud.dart';
 import '../widgets/stream_viewport_controls.dart';
 import '../widgets/terminal_panel.dart';
 import '../widgets/touch_trackpad_layer.dart';
+import '../widgets/transfer_progress_window.dart';
 import '../widgets/viewport_minimap.dart';
 import '../widgets/virtual_keybar.dart';
 
@@ -1038,6 +1039,13 @@ class _StreamScreenState extends State<StreamScreen>
     }
   }
 
+  Future<void> _confirmPower(PowerPrompt prompt) async {
+    _cancelFileDrag(widget.bridge);
+    _releaseCursorLockIfActive();
+    _releaseAllRemoteInput();
+    await confirmRemotePower(context, widget.bridge, prompt);
+  }
+
   Future<void> _confirmDisconnect() async {
     final session = widget.bridge.state.session;
     if (_confirmingDisconnect || !session.isActive) return;
@@ -1752,6 +1760,7 @@ class _StreamScreenState extends State<StreamScreen>
               notice.contains('仅观看') ||
               notice.contains('仅允许观看'));
       if (permissionNotice ||
+          session.powerNotice != null ||
           notice.contains('远端接收目录') ||
           notice.contains('隐私屏') ||
           notice.contains('画质') ||
@@ -1760,6 +1769,8 @@ class _StreamScreenState extends State<StreamScreen>
           notice.contains('分辨率')) {
         final isWarning =
             permissionNotice ||
+            notice.contains('未授权') ||
+            notice.contains('已过期') ||
             notice.contains('未安装') ||
             notice.contains('不可用') ||
             notice.contains('无法') ||
@@ -2410,16 +2421,56 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   Widget build(BuildContext context) {
-    final screen = _buildStream(context);
+    final state = widget.bridge.state;
+    final session = state.session;
+    final filesVisible = _isFileDrawerOpen || session.headlessFiles;
+    final allowProgress =
+        session.phase == YqSessionPhase.connected &&
+        session.pinAlert == null &&
+        state.prompt == null;
+    final showClipboard =
+        allowProgress &&
+        session.clipboardSync.isVisible &&
+        (filesVisible ||
+            !TransferProgressWindow.handles(session.clipboardSync));
+    final screen = Stack(
+      fit: StackFit.expand,
+      children: [
+        _buildStream(context, showClipboard: showClipboard),
+        Offstage(
+          offstage: filesVisible || !allowProgress,
+          child: TransferProgressWindow(
+            bridge: widget.bridge,
+            controlled: false,
+          ),
+        ),
+      ],
+    );
     if (!_sessionWindow) return screen;
     // Keep the view and native texture alive while the user works in the
     // devices window. Neither HUD actions nor the canvas may claim its keys.
     return ExcludeFocus(excluding: !_foreground, child: screen);
   }
 
-  Widget _buildStream(BuildContext context) {
+  Widget _buildStream(BuildContext context, {required bool showClipboard}) {
     _syncMacCanvas();
-    final session = widget.bridge.state.session;
+    final bridge = widget.bridge;
+    final session = bridge.state.session;
+    final prompt = bridge.powerPrompt;
+    if (prompt != null &&
+        session.phase == YqSessionPhase.connected &&
+        session.pinAlert == null &&
+        bridge.state.prompt == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            bridge != widget.bridge ||
+            bridge.powerPrompt != prompt) {
+          return;
+        }
+        bridge.clearPowerPrompt();
+        unawaited(_confirmPower(prompt));
+      });
+    }
     final window = MediaQuery.sizeOf(context);
     final isNarrow = window.width < 760.0;
     final showBar =
@@ -2451,13 +2502,25 @@ class _StreamScreenState extends State<StreamScreen>
         session.pinAlert == null &&
         widget.bridge.state.prompt == null &&
         !session.isHeadless) {
-      return LiveDeviceOverview(
+      final preview = LiveDeviceOverview(
         session: session,
         textureId: _textureId,
         hasFrame: widget.bridge.hasDesktopFrame,
         onRetry: _canRetryVideo ? _retryVideo : null,
         onEnter: () => _setWorkbenchDrawer(null),
         onDisconnect: _confirmDisconnect,
+        onRestart: bridge.powerSessionId.isEmpty
+            ? null
+            : () => _confirmPower((
+                action: RemotePowerAction.restart,
+                name: _desktopPeerTitle,
+              )),
+        onShutdown: bridge.powerSessionId.isEmpty
+            ? null
+            : () => _confirmPower((
+                action: RemotePowerAction.shutdown,
+                name: _desktopPeerTitle,
+              )),
         onFiles: !session.readOnly && session.fileSupported
             ? () => _setWorkbenchDrawer(_WorkbenchDrawer.files)
             : null,
@@ -2467,6 +2530,13 @@ class _StreamScreenState extends State<StreamScreen>
         onPortForward: !session.readOnly && session.portForwardSupported
             ? () => _setWorkbenchDrawer(_WorkbenchDrawer.portForward)
             : null,
+      );
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          preview,
+          if (showClipboard) _buildClipboardSyncCapsule(session),
+        ],
       );
     }
     _syncNoticeToast(session);
@@ -2512,8 +2582,7 @@ class _StreamScreenState extends State<StreamScreen>
             ),
             if (session.phase == YqSessionPhase.reconnecting)
               _buildReconnectingOverlay(session),
-            if (session.clipboardSync.isVisible)
-              _buildClipboardSyncCapsule(session),
+            if (showClipboard) _buildClipboardSyncCapsule(session),
             ..._sessionNotices(session),
           ],
         ),
@@ -2551,8 +2620,7 @@ class _StreamScreenState extends State<StreamScreen>
             ),
             if (session.phase == YqSessionPhase.reconnecting)
               _buildReconnectingOverlay(session),
-            if (session.clipboardSync.isVisible)
-              _buildClipboardSyncCapsule(session),
+            if (showClipboard) _buildClipboardSyncCapsule(session),
             ..._sessionNotices(session),
           ],
         ),
@@ -2641,8 +2709,7 @@ class _StreamScreenState extends State<StreamScreen>
             ),
           if (session.phase == YqSessionPhase.reconnecting)
             _buildReconnectingOverlay(session),
-          if (session.clipboardSync.isVisible)
-            _buildClipboardSyncCapsule(session),
+          if (showClipboard) _buildClipboardSyncCapsule(session),
           if (isNarrow &&
               session.phase == YqSessionPhase.connected &&
               !_isKeybarOpen &&
@@ -2650,7 +2717,7 @@ class _StreamScreenState extends State<StreamScreen>
               !_isFileDrawerOpen &&
               !_isTerminalDrawerOpen &&
               !_isPortForwardDrawerOpen) ...[
-            if (!session.clipboardSync.isVisible)
+            if (!showClipboard)
               YqMobileSnugTopCapsule(
                 session: session,
                 onCycleDisplay: (step) => _cycleSnugDisplay(session, step),

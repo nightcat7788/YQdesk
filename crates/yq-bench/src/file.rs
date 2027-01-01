@@ -516,11 +516,11 @@ fn run_two_process(opts: &FileOpts) -> Result<Report, String> {
     let child_report = work.path().join("controller-report.json");
     create_parent_dirs(&opts.out)?;
 
-    let child_args = |report: PathBuf| FileChildArgs {
-        ticket_file: ticket.clone(),
+    let child_args = FileChildArgs {
+        ticket_file: ticket,
         seconds: opts.seconds,
         size_mb: opts.size_mb,
-        report,
+        report: Some(child_report.clone()),
     };
     // 上限：估算传输时间的四倍再加一分钟——回环的 256 MiB 在几秒到十几秒
     // 之间，慢机器上有界，快机器上绰绰有余。
@@ -528,11 +528,10 @@ fn run_two_process(opts: &FileOpts) -> Result<Report, String> {
         Duration::from_secs(4 * transfer_bound_secs(opts.seconds, opts.size_mb, None) + 60);
     let mut children = ChildGuard::default();
 
-    let mut controlled_cmd = file_controlled_command(&bench_exe, &child_args(PathBuf::new()))?;
+    let mut controlled_cmd = file_controlled_command(&bench_exe, &child_args)?;
     children.spawn(&mut controlled_cmd)?;
     std::thread::sleep(CHILD_GRACE);
-    let mut controller_cmd =
-        file_controller_command(&bench_exe, &child_args(child_report.clone()))?;
+    let mut controller_cmd = file_controller_command(&bench_exe, &child_args)?;
     children.spawn(&mut controller_cmd)?;
 
     let status = children.wait_taken(wait_cap, "the controller child")?;
@@ -594,7 +593,11 @@ fn file_controller_command(
         .args(["--seconds", &args.seconds.to_string()])
         .args(["--size-mb", &args.size_mb.to_string()])
         .args(["--report"])
-        .arg(&args.report)
+        .arg(
+            args.report
+                .as_ref()
+                .ok_or("missing controller report path")?,
+        )
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     Ok(cmd)
@@ -705,6 +708,11 @@ pub fn run_file_controller(args: FileChildArgs) -> Result<(), String> {
 }
 
 async fn file_controller_session(args: FileChildArgs) -> Result<(), String> {
+    let output = args
+        .report
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or("--report is required for _file_controller")?;
     let ticket_text = wait_for_ticket(&args.ticket_file, HANDSHAKE_MARGIN)?;
     let ticket = Ticket::decode_from_string(&ticket_text)
         .map_err(|e| format!("decoding the ticket: {e}"))?;
@@ -718,7 +726,7 @@ async fn file_controller_session(args: FileChildArgs) -> Result<(), String> {
     .await
     .map_err(|e| format!("building the endpoint: {e}"))?;
     #[allow(clippy::let_and_return)] // the deliberate "teardown, then return" shape
-    let outcome = file_controller_send(&node, ticket, args).await;
+    let outcome = file_controller_send(&node, ticket, &args, output).await;
     crate::close_endpoint(&node).await;
     outcome
 }
@@ -726,11 +734,9 @@ async fn file_controller_session(args: FileChildArgs) -> Result<(), String> {
 async fn file_controller_send(
     node: &NodeEndpoint,
     ticket: Ticket,
-    args: FileChildArgs,
+    args: &FileChildArgs,
+    output: &Path,
 ) -> Result<(), String> {
-    if args.report.as_os_str().is_empty() {
-        return Err("--report is required for _file_controller".to_string());
-    }
     let caps = Capabilities {
         codecs: vec![Codec::H264.as_u8()],
         max_width: 1920,
@@ -793,9 +799,8 @@ async fn file_controller_send(
             "size_mb": args.size_mb,
         })),
     };
-    create_parent_dirs(&args.report)?;
-    write_json(&args.report, &report)
-        .map_err(|e| format!("writing {}: {e}", args.report.display()))?;
+    create_parent_dirs(output)?;
+    write_json(output, &report).map_err(|e| format!("writing {}: {e}", output.display()))?;
     if done {
         Ok(())
     } else {

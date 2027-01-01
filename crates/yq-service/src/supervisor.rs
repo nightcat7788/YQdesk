@@ -65,6 +65,12 @@ pub fn mark_service_stopped(root_dir: &Path) {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let _ = write_service_status(root_dir, &status);
+    // A forcibly stopped agent cannot withdraw its last peer and transfer names.
+    if let Some(mut owner) = yq_ffi::read_owner_code(root_dir)
+        && owner.controlled.take().is_some()
+    {
+        let _ = yq_ffi::write_owner_code(root_dir, &owner);
+    }
 }
 
 #[cfg(windows)]
@@ -455,6 +461,21 @@ mod tests {
             updated_unix_ms: 100,
         };
         write_service_status(dir.path(), &initial).unwrap();
+        let owner = serde_json::json!({
+            "tempCode": "existing",
+            "updatedUnixMs": 100,
+            "controlled": {
+                "agentPid": 123,
+                "session": {
+                    "peerLabel": "Previous peer",
+                    "startedAtMs": 50,
+                    "readOnly": false,
+                    "sameAccount": true
+                },
+                "transfers": []
+            }
+        });
+        std::fs::write(yq_ffi::owner_code_path(dir.path()), owner.to_string()).unwrap();
 
         mark_service_stopped(dir.path());
         let after = yq_ffi::read_service_status(dir.path()).unwrap();
@@ -462,5 +483,8 @@ mod tests {
         assert!(!after.being_controlled);
         assert_eq!(after.device_id, "111222333");
         assert!(after.active_desktop.is_empty());
+        let owner = yq_ffi::read_owner_code(dir.path()).unwrap();
+        assert_eq!(owner.temp_code, "existing");
+        assert!(owner.controlled.is_none());
     }
 }

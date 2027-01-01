@@ -45,7 +45,7 @@ use crate::clipboard_resumable::{
     too_many_roots_message, truncated_hint_message,
 };
 use crate::service_ipc::ServiceAgentContext;
-use crate::state::{AppState, ClipboardSyncSnapshot};
+use crate::state::{AppState, ClipboardSyncSnapshot, TransferItemSnapshot};
 
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const MAX_FILEDESCRIPTOR_PATH_UNITS: usize = 259;
@@ -806,6 +806,44 @@ impl VirtualClipboardHost {
         if let HostRole::Controller { state, .. } = &self.role {
             state.update(|s| s.session.clipboard_sync = snap);
         }
+    }
+
+    // Explorer's on-demand IStream bypasses FileEngine. Sample both directions
+    // on the existing host tick, never publish an offer before the first paste.
+    pub(crate) fn controlled_transfers(&self) -> Vec<TransferItemSnapshot> {
+        let mut rows = Vec::new();
+        if !self.is_enabled() {
+            return rows;
+        }
+        {
+            let inbound = self.lock_in();
+            if let Some(offer) = &inbound.active_offer
+                && (offer.open_streams > 0 || offer.is_completed())
+            {
+                rows.push(virtual_transfer_row(
+                    "recv",
+                    offer.batch_id,
+                    offer.display_count,
+                    offer.read_bytes,
+                    offer.total_bytes,
+                    offer.is_completed(),
+                ));
+            }
+        }
+        let outbound = self.lock_out();
+        if let Some(batch) = &outbound.active_batch
+            && (!outbound.streams.is_empty() || batch.is_completed())
+        {
+            rows.push(virtual_transfer_row(
+                "send",
+                batch.batch_id,
+                batch.display_count,
+                batch.sent_bytes,
+                batch.total_bytes,
+                batch.is_completed(),
+            ));
+        }
+        rows
     }
 
     pub fn set_peer_ultra_fn(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
@@ -1766,6 +1804,32 @@ pub async fn route_incoming_clipboard(
     virtual_host.abort_all_and_revoke();
 }
 
+fn virtual_transfer_row(
+    direction: &str,
+    batch_id: u64,
+    count: u32,
+    bytes: u64,
+    size: u64,
+    done: bool,
+) -> TransferItemSnapshot {
+    let done_bytes = if done { size } else { bytes.min(size) };
+    TransferItemSnapshot {
+        id: format!("clipboard-{direction}-{batch_id}"),
+        name: format!("剪贴板文件（{count} 个）"),
+        direction: direction.to_owned(),
+        state: if done { "done" } else { "transferring" }.to_owned(),
+        state_label: if done { "已完成" } else { "传输中" }.to_owned(),
+        size,
+        done_bytes,
+        progress: if done {
+            1.0
+        } else {
+            done_bytes as f32 / size.max(1) as f32
+        },
+        ..Default::default()
+    }
+}
+
 fn virtual_snap(
     phase: &str,
     direction: &str,
@@ -1779,6 +1843,7 @@ fn virtual_snap(
         direction: direction.to_owned(),
         kind: "files".to_owned(),
         batch_id,
+        transfer_ids: Vec::new(),
         file_count,
         done_count,
         total_bytes,

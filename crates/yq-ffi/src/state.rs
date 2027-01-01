@@ -28,6 +28,8 @@ pub struct AppStateSnapshot {
     pub allow_remote: bool,
     pub needs_access_setup: bool,
     pub being_controlled: bool,
+    pub controlled_session: Option<ControlledSessionSnapshot>,
+    pub controlled_transfers: Vec<TransferItemSnapshot>,
     pub ticket: String,
     pub auth_summary: String,
     pub footer_status: String,
@@ -76,6 +78,23 @@ pub struct AppStateSnapshot {
     pub(crate) connection_trace: Option<crate::connection_trace::ConnectionTrace>,
     pub ai_skill: AiSkillSnapshot,
     pub gnb: GnbSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlledSessionSnapshot {
+    pub peer_label: String,
+    pub started_at_ms: u64,
+    pub read_only: bool,
+    pub same_account: bool,
+}
+
+impl AppStateSnapshot {
+    pub(crate) fn clear_controlled(&mut self) {
+        self.being_controlled = false;
+        self.controlled_session = None;
+        self.controlled_transfers.clear();
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,6 +650,8 @@ pub struct SessionSnapshot {
     pub quality_supported: bool,
     pub privacy_mode: bool,
     pub privacy_supported: bool,
+    /// Nonempty only for a negotiated desktop control grant. Changes on reconnect.
+    pub power_session_id: String,
     pub file_supported: bool,
     pub file_transfer: FileTransferSnapshot,
     pub headless_terminal: bool,
@@ -674,6 +695,8 @@ pub struct ClipboardSyncSnapshot {
     /// `"none" | "files" | "image"`.
     pub kind: String,
     pub batch_id: u64,
+    #[serde(default)]
+    pub transfer_ids: Vec<String>,
     pub file_count: u32,
     pub done_count: u32,
     pub total_bytes: u64,
@@ -693,6 +716,7 @@ impl Default for ClipboardSyncSnapshot {
             direction: "none".to_owned(),
             kind: "none".to_owned(),
             batch_id: 0,
+            transfer_ids: Vec::new(),
             file_count: 0,
             done_count: 0,
             total_bytes: 0,
@@ -857,7 +881,7 @@ impl Serialize for DirectoryEntries {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferItemSnapshot {
     pub id: String,
@@ -932,6 +956,7 @@ impl Default for SessionSnapshot {
             quality_supported: false,
             privacy_mode: false,
             privacy_supported: false,
+            power_session_id: String::new(),
             file_supported: false,
             file_transfer: FileTransferSnapshot::default(),
             headless_terminal: false,
@@ -997,6 +1022,8 @@ impl Default for AppStateSnapshot {
             allow_remote: false,
             needs_access_setup: false,
             being_controlled: false,
+            controlled_session: None,
+            controlled_transfers: Vec::new(),
             ticket: String::new(),
             auth_summary,
             footer_status: "未连接目录服务器".to_owned(),

@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 if (!$Approve) { throw 'Explicit acceptance of the signed build is required (-Approve)' }
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot/..").Path
 $spec = Get-Content -Raw -LiteralPath "$root/app_flutter/pubspec.yaml"
-if ($spec -cnotmatch '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+\s*$' -or $Tag -cne "v$($Matches[1])") {
+if ($spec -cnotmatch '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$' -or $Tag -cne "v$($Matches[1])") {
     throw 'Release tag does not match the application version'
 }
 foreach ($ref in 'HEAD', "refs/tags/$Tag") {

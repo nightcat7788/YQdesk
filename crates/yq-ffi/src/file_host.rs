@@ -1230,6 +1230,93 @@ fn reconcile_transfers(
     state.publish_transfers(rows);
 }
 
+// The host can be controlling another computer at the same time. Keep its
+// inbound session's transfer rows separate from the controller's file drawer.
+struct ControlledTransfers {
+    state: Arc<AppState>,
+    started_at_ms: Option<u64>,
+    poll: tokio::time::Interval,
+}
+
+impl ControlledTransfers {
+    fn new(state: Arc<AppState>) -> Self {
+        let started_at_ms = state
+            .lock()
+            .controlled_session
+            .as_ref()
+            .map(|s| s.started_at_ms);
+        let mut poll = tokio::time::interval(SNAPSHOT_POLL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            state,
+            started_at_ms,
+            poll,
+        }
+    }
+
+    // FileEvent is best-effort. Sample the current engine so dropped events
+    // cannot strand the window at 99%, and retired service engines cannot write.
+    fn publish(&self, views: &[TransferView], mut rows: Vec<TransferItemSnapshot>) {
+        const MAX_ROWS: usize = 32;
+        // A long send queue must not hide an incoming transfer that is moving.
+        let mut selected: Vec<_> = views
+            .iter()
+            .filter(|v| v.state == TransferState::Transferring)
+            .chain(
+                views
+                    .iter()
+                    .filter(|v| matches!(v.state, TransferState::Waiting | TransferState::Paused)),
+            )
+            .chain(
+                views
+                    .iter()
+                    .rev()
+                    .filter(|v| matches!(v.state, TransferState::Done | TransferState::Failed)),
+            )
+            .take(MAX_ROWS.saturating_sub(rows.len()))
+            .collect();
+        selected.sort_unstable_by_key(|v| v.queue_seq);
+        rows.extend(selected.into_iter().map(|view| {
+            let mut row = map_transfer_view(view, false, false);
+            // Only the basename may cross the service boundary. Native errors
+            // can contain private paths, and controller buttons do not apply.
+            row.name = view
+                .name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(255)
+                .collect();
+            row.local_path.clear();
+            row.error.clear();
+            row.can_open_folder = false;
+            row.can_cancel = false;
+            row.can_pause = false;
+            row.can_resume = false;
+            row
+        }));
+        let mut state = self.state.lock();
+        if state.being_controlled
+            && state
+                .controlled_session
+                .as_ref()
+                .is_some_and(|s| !s.read_only && Some(s.started_at_ms) == self.started_at_ms)
+            && state.controlled_transfers != rows
+        {
+            state.controlled_transfers = rows;
+        }
+    }
+}
+
+impl Drop for ControlledTransfers {
+    fn drop(&mut self) {
+        // A file pump can end before the media session. Do not strand its UI.
+        self.publish(&[], Vec::new());
+    }
+}
+
 /// Spawns the controlled-side file-engine task: waits boundedly for
 /// `FEATURE_FILE_TRANSFER`, enforces `permission::CONTROL`, pumps control
 /// messages and `Incoming::File` streams into [`FileEngine`], coordinates
@@ -1241,7 +1328,9 @@ pub fn spawn_controlled_file_task_with_service(
     mut stream_rx: mpsc::Receiver<RecvStream>,
     stage_coord: Option<Arc<ControlledClipboardStageCoordinator>>,
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
+    state: Arc<AppState>,
 ) -> tokio::task::JoinHandle<()> {
+    let mut transfers = ControlledTransfers::new(state);
     tokio::spawn(async move {
         if session.granted() != permission::CONTROL {
             return;
@@ -1267,8 +1356,16 @@ pub fn spawn_controlled_file_task_with_service(
         }
 
         if let Some(svc_ctx) = service_ctx {
-            run_service_gated_file_loop(session, control, stream_rx, early, stage_coord, svc_ctx)
-                .await;
+            run_service_gated_file_loop(
+                session,
+                control,
+                stream_rx,
+                early,
+                stage_coord,
+                svc_ctx,
+                transfers,
+            )
+            .await;
             return;
         }
 
@@ -1323,6 +1420,10 @@ pub fn spawn_controlled_file_task_with_service(
 
         loop {
             tokio::select! {
+                _ = transfers.poll.tick() => {
+                    let clipboard = stage_coord.as_ref().map(|sc| sc.virtual_transfers()).unwrap_or_default();
+                    transfers.publish(&engine.snapshot(), clipboard);
+                }
                 msg = control.recv() => match msg {
                     Ok(msg) => {
                         engine.on_control(&msg);
@@ -1425,29 +1526,31 @@ async fn reply_file_control_refusal(
     }
 }
 
+fn current_file_profile(
+    svc_ctx: &crate::service_ipc::ServiceAgentContext,
+    active: &mut Option<(PathBuf, Arc<FileEngine>)>,
+) -> Result<PathBuf, String> {
+    let profile = svc_ctx.ensure_unlocked_user_desktop();
+    if let Some((_, engine)) = active.take_if(|(path, _)| profile.as_ref().ok() != Some(path)) {
+        // Retire the engine on lock or user switch, but preserve resumable parts
+        // from previously failed transfers.
+        for item in engine.snapshot() {
+            if !matches!(item.state, TransferState::Done | TransferState::Failed) {
+                engine.cancel(item.id);
+            }
+        }
+    }
+    profile
+}
+
 fn ensure_service_user_file_engine(
     session: &Arc<ControlledSession>,
     stage_coord: &Option<Arc<ControlledClipboardStageCoordinator>>,
     svc_ctx: &crate::service_ipc::ServiceAgentContext,
     active: &mut Option<(PathBuf, Arc<FileEngine>)>,
 ) -> Result<(PathBuf, Arc<FileEngine>), String> {
-    let profile_dir = match svc_ctx.ensure_unlocked_user_desktop() {
-        Ok(dir) => dir,
-        Err(reason) => {
-            // Drop any previously mounted engine immediately so in-flight transfers
-            // cannot continue after the workstation enters Winlogon lock screen.
-            if let Some((_, old_eng)) = active.take() {
-                for item in old_eng.snapshot() {
-                    old_eng.cancel(item.id);
-                }
-            }
-            return Err(reason);
-        }
-    };
-
-    if let Some((cur_profile, eng)) = active.as_ref()
-        && cur_profile == &profile_dir
-    {
+    let profile_dir = current_file_profile(svc_ctx, active)?;
+    if let Some((cur_profile, eng)) = active.as_ref() {
         // Re-verify `<USERPROFILE>\Downloads\YQdesk` reparse-point chain on reuse.
         let _ = svc_ctx.ensure_user_receive_dir_safe(&profile_dir)?;
         return Ok((cur_profile.clone(), Arc::clone(eng)));
@@ -1492,6 +1595,7 @@ async fn run_service_gated_file_loop(
     early: Vec<RecvStream>,
     stage_coord: Option<Arc<ControlledClipboardStageCoordinator>>,
     svc_ctx: crate::service_ipc::ServiceAgentContext,
+    mut transfers: ControlledTransfers,
 ) {
     let mut active_engine: Option<(PathBuf, Arc<FileEngine>)> = None;
 
@@ -1507,6 +1611,22 @@ async fn run_service_gated_file_loop(
 
     loop {
         tokio::select! {
+            _ = transfers.poll.tick() => {
+                // No control messages arrive while a transfer is paused or
+                // waiting for its peer. A lock must still clear the old rows.
+                let mut views = active_engine.as_ref()
+                    .map(|(_, engine)| engine.snapshot()).unwrap_or_default();
+                let mut clipboard = stage_coord.as_ref().map(|sc| sc.virtual_transfers()).unwrap_or_default();
+                if !views.is_empty() || !clipboard.is_empty() {
+                    if current_file_profile(&svc_ctx, &mut active_engine).is_err() {
+                        clipboard.clear();
+                    }
+                    if active_engine.is_none() {
+                        views.clear();
+                    }
+                }
+                transfers.publish(&views, clipboard);
+            },
             msg = control.recv() => match msg {
                 Ok(msg) => {
                     let is_file_msg = matches!(

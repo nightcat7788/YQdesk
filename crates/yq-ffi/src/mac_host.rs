@@ -1,9 +1,11 @@
 //! Authorized macOS desktop. The control channel, capture and input have
 //! separate lifetimes: neither file nor terminal access opens a display.
 use crate::mac_desktop::native::{WheelRemainder, annex_b, dimensions, keycode, segmented_annex_b};
+use crate::state::AppState;
 use std::{
     collections::BTreeSet,
     ffi::c_void,
+    net::SocketAddr,
     sync::{Arc, Mutex, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -18,7 +20,16 @@ use yq_core::{
     transport::controlled::{ControlledSession, VideoOffer},
 };
 type Ptr = *mut c_void;
-const KBPS: u32 = 4000;
+const KBPS: u32 = 4_000;
+const LAN_KBPS: u32 = 24_000;
+
+fn desktop_bitrate(selected: Option<SocketAddr>, physical: impl FnOnce(SocketAddr) -> bool) -> u32 {
+    if selected.is_some_and(|addr| !addr.ip().to_canonical().is_loopback() && physical(addr)) {
+        LAN_KBPS
+    } else {
+        KBPS
+    }
+}
 
 #[derive(Default)]
 #[repr(C)]
@@ -549,10 +560,11 @@ fn open(
     input: Input,
     can_input: bool,
     (surface, display): (Surface, DisplayInfo),
+    kbps: u32,
 ) -> (Source, H264) {
     let encoder = H264 {
         encoder: Weak::new(),
-        kbps: KBPS,
+        kbps,
         input: input.clone(),
         can_input,
         generation: None,
@@ -735,7 +747,7 @@ pub(super) struct Desktop {
 }
 
 impl Desktop {
-    pub async fn new(session: Arc<ControlledSession>) -> Self {
+    pub async fn new(session: Arc<ControlledSession>, state: Arc<AppState>) -> Self {
         // Bind the desktop when advertising capabilities, not on the first
         // unpause: the user may have switched primary displays in between.
         let initial_display = display();
@@ -788,11 +800,16 @@ impl Desktop {
                 {
                     continue;
                 }
+                // Sample once at first unpause. The physical-interface check
+                // excludes configured GNB peers, including custom subnets.
+                let kbps = desktop_bitrate(session.selected_peer_addr(), |addr| {
+                    crate::intranet::is_physical_peer(&state, addr)
+                });
                 let opened = initial_display
-                    .map(|initial| open(capture_active, target.clone(), can_input, initial));
+                    .map(|initial| open(capture_active, target.clone(), can_input, initial, kbps));
                 let cfg = SenderConfig {
                     codec: Codec::H264,
-                    bitrate_kbps: KBPS,
+                    bitrate_kbps: kbps,
                     keyframe_interval: 60,
                     max_fps: 30,
                     adapt: AdaptMode::V2,
@@ -859,4 +876,41 @@ fn input_without_an_active_surface_does_not_issue_receipts() {
     let mut input: Box<dyn InputInjector> = Box::new(Input::default());
     let event = InputKind::Text("中".into());
     assert!(!input.inject_for_receipt(&event).unwrap());
+}
+
+#[test]
+fn only_physical_lan_raises_the_mac_adaptive_ceiling() {
+    use yq_core::media::adapt::{AdaptConfig, AdaptController, Report};
+    let lan = "192.168.1.9:4567".parse().unwrap();
+    let physical = |addr| addr == lan;
+    assert_eq!(desktop_bitrate(None, |_| unreachable!()), 4_000);
+    assert_eq!(desktop_bitrate(Some(lan), |_| false), 4_000);
+    for addr in ["10.199.0.2:4567", "172.19.0.2:4567", "8.8.8.8:4567"] {
+        assert_eq!(
+            desktop_bitrate(Some(addr.parse().unwrap()), physical),
+            4_000
+        );
+    }
+    let local = "127.0.0.1:4567".parse().unwrap();
+    assert_eq!(desktop_bitrate(Some(local), |_| true), 4_000);
+    let bitrate_kbps = desktop_bitrate(Some(lan), physical);
+    assert_eq!(bitrate_kbps, 24_000);
+    let mut adapt = AdaptController::new(AdaptConfig {
+        bitrate_kbps,
+        scaled_rebuild: false,
+    });
+    for tick in 0..=100 {
+        let d = adapt.step(&Report {
+            now_ns: tick * 100_000_000,
+            written: tick * 3,
+            received: tick * 3,
+            written_bytes: tick * 300_000,
+            completed_bytes: tick * 300_000,
+            source_fps: 30,
+            rtt_ns: 2_000_000,
+            ..Default::default()
+        });
+        assert!(d.bitrate_kbps <= bitrate_kbps);
+    }
+    assert_eq!(adapt.decision_now().bitrate_kbps, bitrate_kbps);
 }

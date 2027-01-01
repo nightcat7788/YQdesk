@@ -423,14 +423,13 @@ impl Clipboard for ServiceGatedClipboard {
     }
 }
 
-type ResumableRootsLookup = Arc<dyn Fn(u64) -> Option<Vec<PathBuf>> + Send + Sync>;
-
 pub struct ControlledClipboardStageCoordinator {
     transport: Arc<dyn FileTransport>,
     local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
     service_ctx: Option<ServiceAgentContext>,
     tracker: Mutex<ControlledStageTracker>,
-    roots_lookup: Mutex<Option<ResumableRootsLookup>>,
+    #[cfg(windows)]
+    virtual_host: Option<Arc<crate::clipboard_stream_host::VirtualClipboardHost>>,
 }
 
 impl ControlledClipboardStageCoordinator {
@@ -439,41 +438,49 @@ impl ControlledClipboardStageCoordinator {
         transport: Arc<dyn FileTransport>,
         local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
     ) -> Arc<Self> {
-        Self::new_with_service(transport, local_write_tx, None)
+        Self::new_with_service(
+            transport,
+            local_write_tx,
+            None,
+            #[cfg(windows)]
+            None,
+        )
     }
 
     pub fn new_with_service(
         transport: Arc<dyn FileTransport>,
         local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
         service_ctx: Option<ServiceAgentContext>,
+        #[cfg(windows)] virtual_host: Option<
+            Arc<crate::clipboard_stream_host::VirtualClipboardHost>,
+        >,
     ) -> Arc<Self> {
         Arc::new(Self {
             transport,
             local_write_tx,
             service_ctx,
             tracker: Mutex::new(ControlledStageTracker::new()),
-            roots_lookup: Mutex::new(None),
+            #[cfg(windows)]
+            virtual_host,
         })
     }
 
-    pub fn set_resumable_roots_lookup(&self, lookup: ResumableRootsLookup) {
-        *self
-            .roots_lookup
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(lookup);
-    }
-
-    pub fn source_roots_for_batch(&self, batch_id: u64) -> Option<Vec<PathBuf>> {
-        let f = self
-            .roots_lookup
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        f(batch_id)
+    pub fn virtual_transfers(&self) -> Vec<crate::state::TransferItemSnapshot> {
+        #[cfg(windows)]
+        if let Some(host) = &self.virtual_host {
+            return host.controlled_transfers();
+        }
+        Vec::new()
     }
 
     pub async fn on_pull_resumable(&self, batch_id: u64, engine: Arc<FileEngine>) {
-        let roots = self.source_roots_for_batch(batch_id);
+        #[cfg(windows)]
+        let roots = self
+            .virtual_host
+            .as_ref()
+            .and_then(|host| host.source_roots_for_batch(batch_id));
+        #[cfg(not(windows))]
+        let roots = None;
         crate::clipboard_resumable::handle_controlled_clipboard_pull_resumable(
             batch_id,
             roots,
@@ -708,10 +715,8 @@ pub fn spawn_controlled_rich_clipboard_windows_with_service(
         Arc::new(Arc::clone(&session)) as Arc<dyn FileTransport>,
         lw_tx,
         stage_svc_ctx,
+        Some(vhost_for_lookup),
     );
-    stage_coord.set_resumable_roots_lookup(Arc::new(move |bid| {
-        vhost_for_lookup.source_roots_for_batch(bid)
-    }));
     (wire_in_tx, stage_coord)
 }
 

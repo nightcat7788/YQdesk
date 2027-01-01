@@ -10,16 +10,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $pubspec = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../../app_flutter/pubspec.yaml')
-if ($pubspec -notmatch '(?m)^version:\s*(([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+)\s*$') { throw 'Missing build version' }
+if ($pubspec -notmatch '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$') { throw 'Expected version major.minor.patch' }
 $build = $Matches[1]
-$version = $Matches[2]
-$setup = Get-Item -LiteralPath (Join-Path $OutputDir "YQdesk-Setup-$version-x64.exe")
+$setup = Get-Item -LiteralPath (Join-Path $OutputDir "YQdesk-Setup-$build-x64.exe")
 $zip = Get-Item -LiteralPath (Join-Path $OutputDir 'YQdesk-windows-x64.zip')
 foreach ($file in $setup, (Get-Item -LiteralPath (Join-Path $FlutterReleaseDir 'yqdesk_flutter.exe'))) {
     $info = $file.VersionInfo
     if ($info.ProductVersion.Trim() -cne $build -or $info.FileVersion.Trim() -cne $build -or
-        $info.FileVersionRaw.ToString() -cne $build.Replace('+','.') -or
-        $info.ProductVersionRaw.ToString() -cne $build.Replace('+','.')) {
+        $info.FileVersionRaw.ToString() -cne "$build.0" -or
+        $info.ProductVersionRaw.ToString() -cne "$build.0") {
         throw "Expected YQdesk $build in $($file.Name)"
     }
     & (Join-Path $PSScriptRoot 'test-brand-icon.ps1') -ExePath $file.FullName

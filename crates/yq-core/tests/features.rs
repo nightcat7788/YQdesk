@@ -165,7 +165,9 @@ async fn each_end_sees_the_other_ends_announced_flags() {
             offer(),
             false,
             Duration::from_secs(5),
-            controlled_flags,
+            // A Windows host can offer power operations, but this viewer
+            // must never be offered them in its negotiated features.
+            controlled_flags | FEATURE_REMOTE_POWER,
         )
         .await
         .unwrap()
@@ -194,6 +196,7 @@ async fn each_end_sees_the_other_ends_announced_flags() {
     // The controller reads the controlled end's announcement.
     let peer = wait_for_bits(|| session.peer_features(), controlled_flags).await;
     assert!(peer.has(FEATURE_MULTI_DISPLAY));
+    assert!(!peer.has(FEATURE_REMOTE_POWER));
     assert!(!peer.has(FEATURE_FILE_TRANSFER));
     assert!(!peer.has(FEATURE_AUDIO));
     assert!(!peer.is_empty());

@@ -620,10 +620,12 @@ pub(crate) async fn run_tree_outbound(
                 send.write_all(&fhdr)
                     .await
                     .map_err(|e| io::Error::other(e.to_string()))?;
-                send.write_all(&data)
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                done.fetch_add(data.len() as u64, Ordering::Relaxed);
+                if !data.is_empty() {
+                    send.write_chunk(data.into())
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    done.fetch_add(expected_size, Ordering::Relaxed);
+                }
                 if last_emit.elapsed() >= Duration::from_millis(50) {
                     on_progress();
                     last_emit = Instant::now();

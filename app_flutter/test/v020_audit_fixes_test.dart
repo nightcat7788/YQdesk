@@ -606,7 +606,7 @@ void main() {
       await tester.tap(find.text('关于'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('v$clientVersion-flutter'), findsOneWidget);
+      expect(find.text(clientVersion), findsOneWidget);
       expect(find.textContaining('(Phase 1)'), findsNothing);
     },
   );

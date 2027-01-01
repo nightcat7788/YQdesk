@@ -40,6 +40,10 @@ use crate::terminal_host::ControlledTerminalHost;
 use crate::wol_host;
 
 #[cfg(windows)]
+#[path = "power_host.rs"]
+mod power_host;
+
+#[cfg(windows)]
 use crate::gamepad_host::ControlledGamepadBridge;
 #[cfg(windows)]
 use crate::vdisplay_host::{
@@ -781,7 +785,7 @@ async fn run_controlled_host(
             if !allow {
                 grace.clear();
                 if !*service_delegated_rx.borrow() {
-                    state.update(|s| s.being_controlled = false);
+                    state.update(|s| s.clear_controlled());
                 }
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
@@ -851,7 +855,7 @@ async fn run_controlled_host(
                     }
                     Some(ControlledCommand::Disconnect) => {
                         grace.clear();
-                        state.update(|s| s.being_controlled = false);
+                        state.update(|s| s.clear_controlled());
                         continue;
                     }
                     None => break,
@@ -860,12 +864,18 @@ async fn run_controlled_host(
             };
 
             match accepted {
-                Ok(AcceptOutcome::Session(session)) => {
+                Ok((AcceptOutcome::Session(session), verified_account)) => {
                     let session = Arc::new(session);
-                    let peer_label = short_id(&session.remote_id());
                     grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
+                    let remote = session.remote_id();
+                    let same_account = verified_account || cached_bound_peer(&data_dir, &remote);
+                    let info = controlled_peer(&state, &remote, session.granted(), same_account);
+                    #[cfg(windows)]
+                    let peer_label = info.peer_label.clone();
                     state.update(|s| {
                         s.being_controlled = true;
+                        s.controlled_session = Some(info);
+                        s.controlled_transfers.clear();
                         s.prompt = None;
                     });
 
@@ -906,7 +916,7 @@ async fn run_controlled_host(
                     }
                     current_ticket = None;
                 }
-                Ok(outcome @ (AcceptOutcome::Busy | AcceptOutcome::Rejected(_))) => {
+                Ok((outcome @ (AcceptOutcome::Busy | AcceptOutcome::Rejected(_)), _)) => {
                     let reason = match outcome {
                         AcceptOutcome::Rejected(reason) => crate::FailureReason::rejection(&reason),
                         _ => crate::FailureReason::Busy,
@@ -917,7 +927,7 @@ async fn run_controlled_host(
                 Err(AcceptError::Timeout) => {
                     state.update(|s| {
                         s.prompt = None;
-                        s.being_controlled = false;
+                        s.clear_controlled();
                     });
                 }
                 Err(err) => {
@@ -970,7 +980,8 @@ async fn accept_round(
     data_dir: &Path,
     state: &Arc<AppState>,
     pending_prompt: &PromptSlot,
-) -> Result<AcceptOutcome, AcceptError> {
+) -> Result<(AcceptOutcome, bool), AcceptError> {
+    let verified_account = Arc::new(AtomicBool::new(false));
     let build_hooks = || {
         let security = load_security(data_dir);
         let fixed = PasswordStoreFile::open(data_dir)
@@ -991,7 +1002,7 @@ async fn accept_round(
 
         let account_trust = security.account_auto_trust && !security.account_require_password;
         let confirm = account_trust && security.account_prompt_only;
-        let same_account = Arc::new(AtomicBool::new(false));
+        let same_account = Arc::clone(&verified_account);
         let account_check: Option<AccountCheck> = if account_trust && (confirm || security.dual) {
             let dir = data_dir.to_path_buf();
             let local = node.addr.id;
@@ -1106,7 +1117,9 @@ async fn accept_round(
     #[cfg(not(target_os = "macos"))]
     let features = yq_core::protocol::our_features();
     #[cfg(windows)]
-    let features = features | yq_core::protocol::FEATURE_VIRTUAL_DISPLAY_FOLLOW;
+    let features = features
+        | yq_core::protocol::FEATURE_VIRTUAL_DISPLAY_FOLLOW
+        | yq_core::protocol::FEATURE_REMOTE_POWER;
     accept_controller_auth_codecs_with_account(
         node,
         offer,
@@ -1117,6 +1130,107 @@ async fn accept_round(
         features,
     )
     .await
+    .map(|outcome| (outcome, verified_account.load(Ordering::Acquire)))
+}
+
+// Auto-trusted and resumed sessions can skip the live account callback. Check
+// the existing local binding without a network lookup or a new trust decision.
+fn cached_bound_peer(data_dir: &Path, remote: &iroh::EndpointId) -> bool {
+    use yq_core::settings::{AccountPeersStore, AccountSessionStore};
+
+    let Ok(session) = AccountSessionStore::open(data_dir).and_then(|s| s.load()) else {
+        return false;
+    };
+    if !session.device_bound || session.expires_unix_ms <= unix_ms_now() {
+        return false;
+    }
+    let Ok(settings) = SettingsStore::open(data_dir).and_then(|s| s.load()) else {
+        return false;
+    };
+    AccountPeersStore::open(data_dir)
+        .and_then(|s| s.load())
+        .is_ok_and(|peers| {
+            crate::account_host::has_valid_account_peer_context(&settings, &session, &peers)
+                && peers.contains_peer(remote)
+        })
+}
+
+fn controlled_peer(
+    state: &AppState,
+    remote: &iroh::EndpointId,
+    granted: u8,
+    same_account: bool,
+) -> crate::state::ControlledSessionSnapshot {
+    let key = remote.to_string();
+    let snap = state.lock();
+    // Match the authenticated endpoint only. LAN names and short IDs alone
+    // do not prove account ownership.
+    let lan = snap.lan_devices.iter().find(|d| d.endpoint_id == key);
+    let peer_label = lan
+        .filter(|_| same_account)
+        .map(|d| d.name.trim())
+        .filter(|name| !name.is_empty() && !name.contains(char::is_control) && !name.contains(&key))
+        .map(|name| name.chars().take(64).collect())
+        .unwrap_or_else(|| short_id(remote));
+    crate::state::ControlledSessionSnapshot {
+        peer_label,
+        started_at_ms: unix_ms_now(),
+        read_only: granted != permission::CONTROL,
+        same_account,
+    }
+}
+
+#[test]
+fn controlled_peer_requires_matching_login_and_endpoint_for_cached_binding() {
+    use yq_core::settings::{
+        AccountPeersFile, AccountPeersStore, AccountSessionFile, AccountSessionStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let remote = SecretKey::generate().public();
+    let settings = SettingsStore::open(root).unwrap();
+    let mut config = settings.load().unwrap();
+    config.server_url = "http://127.0.0.1:8710".into();
+    settings.save(&config).unwrap();
+    let account = AccountSessionStore::open(root).unwrap();
+    let mut session = AccountSessionFile {
+        server_url: config.server_url.clone(),
+        username: "alice".into(),
+        session_token: "test".into(),
+        expires_unix_ms: unix_ms_now() + 60_000,
+        device_bound: true,
+    };
+    account.save(&session).unwrap();
+    AccountPeersStore::open(root)
+        .unwrap()
+        .save(&AccountPeersFile {
+            server_url: config.server_url,
+            username: session.username.clone(),
+            this_device_bound: true,
+            updated_unix_ms: unix_ms_now(),
+            peer_endpoint_ids: vec![remote.to_string()],
+        })
+        .unwrap();
+    assert!(cached_bound_peer(root, &remote));
+    assert!(!cached_bound_peer(root, &SecretKey::generate().public()));
+    session.expires_unix_ms = 1;
+    account.save(&session).unwrap();
+    assert!(!cached_bound_peer(root, &remote));
+}
+
+#[test]
+fn controlled_peer_shows_only_short_id_and_granted_permission() {
+    let state = AppState::default();
+    let remote = SecretKey::generate().public();
+    let view = controlled_peer(&state, &remote, permission::VIEW, false);
+    assert!(view.read_only);
+    assert!(!view.same_account);
+    assert_eq!(view.peer_label, short_id(&remote));
+    assert!(!view.peer_label.contains(&remote.to_string()));
+    let control = controlled_peer(&state, &remote, permission::CONTROL, true);
+    assert!(!control.read_only);
+    assert!(control.same_account);
 }
 
 /// Stop showing a live connection as soon as QUIC closes, even during encoder
@@ -1137,7 +1251,7 @@ pub(crate) async fn observe_controlled_session(
         // The sender or a control stream may have stopped first.
         grace.forget(&session.remote_id());
     }
-    state.update(|s| s.being_controlled = false);
+    state.update(|s| s.clear_controlled());
     stop_overlay();
     if !finished {
         running.await;
@@ -1174,7 +1288,7 @@ async fn run_controlled_session(
     {
         let mut control = session.subscribe_control();
         #[cfg(target_os = "macos")]
-        let desktop = crate::mac_host::Desktop::new(Arc::clone(&session)).await;
+        let desktop = crate::mac_host::Desktop::new(Arc::clone(&session), Arc::clone(&state)).await;
         #[cfg(target_os = "macos")]
         let input = desktop.can_input.then(|| desktop.input.clone());
         let health_summary = crate::service_ipc::collect_local_health();
@@ -1196,6 +1310,7 @@ async fn run_controlled_session(
             file_streams_rx,
             None,
             service_ctx.clone(),
+            Arc::clone(&state),
         );
         let incoming_session = Arc::clone(&session);
         let incoming_task = tokio::spawn(async move {
@@ -1532,6 +1647,7 @@ async fn run_controlled_session_windows(
         overlay,
         Arc::clone(&gamepad_bridge),
         service_ctx.clone(),
+        Arc::clone(&state),
     ));
 
     let mute_coord = Arc::new(SpeakerMuteCoordinator::new(data_dir.clone()));
@@ -1581,6 +1697,7 @@ async fn run_controlled_session_windows(
 
     let (curtain_ev_tx, mut curtain_ev_rx) = mpsc::unbounded_channel::<PrivacyCurtainEvent>();
     let mut privacy_guard = PrivacyCurtainGuard::new(Arc::clone(&mute_coord));
+    let mut power_scheduled = false;
     let (mut term_host, mut term_rx) =
         ControlledTerminalHost::new_with_service(data_dir.clone(), service_ctx.clone());
 
@@ -1904,6 +2021,21 @@ async fn run_controlled_session_windows(
                     );
                     let _ = session.send_control(msg).await;
                 }
+                Ok(ControlMessage::PowerRequest { action }) => {
+                    // A request buffered during media startup must not outlive
+                    // the connection or a local disconnect command.
+                    if session.is_closed() || *shutdown_rx.borrow() || !cmd_rx.is_empty() {
+                        continue;
+                    }
+                    let result = power_host::request(
+                        session.granted(),
+                        session.peer_features().has(yq_core::protocol::FEATURE_REMOTE_POWER),
+                        &mut power_scheduled,
+                        action,
+                        power_host::schedule,
+                    ).await;
+                    let _ = session.send_control(result).await;
+                }
                 Ok(ControlMessage::SetPrivacyMode { enabled }) => {
                     if session.granted() != permission::CONTROL {
                         let _ = session
@@ -2100,6 +2232,7 @@ async fn incoming_loop_windows(
     overlay: Option<Arc<OverlayHandle>>,
     gamepad_bridge: Arc<ControlledGamepadBridge>,
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
+    state: Arc<AppState>,
 ) {
     let (incoming_tx, stage_coord) = if session.granted() == permission::CONTROL {
         let (in_tx, coord) =
@@ -2120,6 +2253,7 @@ async fn incoming_loop_windows(
         file_streams_rx,
         stage_coord,
         service_ctx,
+        state,
     );
 
     loop {

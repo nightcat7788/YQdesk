@@ -136,6 +136,7 @@ async fn known_peer_reconnects_over_lan_or_gnb_without_contacting_the_directory(
             &client,
             overlay.then_some(&client),
             DialAttempt {
+                desktop_control: false,
                 first_directory_addr: None,
                 browsed_epoch: None,
                 rebrowse_on_miss: false,
@@ -274,6 +275,7 @@ async fn exercise_switches(legacy_transport: bool) {
                 let (relay, direct, target) = (relay.clone(), direct.clone(), target.clone());
                 let (directory, state, cache) = (directory.clone(), state.clone(), cache.clone());
                 let attempt = DialAttempt {
+                    desktop_control: false,
                     first_directory_addr: first.take(),
                     browsed_epoch: None,
                     rebrowse_on_miss: false,

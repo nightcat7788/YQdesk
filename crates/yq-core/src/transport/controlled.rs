@@ -790,7 +790,11 @@ async fn accept_inner(
     // and loses nothing, and by the time the session exists this end's view
     // of the peer is already on the wire.
     let features = ControlMessage::Features {
-        flags: announce_features,
+        flags: if granted == permission::CONTROL {
+            announce_features
+        } else {
+            announce_features & !crate::protocol::FEATURE_REMOTE_POWER
+        },
     };
     write_control(&mut send, &features).await.map_err(|e| {
         conn.close(0u32.into(), b"bye");
@@ -1341,6 +1345,17 @@ impl ControlledSession {
             .map(|path| path.rtt())
     }
 
+    /// The selected IP path only. A relay or a candidate still being probed
+    /// must never qualify for a physical LAN bitrate.
+    pub fn selected_peer_addr(&self) -> Option<std::net::SocketAddr> {
+        let paths = self.conn.paths();
+        let selected = paths.iter().find(|path| path.is_selected())?;
+        match selected.remote_addr() {
+            iroh::TransportAddr::Ip(addr) => Some(*addr),
+            _ => None,
+        }
+    }
+
     /// Which kind of network path the session rides on: the same
     /// discrimination
     /// [`ControllerSession::connection_info`](super::controller::ControllerSession::connection_info)
@@ -1625,6 +1640,11 @@ impl ControlledSession {
         }
     }
 
+    /// Queued work may survive a closed connection while the session drains.
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
+    }
+
     /// Only the controller's explicit end-of-session signal cancels resume.
     pub fn controller_disconnected(&self) -> bool {
         matches!(
@@ -1780,6 +1800,9 @@ mod tests {
         for msg in [
             ControlMessage::SetGamepadEnabled { enabled: true },
             ControlMessage::SetTargetFps { fps: 60 },
+            ControlMessage::PowerRequest {
+                action: crate::protocol::PowerAction::Shutdown,
+            },
         ] {
             assert!(!view_control_allowed(&msg, true));
             assert!(!view_control_allowed(&msg, false));
@@ -1934,6 +1957,11 @@ mod tests {
         .await
         .unwrap();
         let session = Arc::new(test_session(mine.endpoint.clone(), conn));
+        assert!(
+            session
+                .selected_peer_addr()
+                .is_some_and(|addr| { addr.ip().to_canonical().is_loopback() && addr.port() != 0 })
+        );
         let incoming = tokio::time::timeout(
             Duration::from_secs(2),
             session.next_incoming_within(Duration::from_millis(200)),
